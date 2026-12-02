@@ -1,7 +1,7 @@
 {
   "schema": "lapsim.public-navigation-publication.v1",
   "updatedUtcDate": "2026-12-02",
-  "publicationKind": "static_copy_refresh_with_retained_historical_R11_presentation",
+  "publicationKind": "static_ENME408_presentation_with_retained_historical_R11_presentation",
   "referencedPublicSourceCommit": "6d6f355221c66047a83003ff6ccc8ccc63467c75",
   "retainedMapAndReplayBaseCommit": "d521dd5282c20c31a6a964ea4d88e4b34a004974",
   "scope": [
@@ -9,6 +9,7 @@
     "docs/simulator_flowchart/index.html",
     "docs/simulator_flowchart/data/core.js",
     "public-site.json",
+    "presentation/",
     "tournament/"
   ],
   "copyRefresh": {
@@ -39,6 +40,28 @@
     "mediaChanged": false,
     "newNumericalResultsIncluded": false,
     "preservationChecks": "scripts/check_r11_publication.cjs and frozen canonical display-integrity fixtures; CI is a separate receipt"
+  },
+  "presentation": {
+    "path": "presentation/",
+    "title": "Torque control for a Formula SAE car",
+    "presentationDate": "2026-12-07",
+    "kind": "public educational presentation companion",
+    "basePagesCommit": "bf0f1bcaa3be8435b3a29abc47bd36881a1dc413",
+    "conceptAnimation": {
+      "path": "presentation/assets/torque-concept.mp4",
+      "durationSeconds": 9,
+      "sha256": "6cfd8ed68fd5070b894b7384049af56ef95d6f544e6ba6f432e5c80b9b967154",
+      "scope": "Original schematic comparing requested wheel torque in a left turn, not measured data or a simulation result."
+    },
+    "archivedReplay": {
+      "path": "tournament/tournament-r11-stable.mp4",
+      "date": "2026-10-26",
+      "sha256": "cdc30b1322b604d134cd46ea8a2b0f3ef46f1242a20ddb405e02732fdb66eccc",
+      "mediaChanged": false
+    },
+    "privateDeckLinkIncluded": false,
+    "newSimulationResultsIncluded": false,
+    "nextExperimentStatus": "planned; not run or accepted"
   },
   "mapPhysicsAndDataChanged": false,
   "newSimulationResultsIncluded": false,

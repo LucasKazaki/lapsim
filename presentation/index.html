@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ENME408 presentation companion explaining tire grip, torque requests at individual wheels, and the planned matched controller comparison in LapSim.">
+  <meta name="robots" content="index,follow">
+  <link rel="canonical" href="https://lucaskazaki.github.io/lapsim/presentation/">
+  <link rel="stylesheet" href="styles.css">
+  <title>Torque control for a Formula SAE car | LapSim</title>
+</head>
+<body>
+  <a class="skip" href="#main-content">Skip to presentation</a>
+  <header class="site-header">
+    <nav aria-label="Presentation navigation">
+      <a class="wordmark" href="../">LapSim</a>
+      <a href="../">Back to LapSim project overview</a>
+    </nav>
+  </header>
+  <main id="main-content">
+    <header class="hero">
+      <p class="eyebrow">ENME408 · 7 December 2026</p>
+      <h1>Torque control for a Formula SAE car</h1>
+      <p class="lede">A car needs tire grip to turn and accelerate. Torque control changes how the powertrain requests that force at each driven wheel. This presentation companion explains the concept and how to compare controller strategies in simulation.</p>
+    </header>
+
+    <section class="section" aria-labelledby="grip-heading">
+      <div class="section-copy">
+        <h2 id="grip-heading">Turning uses tire grip</h2>
+        <p>A tire has a limited capacity to generate force. As a car turns harder, more of that capacity is used for cornering and less remains for acceleration or braking.</p>
+        <p>The friction circle illustrates the idea. Real tire behavior also depends on wheel load, the road surface, and slip. The circle is a simplified model, not a measured tire curve.</p>
+      </div>
+      <figure class="diagram-card">
+        <svg viewBox="0 0 400 280" role="img" aria-labelledby="grip-title grip-desc">
+          <title id="grip-title">Illustrative tire-force capacity</title>
+          <desc id="grip-desc">A circle represents limited combined tire force. The vertical arrow shows a large cornering force and the short horizontal arrow shows the remaining force available for acceleration.</desc>
+          <defs>
+            <marker id="grip-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path class="accent-fill" d="M0 0L10 5L0 10Z"/>
+            </marker>
+          </defs>
+          <circle class="capacity" cx="176" cy="139" r="99"/>
+          <path class="axis" d="M47 139H325M176 247V20"/>
+          <path class="force-arrow" d="M176 139V61" marker-end="url(#grip-arrow)"/>
+          <path class="remaining-arrow" d="M176 61H235" marker-end="url(#grip-arrow)"/>
+          <path class="combined" d="M176 139L235 61"/>
+          <circle class="accent-fill" cx="235" cy="61" r="4"/>
+          <text class="svg-label" x="187" y="23">Cornering</text>
+          <text class="svg-label" x="40" y="264">Braking</text>
+          <text class="svg-label" x="236" y="264">Acceleration</text>
+          <text class="svg-label" x="22" y="99">Force</text>
+          <text class="svg-label" x="22" y="116">capacity</text>
+          <path class="guide" d="M76 111L89 113"/>
+          <text class="svg-label" x="245" y="53">Remaining</text>
+          <text class="svg-label" x="245" y="70">acceleration</text>
+          <text class="svg-label" x="193" y="111">Combined</text>
+          <text class="svg-label" x="202" y="128">force</text>
+        </svg>
+        <figcaption>Conceptual friction circle. Greater cornering demand leaves less room for longitudinal force. The arrows do not represent measured values.</figcaption>
+      </figure>
+    </section>
+
+    <section class="section" aria-labelledby="strategy-heading">
+      <div class="section-copy">
+        <h2 id="strategy-heading">Equal requests and outside-wheel bias</h2>
+        <p>Consider a left turn with four independently commanded wheels. One strategy requests equal torque at each wheel. A second strategy asks the outside-right wheels for more drive torque and the inside-left wheels for less, keeping the same total request and front/rear split.</p>
+        <p>A difference in left and right tire forces can produce a turning moment about the car's vertical axis. This is torque vectoring. More outside-wheel torque does not automatically improve performance: actual force is limited by available grip, the vehicle configuration and the actuator limits.</p>
+      </div>
+      <div class="strategy-grid">
+        <figure class="diagram-card strategy">
+          <h3>Equal wheel requests</h3>
+          <svg viewBox="0 0 320 240" role="img" aria-labelledby="equal-title equal-desc">
+            <title id="equal-title">Equal left and right wheel torque requests in a left turn</title>
+            <desc id="equal-desc">All four wheel arrows have matching lengths. In this top view the left wheels are inside the turn and the right wheels are outside.</desc>
+            <defs>
+              <marker id="equal-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path class="diagram-ink-fill" d="M0 0L10 5L0 10Z"/>
+              </marker>
+            </defs>
+            <path class="turn-path" d="M157 36Q126 9 94 32" marker-end="url(#equal-head)"/>
+            <text class="svg-label" x="160" y="18">Left turn</text>
+            <rect class="car-body" x="115" y="52" width="90" height="130" rx="24"/>
+            <path class="guide" d="M160 63V171"/>
+            <path class="wheel" d="M102 68h15v32h-15zM203 68h15v32h-15zM102 137h15v32h-15zM203 137h15v32h-15z"/>
+            <path class="request-arrow diagram-ink" d="M78 100V58M242 100V58M78 169V127M242 169V127" marker-end="url(#equal-head)"/>
+            <text class="svg-label" text-anchor="middle" x="78" y="210">Inside left</text>
+            <text class="svg-label" text-anchor="middle" x="242" y="210">Outside right</text>
+          </svg>
+          <figcaption>All four wheels receive equal requests in this simplified example.</figcaption>
+        </figure>
+        <figure class="diagram-card strategy">
+          <h3>Outside-wheel-biased requests</h3>
+          <svg viewBox="0 0 320 240" role="img" aria-labelledby="bias-title bias-desc">
+            <title id="bias-title">More requested torque at the outside-right wheels in a left turn</title>
+            <desc id="bias-desc">The right-side arrows are longer than the left-side arrows. The same total request and front-to-rear proportion are retained in this schematic.</desc>
+            <defs>
+              <marker id="bias-inner-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path class="inside-fill" d="M0 0L10 5L0 10Z"/>
+              </marker>
+              <marker id="bias-outer-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path class="outside-fill" d="M0 0L10 5L0 10Z"/>
+              </marker>
+              <marker id="bias-turn-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                <path class="diagram-ink-fill" d="M0 0L10 5L0 10Z"/>
+              </marker>
+            </defs>
+            <path class="turn-path" d="M157 36Q126 9 94 32" marker-end="url(#bias-turn-head)"/>
+            <text class="svg-label" x="160" y="18">Left turn</text>
+            <rect class="car-body" x="115" y="52" width="90" height="130" rx="24"/>
+            <path class="guide" d="M160 63V171"/>
+            <path class="wheel" d="M102 68h15v32h-15zM203 68h15v32h-15zM102 137h15v32h-15zM203 137h15v32h-15z"/>
+            <path class="request-arrow inside-stroke" d="M78 100V76M78 169V145" marker-end="url(#bias-inner-head)"/>
+            <path class="request-arrow outside-stroke" d="M242 100V40M242 169V109" marker-end="url(#bias-outer-head)"/>
+            <text class="svg-label" text-anchor="middle" x="78" y="210">Inside left</text>
+            <text class="svg-label" text-anchor="middle" x="242" y="210">Outside right</text>
+          </svg>
+          <figcaption>The outside-right wheels receive greater requests, while the inside-left requests decrease.</figcaption>
+        </figure>
+      </div>
+      <p class="note">Both drawings show requested torque only. They are original concept diagrams of an independent-wheel setup, not a specification of the current team car, a measured result, or a recommended real-vehicle calibration.</p>
+      <figure class="media-card">
+        <h3>Concept animation</h3>
+        <video id="concept-video" controls playsinline preload="metadata" aria-label="Silent nine-second wheel torque concept animation" aria-describedby="concept-description">
+          <source src="assets/torque-concept.mp4" type="video/mp4">
+          <p>Your browser cannot play this video. <a href="assets/torque-concept.mp4">Download the concept animation (MP4)</a>.</p>
+        </video>
+        <figcaption id="concept-description">In this silent, nine-second schematic, all arrows initially match. For the illustrated left turn, the outside-right arrows grow and the inside-left arrows shrink while the total requested push remains the same. This is an explanation of the allocation concept, not recorded vehicle motion.</figcaption>
+        <p class="media-links"><a href="assets/torque-concept.mp4" download>Download the concept animation (MP4)</a></p>
+      </figure>
+    </section>
+
+    <section class="section" aria-labelledby="comparison-heading">
+      <div class="section-copy">
+        <h2 id="comparison-heading">Comparing strategies in LapSim</h2>
+        <p>LapSim can repeat a synthetic maneuver with the same vehicle, course or surface, driver policy, initial state and test settings. The comparison changes the controller strategy instead of changing several inputs at once.</p>
+        <p>The same feedback driver can respond differently when the vehicle behaves differently. That is part of the comparison; the policy and test conditions must stay fixed.</p>
+      </div>
+      <div class="comparison-grid">
+        <article class="step-card">
+          <p class="eyebrow">Inputs</p>
+          <h3>Shared configuration</h3>
+          <p>Vehicle, course, driver policy, start, surface, clocks and stopping rules remain unchanged.</p>
+        </article>
+        <article class="step-card">
+          <p class="eyebrow">Comparison</p>
+          <h3>Change only the controller</h3>
+          <ul>
+            <li>Strategy A: baseline wheel allocation</li>
+            <li>Strategy B: alternate torque allocation</li>
+          </ul>
+        </article>
+        <article class="step-card">
+          <p class="eyebrow">Evidence</p>
+          <h3>Record both outcomes</h3>
+          <p>Retain accepted and incomplete runs, then compare elapsed time, energy, slip and constraints where appropriate.</p>
+        </article>
+      </div>
+      <p class="note">This is the comparison method, not a completed tournament. The public <a href="https://github.com/LucasKazaki/lapsim/blob/85753fc83618e225dfe99a539d635ae889f9a7ea/docs/closed_loop_lab.md">rear-drive control study</a> describes a matched short synthetic maneuver; it is separate from a course-based skidpad experiment.</p>
+    </section>
+
+    <section class="section" aria-labelledby="replay-heading">
+      <div class="section-copy">
+        <h2 id="replay-heading">Archived October 2026 simulation replay</h2>
+        <p>This is the existing R11 recording from 26 October 2026. It demonstrates how saved LapSim trajectories and results can be reviewed. It is not the planned matched skidpad comparison, and it does not validate the illustrated outside-wheel allocation.</p>
+      </div>
+      <figure class="media-card">
+        <video id="replay-video" controls playsinline preload="metadata" poster="../tournament/tournament-r11-stable.preview.png" aria-label="Silent historical R11 simulation replay, 42 seconds" aria-describedby="replay-description">
+          <source src="../tournament/tournament-r11-stable.mp4" type="video/mp4">
+          <p>Your browser cannot play this video. <a href="../tournament/tournament-r11-stable.mp4">Download the archived replay (MP4)</a>.</p>
+        </video>
+        <figcaption id="replay-description">The silent, 42-second video shows synchronized saved vehicle trajectories in three chapters: a Formula Student Germany map approximation, a synthetic technical slalom, and a synthetic R11 holdout course. Each chapter highlights the fastest eligible completed round and identifies the lowest net-energy result. The vehicle shapes are illustrative and the displayed vehicles do not interact.</figcaption>
+        <p class="media-links"><a href="../tournament/tournament-r11-stable.mp4" download>Download the archived replay (MP4)</a> <span aria-hidden="true">·</span> <a href="../tournament/video.html">Read the full archived video description and chapter details</a> <span aria-hidden="true">·</span> <a href="../tournament/">Open the historical tournament review</a></p>
+      </figure>
+    </section>
+
+    <section class="section next" aria-labelledby="next-heading">
+      <span class="tag">Planned experiment · no result yet</span>
+      <h2 id="next-heading">Next experiment: matched skidpad setup</h2>
+      <p>The next comparison will use one shared skidpad setup and change only the torque-control technique. The vehicle, course, driver policy, start state, available pedals, test limits and stopping rules will remain the same. This requires an eligible, registered comparison runner.</p>
+      <p><strong>This experiment has not been run or accepted.</strong> No new skidpad time, performance improvement, official Formula SAE score, or real-car finding is reported here.</p>
+    </section>
+
+    <section class="section sources" aria-labelledby="sources-heading">
+      <h2 id="sources-heading">Sources and further reading</h2>
+      <ul>
+        <li><a href="https://doi.org/10.1109/ACCESS.2020.3037035">Ghandriz et al., IEEE Access (2020): combined-slip tire forces and the friction ellipse</a></li>
+        <li><a href="https://global.honda/en/tech/serial/Honda_Super_Handling_part04/">Honda engineering history: torque distribution, tire load and turning moment</a></li>
+        <li><a href="https://global.honda/en/tech/serial/Honda_Super_Handling_part09/">Honda engineering history: limitations of outside-wheel torque bias</a></li>
+        <li><a href="https://doi.org/10.4271/2021-01-0373">SAE technical paper (2021): torque-vectoring strategies for a distributed-drive Formula SAE car</a></li>
+        <li><a href="https://github.com/LucasKazaki/lapsim/blob/85753fc83618e225dfe99a539d635ae889f9a7ea/docs/controller_testing_contract.md">LapSim controller testing contract: matched inputs and model limits</a></li>
+        <li><a href="../public-site.json">LapSim publication and media provenance</a></li>
+      </ul>
+      <p class="note">The diagrams and concept animation are explanatory illustrations. Public research sources establish the principles; they do not establish this vehicle's calibration or results.</p>
+    </section>
+  </main>
+  <footer>
+    <a href="../">LapSim project overview</a>
+    <p>ENME408 presentation companion. Simulation and explanatory material only.</p>
+  </footer>
+</body>
+</html>
