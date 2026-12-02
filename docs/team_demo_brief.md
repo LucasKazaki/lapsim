@@ -1,6 +1,6 @@
 # Racing Terps LapSim: team demo brief
 
-**Purpose:** show what the current desktop simulator calculates, what the optional racing-line mode changes, and which team measurements are still needed before using a result for a car or course decision.
+**Purpose:** demonstrate the desktop simulator’s calculations, explain the optional racing-line planner, and identify the team measurements needed before making vehicle or course decisions.
 
 For the shared Windows x64 build, extract `LapSim-Windows-x64.zip` and run
 `LapSim.exe`; Python installation is unnecessary. For a fresh source clone,
@@ -117,11 +117,15 @@ older popup keeps its caveat with its frozen numbers after inputs change.
 The car and path comparison popups display the selected course label; an open
 popup retains that label if the main course choice changes.
 
-## What the optional racer actually does
+<a id="what-the-optional-racer-actually-does"></a>
+
+## Experimental racing-line planner
 
 The **AI racing line** mode is a deterministic, offline path planner. It minimizes a geometric curvature-and-length objective within entered clearances, rejects invalid paths, and checks up to four ordinary paths with at most two physics passes each; one assumed rectangle may add a fifth grip detour and two more passes. After baseline, full, and half, it fits one convex quadratic only if all three audits and times are eligible and half beats both endpoints by more than 0.05 s. When full fails its audit but eligible half clearly wins, it screens stronger offsets using geometry and requires 0.02 m of certified scalar clearance before spending the fourth physics trial. An invalid candidate path is skipped before physics when the processed baseline is valid. Other cases use the 0.75 fallback. This is bounded car-specific probing, not learning. A patch detour must lower a cheap wheel-contact exposure score before its own geometry audit and full lap trial; only the latter can establish an eligible time gain. An **eligible comparison time** requires a completed lap, a closed speed seam, and a certified continuous normal-coordinate clearance inequality plus position closure. At the initial 1 m cell limit, the optional short synthetic loop has eligible baseline, half, and 0.975 paths; the default fused course's assumed-corridor paths fail despite completed model laps. The scalar certificate follows the supplied piecewise-width model; it is not a swept-body, world-frame containment, or surveyed cone-clearance certificate. The car and pack state still change across the lap. The offline planner does not steer a simulated car, learn from laps, see cones, or respond to traffic. The default centerline calculation does not run the planner. Ordinary Driver view playback is a top-down **reference-path** display with model speed and lateral acceleration. The separate pose preview does steer a synthetic four-wheel model from its actual state, but has no measured vehicle pose, surveyed cones, or endurance lap result.
 
-## Evidence to show, and how to phrase it
+<a id="evidence-to-show-and-how-to-phrase-it"></a>
+
+## Results and supporting evidence
 
 - Use **Saved run details** to locate the primary JSON and, for AI mode, every linked saved trial. Each file contains its exact input profile, source-course ID and synthetic flag where applicable, solver grid, start speed, completion status, telemetry, and full content ID. `selected_result` names the primary AI file; `baseline_record` and `candidate_trials[].run_id` link the others. A record hash identifies content but does not prove model agreement. For an engineer's follow-up, `replay_lap_record()` checks a completed v2 record's saved cell controls against the current model and reports numerical differences separately from source and runtime warnings.
 - Read AI eligibility from the current result and record: the assumed corridor, observed excess, certified clearance bound when available, speed seam, and `settings.path_planning.candidate_trials[].strategy` and its nullable `offset_strength` (null for a grip detour). A completed diagnostic time is replayable but cannot be ranked. On the short synthetic loop, the selected 0.975-offset path's **2.3711801014 s** modeled lead demonstrates ranking on an analytic example; full offset fails the assumed corridor by **0.0026717805 m** and has no modeled time. The engineering handoff retains historical fused-course benchmarks, which are not current live outputs or eligible racing-line results. The model's curvature check does not establish x/y map following or cone clearance.

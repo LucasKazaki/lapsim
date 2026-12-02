@@ -2,7 +2,9 @@
 
 16 October 2026. **Proposed acceptance contract; not proof that a new release exists.** See [E01/E02/E05/E09/E14](../ENME408_IMPLEMENTATION_PLAN.md) and [issue #19](https://github.com/LucasKazaki/lapsim/issues/19).
 
-## 1. Three distinct supported experiences
+<a id="1-three-distinct-supported-experiences"></a>
+
+## 1. Installation and development workflows
 
 1. **Recipient:** download an identified `LapSim-Windows-x64.zip` from this repository's GitHub Releases, extract it and run `LapSim.exe`. No Python, compiler, API key, second repository or private bundle is needed for the public synthetic demonstration.
 2. **Developer:** clone this repository, run one documented bootstrap entrypoint, then use the same physics/controller code and scenarios. State prerequisite Python/Tk and platform requirements before the command. First-time dependency installation may require network access.

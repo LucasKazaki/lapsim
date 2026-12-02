@@ -16,7 +16,9 @@ Show a source-identified build and declare its capability level before showing r
 
 Do not present a viewer replay as a running controller, a synthetic yaw improvement as a lap-time gain, an ARM object as firmware execution, or a partial TREV profile as a complete current-car calibration.
 
-## 2. Minimum useful data package
+<a id="2-minimum-useful-data-package"></a>
+
+## 2. Required team measurements and configuration
 
 Ask for **one approved configuration, its signal definitions and one complete logged test with metadata**. Review the existing source registry as approved/superseded/unknown instead of requiring people to recreate every known parameter.
 

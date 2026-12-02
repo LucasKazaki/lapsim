@@ -15,7 +15,9 @@ helper and inert initializer. Only two scientific import lines change in this
 new candidate. The active `src/` package is not replaced. An import graph and
 source hashes are supplied for review; they are not execution evidence.
 
-## Remaining path to a reproducible light app
+<a id="remaining-path-to-a-reproducible-light-app"></a>
+
+## Requirements for a reproducible light simulator
 
 | Boundary | Verified source finding | Required next implementation / evidence |
 | --- | --- | --- |

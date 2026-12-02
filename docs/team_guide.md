@@ -76,7 +76,9 @@ The window starts at 1380 × 900 and permits resizing to 1080 × 720. The input
 panel scrolls on smaller displays. Leave a calculation running while using the
 plots; it computes in a worker thread.
 
-## A repeatable first demonstration
+<a id="a-repeatable-first-demonstration"></a>
+
+## First demonstration
 
 1. Select **Prius benchmark**, **Synthetic loop · AI demo**, and
    **Centerline (default)**. Leave **Cell size (max)** at **1 m** and
@@ -101,7 +103,9 @@ For a five-minute presentation with deeper optional demonstrations, follow the
 [team demo brief](team_demo_brief.md). Read actual current results from the app;
 numbers in historical validation documents describe their stated configurations.
 
-## Choose the calculation deliberately
+<a id="choose-the-calculation-deliberately"></a>
+
+## Simulation modes and their limits
 
 | Route | What it calculates | How to interpret it |
 |---|---|---|

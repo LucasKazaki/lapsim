@@ -37,7 +37,7 @@ normalization and nonpositive denominator cases cannot produce a winner.
 One-lap and equal ten-lap strata are regression-tested separately.
 
 The caller must freeze field membership and mark partial fields provisional.
-Our six-course tournament averages the six course subtotals equally, only
+The proposed six-course tournament averages the six course subtotals equally, only
 for candidates with full valid coverage; that aggregation is a tournament
 choice rather than a rulebook formula. Preserve fastest, lowest-energy and
 time-energy Pareto views separately. Power/voltage are feasibility constraints,

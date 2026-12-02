@@ -2,7 +2,9 @@
 
 Consolidated **11 October 2026** for ENME408/Terps Racing LapSim. Repository baseline reviewed: `67b3659a4d9dcf88a7074fb52b526f19d9aee30b`.
 
-## Read by purpose
+<a id="read-by-purpose"></a>
+
+## Research index
 
 | Document | Contents |
 |---|---|
@@ -16,7 +18,9 @@ Consolidated **11 October 2026** for ENME408/Terps Racing LapSim. Repository bas
 
 Source identifiers **S01-S50** refer to the preserved catalogue. **F identifiers** refer to the F1 report's sources (F12 unused). **N01-N23** refer to the additional-program report. Identifiers are not a count of unique URLs or distinct teams: a manufacturer can support several programs, and a case study can have several source locators.
 
-## Most useful conclusions for this repository
+<a id="most-useful-conclusions-for-this-repository"></a>
+
+## Engineering recommendations
 
 The research supports investing first in a consistent signal/quality contract, realistic actuator and regeneration constraints, fixed-clock controller tests, and multi-channel model correlation. It does not justify replacing the existing simulator with a game or purchasing professional motion hardware before those interfaces and models are credible.
 

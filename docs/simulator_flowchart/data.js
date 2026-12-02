@@ -27,7 +27,7 @@
     build.branches.push(inventory.root);
     build.meta.sourceCatalog = inventory.counts;
     build.meta.version = 2;
-    build.meta.subtitle = "Explore the simulator, equations, and every declared source variable offline";
+    build.meta.subtitle = "Explore simulator subsystems, equations, assumptions, and source files.";
   }
   const root=build.N(build.root.id,build.root.title,build.root.kind,build.root.status,build.root.summary,build.root.extra,build.branches);
   window.LAPSIM_FLOWCHART_DATA={meta:build.meta,root};

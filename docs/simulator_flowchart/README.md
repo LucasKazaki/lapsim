@@ -92,7 +92,7 @@ reduced-motion, increased-contrast, and reduced-transparency preferences.
 | `experimental` | Implemented research/diagnostic route with explicit limits. |
 | `assumption` | Scenario input or inherited parameter, not measured evidence. |
 | `limitation` | Boundary on interpreting a result. |
-| `future` | Replacement seam or evidence gate, not current physics. |
+| `future` | Proposed model replacement or required evidence; not implemented physics. |
 
 These labels describe software status and evidence, not predictive accuracy.
 Passing implementation or numerical checks does not validate the team car.
@@ -158,7 +158,9 @@ focus/hierarchy, reduced motion, complete expansion, bounded overview DOM size,
 and console errors. `NODE_PATH` can point to preinstalled Playwright packages.
 See [QA.md](QA.md) for the release verification record.
 
-## Why this format
+<a id="why-this-format"></a>
+
+## Scope of the interactive map
 
 The root README supplies a compact Mermaid overview. This repository-owned SVG
 viewer supplies deeper disclosure, source evidence, variable inspection,

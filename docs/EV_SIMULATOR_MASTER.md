@@ -32,7 +32,8 @@ recipes remain excluded pending the low-speed motor-lag, battery acceptance and
 brake-blending qualification. Additional energy strategies are research ideas
 until individually implemented and tested.
 
-The latest independently audited standing-start AWD **development** record reaches
+In the 3 November 2026 snapshot, the independently audited standing-start AWD
+**development** record reaches
 9.000 simulated seconds, 43.917 m of source-track progress and 3.168 Wh net
 battery depletion, with **zero completed laps**. The published values are
 rounded for display; internal evidence retains full precision. These are
@@ -48,13 +49,13 @@ and exact initial guard samples of the older producer remain unproved;
 the lineage is therefore development-only. The source registry's qualification
 flags have not been promoted from this partial record.
 
-The latest isolated operational repair binds a worker log reader's post-join
+The isolated operational repair in that snapshot binds a worker log reader's post-join
 error and closure state through the inner, root and caller receipts. Its
 75 qualification cases and five added regression definitions are **unrun**.
-The latest process-ownership preflight was denied before process creation
+The process-ownership preflight in that snapshot was denied before process creation
 because automatic review retained a source-only/runtime-probe restriction.
 No qualification, lease acquisition or numerical run followed that denial.
-Current global process and lease availability is unknown. Expired/retired
+Global process and lease availability was unknown at that date. Expired/retired
 allocations are closed and cannot be reused.
 
 This publication is a reviewed source-and-research snapshot, not a release of

@@ -2,38 +2,51 @@
 
 ## Start here
 
-- [Web simulator](https://lapsim-team-lab.kazagpt.chatgpt.site/) — Earlier browser-compute build; run a prescribed-path lap on your own device.
+- [Web simulator](https://lapsim-team-lab.kazagpt.chatgpt.site/) — Calculate a prescribed-path lap in your browser.
 - [Interactive physics flowchart](https://lapsim-team-lab.kazagpt.chatgpt.site/map/index.html) — Expand the hosted simulator's architecture, equations, and declared source variables.
-- [Interactive tournament review](https://lucaskazaki.github.io/lapsim/tournament/) — Compare bundled prior R11 controller results and ghost replays; the new six-course campaign is not included.
-- [Tournament ghost video](https://lucaskazaki.github.io/lapsim/tournament/video.html) — Watch the 42-second saved R11 replay with the fastest accepted result highlighted and separate course chapters.
+- [Torque-control tournament results](https://lucaskazaki.github.io/lapsim/tournament/) — Review recorded R11 simulation results by course and control strategy. The six-course campaign is not included.
+- [Recorded tournament replay](https://lucaskazaki.github.io/lapsim/tournament/video.html) — Watch the 42-second R11 simulation replay, with the fastest accepted result highlighted and chapters for each course.
 - [Simulator source](src/) — Browse the Python simulator modules and vehicle-model implementation.
 - [Browser simulator guide](docs/web_simulator.md) — Read supported inputs, limitations, build steps, and browser verification notes.
 - [Controller source guide](docs/controller_source.md) — Reproduce the imported Python and host-C controller evidence and inspect its validation limits.
 
-Simulate endurance, acceleration, and skidpad from a distance-indexed controls
-profile and track. Every event returns estimated points, timing, energy,
-completion status, and aligned component telemetry through one result type.
+LapSim simulates Formula SAE endurance, acceleration, and skidpad using a
+course and a distance-indexed control profile. Each event returns estimated
+points, time, energy, completion status, and synchronized component telemetry.
+
+The browser simulator and tournament viewer are separate publications. The
+simulator estimates performance along a prescribed path; the tournament viewer
+displays recorded simulation results. Neither provides measured vehicle
+performance or official competition results.
 
 The vehicle is composed from independently replaceable motor, inverter,
 chain-drive, battery, aero, chassis, suspension, tire, and brake models. The
-included implementations are intentionally simple baselines; their interfaces
-are stable seams for higher-fidelity models.
+included implementations are baseline models with defined interfaces for
+substituting higher-fidelity models.
 
 `vehicle_model/vehicle.py` is the top-level coordinator. Component files are
 organized by the `electrical`, `aero`, `powertrain`, and `mech` subteam
 packages, while the root `vehicle_model` package continues to re-export the
 main classes for concise imports.
 
-## Browser simulator and shareable physics map
+<a id="browser-simulator-and-shareable-physics-map"></a>
+
+## Browser simulator and physics map
 
 The team browser release combines a prescribed-path lap simulator, the full
 expandable source/physics map, and [driving-control research](docs/simulator_research.md).
-Publication destination: [LapSim Team Lab](https://lapsim-team-lab.kazagpt.chatgpt.site).
-The hosted simulator is a separate earlier build: its manifest check on
-16 October 2026 recorded `651d843ad6696989a612886e867c7a4b7140dfb6`.
-The newer simulator changes below require a source checkout or internal build;
-they are not included in that hosted simulator. The separately linked GitHub
-Pages tournament review replays saved prior R11 results.
+Hosted site: [LapSim Team Lab](https://lapsim-team-lab.kazagpt.chatgpt.site).
+The hosted simulator's manifest was verified on 16 October 2026 at revision
+`651d843ad6696989a612886e867c7a4b7140dfb6`. Features described below require a
+source checkout or internal build unless the deployed manifest records them.
+The separate GitHub Pages tournament viewer displays saved R11 results.
+
+As of 2 December 2026, [draft PR #175](https://github.com/LucasKazaki/lapsim/pull/175)
+proposes an opt-in standing-start finish configuration for the synthetic stadium
+fixture. It is not merged and does not establish a completed, matched skidpad
+torque-control tournament. The R11 archive is historical; a new replay requires
+an eligible closed-loop simulation comparison with the same course, vehicle,
+driver and test conditions, varying only the torque-control strategy.
 
 The browser runs the existing Python physics in a module worker. It loads the
 pinned scientific runtime on first use, needs an internet connection, and keeps
@@ -67,7 +80,7 @@ python -m lapsim.experiments.basic_dynamics --replay bicycle-run.json
 ```
 
 Desktop JSON save/load verifies numerical replay before displaying an imported
-result. Browser JSON and CSV exports contain actual calculated samples; the
+result. Browser JSON and CSV exports contain calculated samples; the
 JSON replays through the command above. Model parameters, SI units, solver,
 source revision, clock periods and validity assumptions are inspectable in
 each record. See the [equations and acceptance contract](docs/dynamic_bicycle_contract.md).
@@ -75,19 +88,19 @@ each record. See the [equations and acceptance contract](docs/dynamic_bicycle_co
 ## Constrained rear-drive control study
 
 Open **Four-wheel lab → Controlled A/B study** on desktop, or **Torque control**
-in a locally built browser edition. Both allocation strategies execute real
-controller, constrained actuator and four-wheel plant loops with identical
-inputs. Inspect actual speed/slip/energy, proposed/guarded/limited/actual torque,
-contact forces and faults; save JSON and open it for checked replay. The
+in a locally built browser edition. Both strategies use the same simulation
+inputs and run the controller, constrained actuator, and four-wheel plant.
+Compare speed, slip, energy, proposed, guarded, limited, and achieved torque,
+contact forces, and faults. Save and reopen the JSON record to verify replay. The
 independent rear-actuator topology and all parameters are synthetic assumptions.
-Nominal launch can produce identical A/B results; no improvement is invented.
+Both strategies can produce identical results under nominal launch conditions.
 
 ```text
 python -m lapsim.experiments.control_study --case split_grip --output comparison.json
 python -m lapsim.experiments.control_study --replay comparison.json
 ```
 
-Python is the ordinary UI backend. Optional host C and actual generic QEMU
+Python is the default UI backend. Optional host C and generic QEMU
 STM32F405 firmware use explicit command-line backends against the same PC plant.
 They never silently fall back to Python. See the [control lab guide](docs/closed_loop_lab.md)
 for commands, source identities, physics/transport contracts and the separate
@@ -119,12 +132,12 @@ python -m lapsim.experiments.component_study --replay component.json
 ```
 
 See the [component study guide](docs/component_study.md) for equations, assumptions,
-actual optional CalculiX refinement evidence and reusable tool decisions.
+optional CalculiX refinement results and tool selection.
 
 ## Build the Windows app for internal review
 
-The build produces **`LapSim-Windows-x64.zip`**. No new public release is being
-published during this run. When supplied as a reviewed internal package, extract
+The build produces **`LapSim-Windows-x64.zip`**. Building this archive does not
+publish a GitHub Release. When supplied as a reviewed internal package, extract
 it and double-click **`LapSim.exe`** on Windows x64; recipients do not need Python.
 The single-file executable includes the runtime and mandatory course data.
 The ZIP also includes offline documentation, the expandable simulator map,
@@ -183,10 +196,13 @@ flowchart LR
   replay evidence, and packaged-app smoke checks.
 - [Interactive simulator map](docs/simulator_flowchart/README.md): controls,
   equation-level coverage, model-status labels, and maintenance instructions.
+- [Public documentation style](docs/public_copy_style.md): wording, evidence,
+  navigation, and accessibility standards for public material.
 - [Engineering handoff](docs/engineering_handoff.md): the complete software,
   math, GUI, data, verification, and model-limit walkthrough for a new lead.
 - [Engineering handoff PDF](output/pdf/LapSim_Engineering_Handoff.pdf): a
-  formatted copy of the same source report for review and sharing.
+  previously formatted handoff report; consult the linked source document for
+  current wording and status.
 - [Architecture](docs/architecture.md): package boundaries, data flow, state,
   and parameter ownership.
 - [Event simulation](docs/event_simulation.md): the shared profile/track API,
@@ -723,7 +739,7 @@ $env:PYTHONPATH=(Resolve-Path src)
 
 The implementation is grouped under `lapsim.courses`, `lapsim.solvers`,
 `lapsim.events`, and `lapsim.optimization`. The root `lapsim` package is the
-stable public facade; Michigan data remains confined to scoring presets and
+public import interface; Michigan data remains confined to scoring presets and
 analysis inputs.
 
 ## 75 m acceleration simulation
@@ -740,7 +756,7 @@ experiment without editing the script.
 
 ## Portable controller source
 
-The scoped ENME408 Python/C controller now lives under `controller/`, with
+The ENME408 Python/C controller is under `controller/`, with
 original Git-blob hashes and immutable historical receipts. Follow
 [the one-repository controller commands](docs/controller_source.md) to verify
 the source import, run reference tests and execute the five-owner native C
