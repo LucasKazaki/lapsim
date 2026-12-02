@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="LapSim source map, public Light research source, and clearly dated historical R11 simulation replays.">
+  <meta name="description" content="LapSim Formula SAE simulator documentation, torque-control research, and historical R11 simulation results.">
   <meta name="robots" content="index,follow">
   <link rel="canonical" href="https://lucaskazaki.github.io/lapsim/">
-  <title>LapSim | Source, map and replay archive</title>
+  <title>LapSim: Formula SAE simulator project</title>
   <script>
     // Preserve existing root-fragment map bookmarks; the ordinary root is the overview.
     (() => {
@@ -33,41 +33,42 @@
   <a class="skip" href="#overview">Skip to overview</a>
   <main id="overview">
     <header>
-      <p class="eyebrow">Formula SAE event simulator · Public project</p>
+      <p class="eyebrow">Formula SAE event simulator</p>
       <h1>LapSim</h1>
-      <p class="lede">Explore the implementation, inspect public research source, or replay a dated simulation archive. Each has its own evidence boundary.</p>
+      <p class="lede">LapSim is a Formula SAE vehicle simulation project for studying lap performance and torque-control strategies. This site provides a source map, public research code, and recorded simulation results.</p>
     </header>
-    <section class="grid" aria-label="Explore LapSim">
+    <section class="grid" aria-label="LapSim project resources">
       <article>
         <span class="tag">Interactive source map</span>
-        <h2>Understand the simulator</h2>
-        <p>Browse the existing architecture, equations and subsystem links. This navigation refresh retains the map snapshot; it does not update the physics or certify vehicle accuracy.</p>
+        <h2>Simulator architecture and equations</h2>
+        <p>Browse the simulator's components, equations, and source files. The interactive map describes an earlier source snapshot; its model content has not changed in this update.</p>
         <p><a href="docs/simulator_flowchart/">Open the interactive map</a></p>
-        <p><a href="https://github.com/LucasKazaki/lapsim/tree/6d6f355221c66047a83003ff6ccc8ccc63467c75">Inspect the referenced public source revision</a></p>
+        <p><a href="https://github.com/LucasKazaki/lapsim/tree/6d6f355221c66047a83003ff6ccc8ccc63467c75">View the referenced source revision</a></p>
+        <p><a href="https://lapsim-team-lab.kazagpt.chatgpt.site/">Run the separate browser simulator</a> to explore a prescribed-path lap.</p>
       </article>
       <article>
         <span class="tag">Source only</span>
-        <h2>Light research source</h2>
-        <p>The AWD torque-control archive and separate WASD/gearbox-efficiency experiment have different topology and evidence scopes. They are source for review, not a browser-ready release or a new tournament result.</p>
+        <h2>Light torque-control research</h2>
+        <p>Review the all-wheel-drive torque-control source and a separate experiment on keyboard driving and gearbox efficiency. The archived code does not establish a working browser release or a new tournament result.</p>
         <p><a href="https://github.com/LucasKazaki/lapsim/blob/6d6f355221c66047a83003ff6ccc8ccc63467c75/research/light/README.md">AWD source archive and limits</a></p>
         <p><a href="https://github.com/LucasKazaki/lapsim/blob/6d6f355221c66047a83003ff6ccc8ccc63467c75/research/light/public-light-wasd-gear-ab-20261119/README.md">WASD and gearbox experiment source</a></p>
       </article>
       <article>
         <span class="tag">Historical R11 · 26 October 2026</span>
-        <h2>Replay the archive</h2>
-        <p>Inspect bundled prior R11 simulated strategies and their recorded time/energy tradeoffs. These are historical results, separate from subsequent AWD standing-start work.</p>
+        <h2>R11 controller comparison</h2>
+        <p>Compare lap time and energy use across controller strategies from the saved R11 simulation. These results date to 26 October 2026 and are separate from later all-wheel-drive standing-start work.</p>
         <p><a href="tournament/">Open historical R11 replay</a></p>
         <p><a href="tournament/video.html">Watch historical R11 ghost video</a></p>
       </article>
     </section>
-    <section class="notice" aria-label="Evidence and publication scope">
-      <h2>What this website establishes</h2>
-      <p>The map explains source, the Light links expose source archives, and the replay shows bundled saved simulations. This page supplies no new laps, current native-run status, calibrated-car prediction, official points or universal winner.</p>
-      <p>The historical video highlights fastest only. Read each archive's own assumptions and coverage before comparing it with another model or drivetrain.</p>
-      <p><a href="https://github.com/LucasKazaki/lapsim/blob/6d6f355221c66047a83003ff6ccc8ccc63467c75/README.md">Project guide at the referenced source revision</a> · <a href="public-site.json">Publication scope and source identities</a></p>
-      <p class="source">Navigation refresh: 20 November 2026. Referenced public source <code>6d6f355221c66047a83003ff6ccc8ccc63467c75</code>. Retained map and R11 asset base <code>d521dd5282c20c31a6a964ea4d88e4b34a004974</code>.</p>
+    <section class="notice" aria-label="Publication scope and limitations">
+      <h2>Publication scope and limitations</h2>
+      <p>This website describes the software and displays saved simulation results. It does not establish new lap results, current native simulator compatibility, measured performance of the team car, official Formula SAE points, or a controller that performs best under all conditions.</p>
+      <p>The historical video highlights the fastest accepted run. The interactive review also compares energy use and simulated points under its stated scoring assumptions.</p>
+      <p><a href="https://github.com/LucasKazaki/lapsim/blob/6d6f355221c66047a83003ff6ccc8ccc63467c75/README.md">Project guide at the referenced source revision</a> | <a href="public-site.json">Publication details and source revisions</a></p>
+      <p class="source">Website copy updated: 2 December 2026. Referenced public source <code>6d6f355221c66047a83003ff6ccc8ccc63467c75</code>. Retained map and original R11 asset base <code>d521dd5282c20c31a6a964ea4d88e4b34a004974</code>.</p>
     </section>
   </main>
-  <footer>Public navigation and archival replay · No simulator computation is started by this overview.</footer>
+  <footer>This overview and the recorded replays do not run the simulator.</footer>
 </body>
 </html>

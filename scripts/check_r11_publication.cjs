@@ -9,7 +9,7 @@ const sourceRoot = path.join(root,".r11-reviewed-source");
 const names = ["README.md","app.js","data.js","data.json","index.html","parameter_display.js","scoring.js","style.css","test-bundled.cjs","video.html"];
 const publicationNotice = "<p class=\"muted\">Course-source notice: repository layouts derived from <a href=\"https://github.com/AMZ-Racing/fssim/tree/cf652d8d3f1e13031dad3fb75eb3d4e6fbaaeff4\">AMZ Racing FSSIM</a> retain the <a href=\"AMZ-FSSIM-LICENSE.md\">upstream MIT notice</a>. Processed approximate maps and this synthetic replay do not establish the source vehicle's accuracy. Per-course provenance remains in the bundled review JSON; this notice does not license other project material.</p>";
 const readmeNotice = "\n## Pages publication notice\n\nAMZ Racing FSSIM source layouts used by repository course inputs are pinned at\n[cf652d8d3f1e13031dad3fb75eb3d4e6fbaaeff4](https://github.com/AMZ-Racing/fssim/tree/cf652d8d3f1e13031dad3fb75eb3d4e6fbaaeff4).\nTheir [upstream MIT notice](AMZ-FSSIM-LICENSE.md) is retained unchanged. Processed\napproximate maps and synthetic replay are not validation of this car. Individual\ncourse provenance remains in the bundled review JSON. This notice applies to AMZ\nmaterial and supplies no new license for other project code or data.\n";
-const sourceCommit = "6d6f355221c66047a83003ff6ccc8ccc63467c75";
+const sourceCommit = "4727ae6f65791f6a58c07f2aa075219d90e8e9cf";
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 function writeEvidence(name, evidence) {
   fs.mkdirSync(path.join(root,"audit"),{recursive:true});
@@ -24,7 +24,9 @@ function sourceCheck() {
     if (name === "index.html") {
       const text = source.toString("utf8"), old = '<a href="../../">LapSim / source map</a>';
       assert.equal(text.split(old).length-1,1,"Exactly one source map anchor must be transformed");
-      expected = Buffer.from(text.replace(old,'<a href="../docs/simulator_flowchart/">LapSim / source map</a>').replace("<footer>Synthetic engineering evidence",publicationNotice+"\n<footer>Synthetic engineering evidence"));
+      const footer = "<footer>Simulation results only. No official FSAE points, calibrated-car predictions, or universal winning strategy.</footer>";
+      assert.equal(text.split(footer).length-1,1,"Exactly one reviewed footer must receive the scoped publication notice");
+      expected = Buffer.from(text.replace(old,'<a href="../docs/simulator_flowchart/">LapSim / source map</a>').replace(footer,publicationNotice+"\n"+footer));
     }
     if (name === "README.md") expected = Buffer.from(source.toString("utf8")+readmeNotice);
     const actual = fs.readFileSync(path.join(root,"tournament",name));
@@ -64,7 +66,7 @@ async function browserCheck() {
       assert.match(await page.locator("#three-winners").innerText(),/awd-p4-fsg/);
       assert.match(await page.locator("#three-winners").innerText(),/awd-p0-fsg/);
       assert.match(await page.locator("#three-winners").innerText(),/awd-p3-fsg/);
-      assert.match(await page.locator("body").innerText(),/historical R11 snapshot/i);
+      assert.match(await page.locator("body").innerText(),/R11 results recorded on 26 October 2026/i);
       assert.match(await page.locator("body").innerText(),/not official event points/i);
       assert.equal(await page.locator("header a").getAttribute("href"),"../docs/simulator_flowchart/");
       for (const [criterion,winner] of [["time","awd-p4-fsg"],["energy","awd-p3-fsg"],["points","awd-p0-fsg"]]) {
@@ -75,7 +77,10 @@ async function browserCheck() {
       await page.screenshot({path:`/tmp/lapsim-r11-publication-${viewport.width}.png`,fullPage:true});
     }
     await page.goto(base+"tournament/video.html");
-    assert.match(await page.locator("body").innerText(),/Historical fastest-only highlight/);
+    assert.match(await page.locator("body").innerText(),/highlights the fastest eligible completed round in each course chapter/i);
+    assert.match(await page.locator("body").innerText(),/does not include the six-course campaign or a new torque control tournament/i);
+    assert.match(await page.locator("#video-description").innerText(),/silent, 42-second recording/i);
+    assert.equal(await page.locator("#video").getAttribute("aria-describedby"),"video-description");
     const video = page.locator("#video");
     await page.waitForFunction(() => { const v=document.getElementById("video"); return v.readyState>=1 && Number.isFinite(v.duration) && v.duration>0; });
     await video.evaluate(v => {v.muted=true;});

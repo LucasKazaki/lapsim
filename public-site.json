@@ -1,15 +1,31 @@
 {
   "schema": "lapsim.public-navigation-publication.v1",
-  "updatedUtcDate": "2026-11-20",
-  "publicationKind": "static_landing_and_map_navigation_with_historical_R11_presentation",
+  "updatedUtcDate": "2026-12-02",
+  "publicationKind": "static_copy_refresh_with_retained_historical_R11_presentation",
   "referencedPublicSourceCommit": "6d6f355221c66047a83003ff6ccc8ccc63467c75",
   "retainedMapAndReplayBaseCommit": "d521dd5282c20c31a6a964ea4d88e4b34a004974",
   "scope": [
     "index.html",
     "docs/simulator_flowchart/index.html",
+    "docs/simulator_flowchart/data/core.js",
     "public-site.json",
     "tournament/"
   ],
+  "copyRefresh": {
+    "basePagesCommit": "eb123568bebbfe42e4c18a8a3f02656f8743b25e",
+    "maintainedPresentationSourceCommit": "4727ae6f65791f6a58c07f2aa075219d90e8e9cf",
+    "scope": [
+      "index.html",
+      "docs/simulator_flowchart/index.html",
+      "docs/simulator_flowchart/data/core.js",
+      "public-site.json",
+      "tournament/index.html",
+      "tournament/app.js",
+      "tournament/video.html",
+      "tournament/README.md"
+    ],
+    "description": "Copy-only changes to the landing page, flowchart headings and metadata, and historical R11 tournament presentation. Map structure, equations, model calculations, historical R11 numerical records, scoring logic, media, and licenses are unchanged."
+  },
   "historicalReplay": {
     "label": "R11",
     "date": "2026-10-26",

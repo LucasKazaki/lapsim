@@ -1,9 +1,14 @@
-# E17 presentation: static tournament review
+# Torque-control tournament review
 
-This additive page projects the accepted R11 snapshot at `4e1eeaf`; numerical
-source remains `bee54e7`. It does not run a numerical campaign or change a controller.
-Existing map URLs are retained. The pending new six-course campaign is explicitly
-absent. The unpaired p5 immigrant is displayed but excluded from selection.
+This viewer displays the recorded R11 results accepted at commit `4e1eeaf`;
+the numerical source is commit `bee54e7`. It does not execute simulations or
+modify controllers. Existing map URLs are retained. The six-course campaign is
+not included. The unpaired p5 entrant is displayed but excluded from ranking.
+
+As of 2 December 2026, no new matched torque-control tournament is published
+here. [Draft PR #175](https://github.com/LucasKazaki/lapsim/pull/175) proposes a
+finite-finish configuration for the synthetic stadium fixture; it is not a
+completed matched comparison. The video is the archived R11 simulation replay.
 
 [Open the published review](https://lucaskazaki.github.io/lapsim/tournament/)
 or [watch the saved video](https://lucaskazaki.github.io/lapsim/tournament/video.html).
