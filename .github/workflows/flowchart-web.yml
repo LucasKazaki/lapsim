@@ -56,7 +56,7 @@ jobs:
       - name: Check out the reviewed public R11 source
         uses: actions/checkout@v4
         with:
-          ref: 6d6f355221c66047a83003ff6ccc8ccc63467c75
+          ref: 4727ae6f65791f6a58c07f2aa075219d90e8e9cf
           path: .r11-reviewed-source
           persist-credentials: false
           sparse-checkout: |

@@ -1,1 +1,30 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LapSim | Tournament ghost video</title><link rel="stylesheet" href="style.css"></head><body><main><a href="./">Interactive tournament review</a><h1>Tournament ghost video</h1><p class="notice">Prior stable R11 snapshot — 26 October 2026, evidence 18:15 UTC. This is not the new six-course campaign.</p><p class="notice">Historical fastest-only highlight. The interactive review now defaults to a separate simulated endurance + efficiency criterion; this unchanged video does not show that combined-score selection.</p><video id="video" controls preload="metadata" style="width:100%;max-width:1200px" poster="tournament-r11-stable.preview.png"><source src="tournament-r11-stable.mp4" type="video/mp4"></video><p><button id="start">Play video</button> <a href="tournament-r11-stable.mp4" download>Download MP4</a></p><p>42 seconds · three separate course chapters · synchronized saved poses · fastest accepted round highlighted. The unpaired immigrant cannot win. Lower-energy policies show a different tradeoff.</p><p>Source acceptance 4e1eeaf; numerical checkpoint bee54e7. Synthetic engineering evidence, no official points or universal winner. Vehicle bodies are illustrative.</p></main><script>document.getElementById('start').addEventListener('click',()=>document.getElementById('video').play());</script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LapSim | October 2026 tournament replay video</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body><main>
+  <a href="./">Interactive tournament review</a>
+  <h1>October 2026 tournament replay</h1>
+  <p class="notice">Historical R11 simulation, recorded on 26 October 2026 at 18:15 UTC. This recording does not include the six-course campaign or a new torque control tournament.</p>
+  <p>The video highlights the fastest eligible completed round in each course chapter. The interactive review also provides a separate simulated endurance and efficiency score; that combined-score selection is not shown in this recording.</p>
+  <video id="video" controls preload="metadata" style="width:100%;max-width:1200px" poster="tournament-r11-stable.preview.png" aria-label="Silent historical R11 torque control simulation replay" aria-describedby="video-description">
+    <source src="tournament-r11-stable.mp4" type="video/mp4">
+    <p>Your browser cannot play this video. <a href="tournament-r11-stable.mp4">Download the MP4</a>.</p>
+  </video>
+  <p><button id="start" type="button">Play video</button> <a href="tournament-r11-stable.mp4" download>Download MP4</a></p>
+  <section class="panel" aria-labelledby="video-description-title">
+    <h2 id="video-description-title">Video description</h2>
+    <p id="video-description">This silent, 42-second recording shows synchronized saved vehicle trajectories from three simulated courses. Each chapter highlights the fastest eligible completed round and reports the lowest net energy result. The displayed vehicles do not interact; their shapes are illustrative.</p>
+    <ul>
+      <li>0–14 s: FSSIM FSG map approximation. Fastest: awd-p4-fsg, 477.196 s and 126.913 Wh. Lowest net energy: awd-p3-fsg, 493.516 s and 77.795 Wh.</li>
+      <li>14–28 s: Synthetic technical slalom. Fastest: awd-p4-tech, 413.202 s and 90.695 Wh. Lowest net energy: awd-p2-tech, 434.716 s and 70.584 Wh.</li>
+      <li>28–42 s: Synthetic R11 holdout course. Fastest: holdout-p1, 520.497 s and 124.462 Wh. Lowest net energy: holdout-p2, 536.585 s and 96.658 Wh.</li>
+    </ul>
+    <p>Unmatched or excluded candidates cannot rank. <a href="./">Inspect the full recorded results and exclusions.</a></p>
+  </section>
+  <p>Source acceptance commit: <code>4e1eeaf</code>. Numerical checkpoint: <code>bee54e7</code>. These are simulated results, not official competition points or a validated team-car prediction.</p>
+</main><script>document.getElementById('start').addEventListener('click',()=>document.getElementById('video').play());</script></body></html>

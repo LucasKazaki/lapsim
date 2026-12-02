@@ -30,6 +30,9 @@ if (!base || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(base)) throw Error("A fixed r
     assert.equal(response.status(),200);
     const manifest = await response.json();
     assert.equal(manifest.referencedPublicSourceCommit,"6d6f355221c66047a83003ff6ccc8ccc63467c75");
+    assert.equal(manifest.copyRefresh.maintainedPresentationSourceCommit,"4727ae6f65791f6a58c07f2aa075219d90e8e9cf");
+    assert.equal(manifest.historicalReplay.mediaChanged,false);
+    assert.equal(manifest.historicalReplay.newNumericalResultsIncluded,false);
     assert.equal(manifest.retainedMapAndReplayBaseCommit,"d521dd5282c20c31a6a964ea4d88e4b34a004974");
     assert.equal(manifest.newSimulationResultsIncluded,false);
     await page.goto(base+"?review=public#lapsim");
