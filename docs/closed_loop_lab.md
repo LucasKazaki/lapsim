@@ -65,7 +65,9 @@ refuse an overlapping replacement, which is reported as an error while a
 complete saved record remains. Replay output cannot alias its input, including
 through a hard link.
 
-## What the loop calculates
+<a id="what-the-loop-calculates"></a>
+
+## Controller and plant calculations
 
 At each integer boundary the runner applies reset, samples sensors, delivers due
 messages in arrival order, rejects invalid epochs/duplicates/out-of-order data,

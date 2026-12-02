@@ -1,9 +1,10 @@
 # Windows release and reproducible build
 
-16 October 2026: public release/site deployment are deferred by the owner.
-The commands below build internal review artifacts. The current source startup
-is [the one-command bootstrap](setup.md); wheels/sdists now contain the declared
-resource/controller closure. The existing hosted site is a separate older build.
+On 16 October 2026, the owner deferred public application and site release.
+The commands below build artifacts for internal review. See [source setup](setup.md)
+for the bootstrap process; the wheels and source distribution include the
+declared resource and controller files. The hosted browser simulator has its
+own deployment history.
 
 The team distribution is `LapSim-Windows-x64.zip`. Its main application is
 `LapSim.exe`, a single-file Windows x64 PyInstaller build. The executable

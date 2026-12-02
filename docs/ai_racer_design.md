@@ -128,7 +128,9 @@ the existing AI comparison. [TUM FTM's trajectory format](https://github.com/TUM
 also defines track widths relative to a named reference line and its normals;
 the reference line is therefore part of the meaning of each width.
 
-## Why the default recorded track needs an honest comparison
+<a id="why-the-default-recorded-track-needs-an-honest-comparison"></a>
+
+## Geometry limitations of the default recorded course
 
 `analysis/data/track/gnss_imu_endurance_track.csv` contains 989 m of distance-indexed curvature for the current solver, but its separately fused x/y drawing does not form the same numerical path. The repeatable `SpatialTrack.geometry_audit()` reports **1,012.35 m of x/y chord length**, 0.760 m endpoint mismatch, and **1,441 of 1,978 map chords longer than their assigned station distance**, with 45.23 m total positive excess. Any one such chord is impossible for a path of its assigned length. The largest absolute difference between a prescribed constant-curvature arc's chord **length** and its plotted map-cell chord length is **0.235787 m**; this local check detects defects that can cancel in whole-lap turn and closure totals, although it does not check chord direction. The stored curvature integrates to **3.657937 rad** of signed turn versus **6.283185 rad** of x/y winding. Integrating the stored constant-curvature cells from the first plotted chord heading leaves a **542.633 m** position-closure gap. These are geometry diagnostics, not a simulated vehicle pose. The Analysis tab visibly warns about the mismatch. The track has no measured left/right cone boundary or width. Its metadata describes a fusion of registered schematic geometry and corrected IMU curvature, not a geometrically consistent surveyed corridor.
 

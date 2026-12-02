@@ -7,7 +7,8 @@ The current architecture is documented in docs/engineering_handoff.md.
 For executable matched torque-control studies, read docs/closed_loop_lab.md.
 Desktop: Four-wheel lab -> Controlled A/B study. Browser: Torque control.
 Basic dynamics opens the separate synthetic dynamic bicycle by default.
-Public release/site deployment are deferred by the owner during this run.
+The hosted simulator and tournament results are separate publications. Consult
+the README for their links and deployment status.
 
 SOURCE CHECKOUT - existing Windows route
 Install a supported 64-bit Python with Tk as described in the README, then run:
@@ -17,7 +18,7 @@ The script finds its own checkout, even when called from another directory.
 Setup may need internet access to install dependencies. The public synthetic
 example must not require private team data, an AI account or hardware.
 
-PORTABLE PACKAGE - when supplied as an actual reviewed release ZIP
+PORTABLE PACKAGE - reviewed release ZIP
 Extract LapSim-Windows-x64.zip and double-click LapSim.exe; Python is bundled.
 Select "Synthetic loop · AI demo" from Course and run a centerline lap.
 Click Simulator map to inspect the flowchart, equations and source references.
@@ -35,11 +36,11 @@ docs/controller_testing_contract.md, docs/stm32_development_path.md.
 The contracts distinguish implemented source from remaining gates. Actual code
 now includes a dynamic bicycle, same-repo controller, constrained closed loop,
 native C and a generic virtual F405 bench. Physical PIL remains unavailable.
-Consult exact PR/check evidence; documentation alone is not completion proof.
+Check the linked pull requests and test results for implementation status.
 
 The fused course has a documented geometry mismatch; use synthetic geometry
 for coherent demonstrations. The lap model, four-wheel experiment and torque
 receipt viewer have different scopes. Synthetic results and software tests do
 not establish real-car accuracy or validated torque-control gains.
-No new team data are available. Normal simulator startup must not connect to
+The public synthetic demonstration does not require new team data. Normal startup must not connect to
 or flash a board, transmit CAN commands or operate vehicle hardware.

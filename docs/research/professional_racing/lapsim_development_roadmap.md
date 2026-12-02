@@ -6,7 +6,9 @@ This is a proposed engineering backlog, not a claim that the changes below have 
 
 Sources are indexed in [F1](f1_teams_and_telemetry.md), [additional professional programs](additional_professional_teams.md), and the [prior 50-source catalogue](formula_racing_research_catalogue_2026-10-10.md). The machine-readable task list is [backlog.json](backlog.json).
 
-## 1. Start from what this repository already has
+<a id="1-start-from-what-this-repository-already-has"></a>
+
+## 1. Existing simulator capabilities
 
 The following was established from the live README, architecture documentation, four-wheel documentation, source-profile documentation, and the beginning of the tyre implementation. These are repository observations, not independent validation of their physical accuracy.
 

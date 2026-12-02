@@ -1,4 +1,4 @@
-# Reproduce the controller from LapSim only
+# Controller source and reproducible tests
 
 `controller/UPSTREAM.md` and `controller/import-manifest.json` identify the
 scoped import. Original blobs are retained, with two build-wrapper relocation

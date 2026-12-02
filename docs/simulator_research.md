@@ -2,7 +2,9 @@
 
 Research checked 9 October 2026. This report compares publicly documented capabilities, not independently measured accuracy. Recommendations below are proposed interface and engineering work; they do not imply that those features have been added to LapSim.
 
-## What other simulators teach us
+<a id="what-other-simulators-teach-us"></a>
+
+## Comparison with other simulators
 
 A lap-time solver answers how quickly a model can complete a course under its assumptions. A driving simulator advances the vehicle's response to steering and pedal inputs; its path can depart from the intended line. A transient optimal-control solver can do the latter mathematics offline without providing a human driving interface. These are different useful modes, and a moving car animation alone does not distinguish them.
 
@@ -18,7 +20,9 @@ A lap-time solver answers how quickly a model can complete a course under its as
 
 No car-specific pressures, tire pressures, suspension settings or assistance settings from another simulator should be copied into this vehicle without matching hardware and calibration. Public product descriptions establish feature scope, not real-car validation of LapSim.
 
-## What this LapSim already implements
+<a id="what-this-lapsim-already-implements"></a>
+
+## Implemented LapSim capabilities as of 9 October 2026
 
 The following is based on the checked-out source. **Desktop** means exposed by the existing desktop workflow. **API** means implemented in Python but requires a suitable configuration/profile or additional interface. **Experiment** means the separate synthetic planar model.
 
@@ -54,7 +58,9 @@ When the denominator is zero, the bias is undefined. Equal front/rear pressure d
 
 Keep pedal input as a separate normalized 0–1 signal, with an explicit calibrated pedal-to-pressure/torque map if human controls are added. Preserve psi in the existing brake API; optional bar or kPa display conversion must not change calibration. Use N for regen force, W/kW for battery power, 0–1 internally for SOC, m/s internally for speed and radians internally for steering. Do not label tire pressure and brake pressure with an ambiguous “pressure” field.
 
-## Recommended driving styles and tweakable settings
+<a id="recommended-driving-styles-and-tweakable-settings"></a>
+
+## Proposed driving styles and adjustable settings
 
 iRacing's own setup guide describes trail braking as progressively releasing braking while turning and identifies throttle application point as a separate driver action. Its guidance is to compare incremental changes because setup adjustments have tradeoffs. [Official setup guide, pp. 19–21](https://ir-core-sites.iracing.com/members/pdfs/iRacing_Car_Setup_Guide_20100910.pdf) These concepts suggest **editable policies**, not a single “aggression” slider.
 
