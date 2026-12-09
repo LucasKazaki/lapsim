@@ -9,6 +9,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import isfinite
+from numbers import Real
+
+
+def validate_grip_value(value: float, name: str, *, allow_zero: bool = False) -> None:
+    """Reject nonnumeric or unrepresentable grip values at configuration time."""
+
+    requirement = "nonnegative" if allow_zero else "positive"
+    message = f"{name} must be a finite {requirement} number"
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(message)
+    try:
+        finite = isfinite(value)
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not finite or value < 0.0 or (not allow_zero and value == 0.0):
+        raise ValueError(message)
 
 
 def _valid_bounds(
@@ -52,8 +68,7 @@ class RectangularGripPatch:
 
     def __post_init__(self) -> None:
         _valid_bounds(self.x_min_m, self.x_max_m, self.y_min_m, self.y_max_m)
-        if not isfinite(self.friction_multiplier) or self.friction_multiplier < 0.0:
-            raise ValueError("friction_multiplier must be finite and nonnegative")
+        validate_grip_value(self.friction_multiplier, "friction_multiplier", allow_zero=True)
         if not isinstance(self.material_id, str) or not self.material_id.strip():
             raise ValueError("material_id must be a nonempty string")
 
@@ -96,8 +111,9 @@ class PlanarRoad:
     def __post_init__(self) -> None:
         if not isinstance(self.base_material_id, str) or not self.base_material_id.strip():
             raise ValueError("base_material_id must be a nonempty string")
-        if not isfinite(self.base_friction_multiplier) or self.base_friction_multiplier < 0.0:
-            raise ValueError("base_friction_multiplier must be finite and nonnegative")
+        validate_grip_value(
+            self.base_friction_multiplier, "base_friction_multiplier", allow_zero=True,
+        )
         if not isinstance(self.patches, tuple) or any(
             not isinstance(patch, RectangularGripPatch) for patch in self.patches
         ):

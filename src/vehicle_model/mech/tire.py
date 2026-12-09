@@ -27,6 +27,17 @@ DEFAULT_LONGITUDINAL_COEFFICIENTS = DEFAULT_LATERAL_COEFFICIENTS
 TIRE_POSITIONS = ("front_left", "front_right", "rear_left", "rear_right")
 
 
+def _validate_positive_lookup_values(name: str, values: Sequence[float]) -> None:
+    for index, value in enumerate(values):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, Real)
+            or not isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"{name}[{index}] must be a finite positive number")
+
+
 @dataclass(frozen=True, slots=True)
 class TireState:
     """One contact patch's solved force, capacity, and slip state."""
@@ -188,23 +199,16 @@ class Tire:
             raise ValueError("lateral_coefficients must match normal_loads_n")
         if len(self.longitudinal_coefficients) != table_length:
             raise ValueError("longitudinal_coefficients must match normal_loads_n")
-        if any(not isfinite(load) or load <= 0 for load in self.normal_loads_n):
-            raise ValueError("normal loads must be finite and positive")
+        _validate_positive_lookup_values("normal_loads_n", self.normal_loads_n)
         if any(
             upper <= lower
             for lower, upper in zip(self.normal_loads_n, self.normal_loads_n[1:])
         ):
             raise ValueError("normal loads must be strictly increasing")
-        if any(
-            not isfinite(coefficient) or coefficient <= 0
-            for coefficient in self.lateral_coefficients
-        ):
-            raise ValueError("lateral coefficients must be finite and positive")
-        if any(
-            not isfinite(coefficient) or coefficient <= 0
-            for coefficient in self.longitudinal_coefficients
-        ):
-            raise ValueError("longitudinal coefficients must be finite and positive")
+        _validate_positive_lookup_values("lateral_coefficients", self.lateral_coefficients)
+        _validate_positive_lookup_values(
+            "longitudinal_coefficients", self.longitudinal_coefficients,
+        )
         if not isfinite(self.camber_angle_rad):
             raise ValueError("camber_angle_rad must be finite")
         if not isfinite(self.inflation_pressure_pa) or self.inflation_pressure_pa <= 0:
@@ -216,11 +220,12 @@ class Tire:
         if (
             self.constant_friction_coefficient is not None
             and (
-                not isfinite(self.constant_friction_coefficient)
+                isinstance(self.constant_friction_coefficient, bool)
+                or not isfinite(self.constant_friction_coefficient)
                 or self.constant_friction_coefficient <= 0
             )
         ):
-            raise ValueError("constant_friction_coefficient must be finite and positive")
+            raise ValueError("constant_friction_coefficient must be a finite positive number")
         if (
             isinstance(self.road_grip_multiplier, bool)
             or not isinstance(self.road_grip_multiplier, Real)

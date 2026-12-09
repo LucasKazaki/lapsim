@@ -208,6 +208,42 @@ class FourCornerTireTests(TestCase):
             ):
                 Tire(road_grip_multiplier=invalid)
 
+    def test_tire_rejects_nonfinite_friction_inputs(self) -> None:
+        tire = Tire()
+        for invalid in (float("nan"), float("inf")):
+            for field, value in (
+                ("constant_friction_coefficient", invalid),
+                ("normal_loads_n", [*tire.normal_loads_n[:-1], invalid]),
+                ("lateral_coefficients", [*tire.lateral_coefficients[:-1], invalid]),
+                (
+                    "longitudinal_coefficients",
+                    [*tire.longitudinal_coefficients[:-1], invalid],
+                ),
+            ):
+                with self.subTest(field=field, value=invalid):
+                    with self.assertRaisesRegex(ValueError, field):
+                        Tire(**{field: value})
+
+    def test_tire_rejects_boolean_lookup_table_entries(self) -> None:
+        valid_tables = {
+            "normal_loads_n": [1, 500.0, 1000],
+            "lateral_coefficients": [1, 1.3, 1.2],
+            "longitudinal_coefficients": [1, 1.35, 1.2],
+        }
+        for name, values in valid_tables.items():
+            for invalid in (True, False):
+                table = [invalid, *values[1:]]
+                with self.subTest(field=name, value=invalid, entry_point="constructor"):
+                    with self.assertRaisesRegex(ValueError, name):
+                        Tire(**(valid_tables | {name: table}))
+
+                tire = Tire(**valid_tables)
+                vehicle = Vehicle(tire=tire)
+                setattr(tire, name, table)
+                with self.subTest(field=name, value=invalid, entry_point="vehicle validation"):
+                    with self.assertRaisesRegex(ValueError, name):
+                        vehicle.validate()
+
     def test_each_tire_resolves_its_own_load_force_capacity_and_slip(self) -> None:
         tire = Tire()
         states = tire.calculate_forces(
