@@ -358,6 +358,45 @@ def test_old_v2_tire_snapshot_replays_with_original_default_grip(
     assert replay_lap_record(path).model_agreement
 
 
+@pytest.mark.parametrize("invalid", (True, False))
+@pytest.mark.parametrize("field", (
+    "constant_friction_coefficient", "normal_loads_n",
+    "lateral_coefficients", "longitudinal_coefficients",
+))
+def test_replay_rejects_boolean_tire_inputs_before_simulation(
+    saved_laps: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    field: str, invalid: bool,
+) -> None:
+    def set_coefficient(payload: dict) -> None:
+        config = payload["configuration"]
+        snapshot = config["effective_vehicle_config"]
+        tire = snapshot["fields"]["tire"]["fields"]
+        if field == "constant_friction_coefficient":
+            tire[field] = invalid
+        else:
+            tire.update(
+                normal_loads_n=[1, 500.0, 1000],
+                lateral_coefficients=[1, 1.3, 1.2],
+                longitudinal_coefficients=[1, 1.35, 1.2],
+            )
+            tire[field][0] = invalid
+        config["effective_vehicle_config_sha256"] = sha256(
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+
+    profile = "prius_2026_le" if field == "constant_friction_coefficient" else "repository_baseline"
+    path = _mutated_record(
+        saved_laps[profile], tmp_path / "bool_tire.json", set_coefficient,
+    )
+
+    def unexpected_run(*args: object, **kwargs: object) -> None:
+        pytest.fail(f"Boolean {field} reached the endurance simulator")
+
+    monkeypatch.setattr("lapsim.experiments.lap_replay.EnduranceSimulator.run", unexpected_run)
+    with pytest.raises(ValueError, match=f"could not restore model class Tire: {field}"):
+        replay_lap_record(path)
+
+
 def test_replay_rejects_condition_snapshot_mismatch(
     saved_laps: dict[str, Path], tmp_path: Path,
 ) -> None:

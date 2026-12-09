@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from math import atan2, ceil, cos, hypot, isfinite, pi, sin
 from typing import Sequence
 
-from .conditions import DEFAULT_PLANAR_ENVIRONMENT, PlanarEnvironment
+from .conditions import DEFAULT_PLANAR_ENVIRONMENT, PlanarEnvironment, validate_grip_value
 
 
 WHEEL_NAMES = ("front_left", "front_right", "rear_left", "rear_right")
@@ -58,7 +58,9 @@ class PlanarVehicleConfig:
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
             value = getattr(self, name)
-            if not isfinite(value) or value <= 0.0:
+            if name == "tire_mu":
+                validate_grip_value(value, name)
+            elif not isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and positive")
         if self.maximum_integration_step_s > 0.01:
             raise ValueError("maximum_integration_step_s cannot exceed 0.01 s")

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import isfinite, pi
 
+from lapsim.dynamics.conditions import validate_grip_value
 from vehicle_model import (
     Aero,
     ChainDrive,
@@ -52,12 +53,12 @@ class VehicleSetup:
     torque_request_fraction: float = 1.0
 
     def __post_init__(self) -> None:
+        validate_grip_value(self.tire_mu, "tire_mu")
         positive = (
             self.mass_kg,
             self.peak_power_kw,
             self.wheelbase_m,
             self.tire_radius_m,
-            self.tire_mu,
             self.drag_area_m2,
             self.top_speed_kph,
         )
