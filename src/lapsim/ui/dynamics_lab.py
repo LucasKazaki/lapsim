@@ -702,12 +702,18 @@ class DynamicsLab:
             self.status.set(job.previous_status if self.runs is not None else detail)
             messagebox.showerror("Comparison did not start", detail, parent=self.window)
             return
-        settings, runs, record_id, error = job.result
+        result = job.result
+        if result is None:
+            self.status.set("Worker exited without a matching result · save outcome unknown")
+            return
+        settings, runs, record_id, error = result
         if error is not None:
             self.status.set(
                 job.previous_status if self.runs is not None else f"Calculation failed: {error}"
             )
             messagebox.showerror("Dynamics calculation failed", str(error), parent=self.window)
+        elif settings is None or runs is None or record_id is None:
+            self.status.set("Incomplete comparison result · save outcome unknown")
         else:
             previous = self.settings, self.runs, self.time_index.get(), self.time_scale.cget("to")
             previous_metrics = {key: value.get() for key, value in self.metric_values.items()}

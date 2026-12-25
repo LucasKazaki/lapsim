@@ -36,6 +36,23 @@ def _cell(app: LapSimDesktop, index: int) -> LapProgressSnapshot:
     )
 
 
+def _finish_mock_lap(app: LapSimDesktop, event: tuple) -> None:
+    """Publish the synthetic outcome as the managed worker, then signal exit."""
+    job = app._lap_job
+    assert job is not None and job.kind == event[0] and job.terminal is None
+    worker = job.worker
+    assert worker is not None
+    worker.start.assert_called_once_with()
+    worker.ident = id(worker)
+    worker.is_alive.return_value = True
+    try:
+        with patch("lapsim.ui.app.current_thread", return_value=worker):
+            app._post_lap_result(event)
+    finally:
+        worker.is_alive.return_value = False
+    assert job.terminal is event and app.result_queue.qsize() == 1
+
+
 def test_centerline_bar_tracks_only_accepted_cells_and_resets_on_failure() -> None:
     root, app = _desktop()
     try:
@@ -63,9 +80,10 @@ def test_centerline_bar_tracks_only_accepted_cells_and_resets_on_failure() -> No
         assert app._calculation_progress_mode == "indeterminate"
         assert "waiting for next accepted cell" in app.calculation_progress_text.get()
 
-        app.result_queue.put(("single", None, RuntimeError("solver failed")))
+        _finish_mock_lap(app, ("single", None, RuntimeError("solver failed")))
         with patch("lapsim.ui.app.messagebox.showerror"):
             app._poll_result()
+        assert app._lap_job is None and app.result_queue.empty()
         assert app._calculation_progress_mode == "stopped"
         assert app._calculation_progress_after_id is None
         assert "Calculation stopped" in app.calculation_progress_text.get()
@@ -205,7 +223,7 @@ def test_bar_finishes_on_result_and_dark_mode_and_close_cancel_animation() -> No
         assert app.calculation_progress_bar.itemcget(items[0], "fill") == "#ffffff"
 
         completed = SimpleNamespace(completed=True)
-        app.result_queue.put((
+        _finish_mock_lap(app, (
             "single", ("Prius", 1.0, completed, "saved-run", app.track), None,
         ))
         with (
@@ -213,6 +231,7 @@ def test_bar_finishes_on_result_and_dark_mode_and_close_cancel_animation() -> No
             patch.object(app, "_activate_driver_playback"),
         ):
             app._poll_result()
+        assert app._lap_job is None and app.result_queue.empty()
         assert app._calculation_progress_mode == "complete"
         assert app._calculation_progress_fraction == 1.0
         assert app.calculation_progress_text.get() == "Calculation finished"

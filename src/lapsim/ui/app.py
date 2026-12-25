@@ -4639,6 +4639,12 @@ class LapSimDesktop:
         if event is None:
             self._schedule_after(100, self._poll_result)
             return
+        self._dispatch_result(job, event)
+
+    def _dispatch_result(
+        self, job: _LapJob | None, event: tuple[str, Any, BaseException | None],
+    ) -> None:
+        """Handle one queue result after the worker and ticket checks."""
         kind, payload, error = event
         if job is None and self._has_retired_lap and kind in (
             "single", "ai_single", "comparison",
