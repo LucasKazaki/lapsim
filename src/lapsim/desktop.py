@@ -1087,7 +1087,9 @@ def _empty_lap_report(run_id: str, file_hash: str) -> dict:
     }
 
 
-def _retained_lap_report(source: Path, run_id: str, file_hash: str) -> dict:
+def _retained_lap_report(
+    source: Path, run_id: str, file_hash: str, *, expected_bytes: int | None = None,
+) -> dict:
     from hashlib import sha256
 
     report = _empty_lap_report(run_id, file_hash)
@@ -1097,6 +1099,9 @@ def _retained_lap_report(source: Path, run_id: str, file_hash: str) -> dict:
 
         data, stamp = _retained_bytes(source, _MAX_RUN_RECORD_BYTES)
         report["record_bytes"] = len(data)
+        if expected_bytes is not None and len(data) != expected_bytes:
+            report["failure"] = "byte_count"
+            return report
         report["file_sha256"] = sha256(data).hexdigest()
         if report["file_sha256"] != file_hash:
             report["failure"] = "file_sha256"
