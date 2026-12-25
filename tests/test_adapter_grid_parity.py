@@ -58,8 +58,10 @@ def test_real_desktop_worker_and_browser_match_geometry_and_physics(course_id, s
         _queue_live_progress=lambda *args: None,
         _save_run_record=lambda **kwargs: saved.append(kwargs) or "captured",
     )
+    app._post_lap_result = app.result_queue.put
     LapSimDesktop._calculate_single(app, "repository_baseline", "Synthetic baseline", None, step_m, 0.8)
     kind, payload, error = app.result_queue.get_nowait()
+    assert app.result_queue.empty()
     assert error is None, error
     assert kind == "single"
     track = payload[4]

@@ -11,7 +11,8 @@ import queue
 import threading
 import time
 import tkinter as tk
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
+from threading import Lock, current_thread
 from tkinter import filedialog, messagebox, simpledialog
 from typing import Any, Callable
 
@@ -28,6 +29,7 @@ from lapsim.dynamics.conditions import (
 from lapsim.dynamics.planar import PlanarState
 from lapsim.experiments import LapRunSettings, RunRecord, capture_lap_run, default_run_directory
 from lapsim.experiments.pose_run_record import PoseRunRecord, default_pose_run_directory
+from lapsim.experiments.run_record import RunSaveReceipt
 from lapsim.optimization.pose_driver import (
     PoseDriverRun, PoseDriverSample, PoseDriverSettings, run_pose_driver,
 )
@@ -326,8 +328,34 @@ POSE_DRIVER_BOX_FORMATS = (
 )
 
 
+def _editable_car_text(setup: VehicleSetup) -> dict[str, str]:
+    """Run and Save parse these strings as floats, so keep round-trip precision."""
+    return {key: repr(getattr(setup, key)) for key in CAR_INPUT_KEYS}
+
+
+@dataclass
+class _LapJob:
+    """One launch, its exact terminal queue entry and Tk's close decision."""
+
+    kind: str
+    worker: threading.Thread | None = None
+    terminal: tuple[str, Any, BaseException | None] | None = None
+    prompting: bool = False
+    closing: bool = False
+
+
 class LapSimDesktop:
     """Build the Tk desktop application around the shared physics APIs."""
+
+    _lap_job: _LapJob | None = None
+    # Direct readers use the bare queue. Once a window retires a managed lap,
+    # an idle queue entry can never stand in for another launch.
+    _has_retired_lap = False
+    _dynamics_labs: tuple[Any, ...] = ()
+    _opening_lab = False
+    _handling_result = False
+    _root_close: str | None = None
+    _lab_close_retry: tuple[Any, ...] = ()
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -420,13 +448,10 @@ class LapSimDesktop:
         self.vehicle_label_var = tk.StringVar()
         self.input_help_var = tk.StringVar()
         self.inputs: dict[str, tk.StringVar] = {
-            "mass_kg": tk.StringVar(value=f"{VehicleSetup().mass_kg:.1f}"),
-            "peak_power_kw": tk.StringVar(value=f"{VehicleSetup().peak_power_kw:.1f}"),
-            "wheelbase_m": tk.StringVar(value=f"{VehicleSetup().wheelbase_m:.3f}"),
-            "tire_radius_m": tk.StringVar(value=f"{VehicleSetup().tire_radius_m:.3f}"),
-            "tire_mu": tk.StringVar(value=f"{VehicleSetup().tire_mu:.2f}"),
-            "drag_area_m2": tk.StringVar(value=f"{VehicleSetup().drag_area_m2:.2f}"),
-            "top_speed_kph": tk.StringVar(value=f"{VehicleSetup().top_speed_kph:.0f}"),
+            **{
+                key: tk.StringVar(value=text)
+                for key, text in _editable_car_text(VehicleSetup()).items()
+            },
             "torque_request_percent": tk.StringVar(
                 value=f"{VehicleSetup().torque_request_fraction * 100:.0f}"
             ),
@@ -512,6 +537,7 @@ class LapSimDesktop:
         self._result_generation = 0
         self._active_run_input_signature: tuple[str, ...] | None = None
         self._displayed_run_records: tuple[tuple[str, str], ...] = ()
+        self._displayed_save_receipt: RunSaveReceipt | None = None
         self.saved_runs_button: tk.Button | None = None
         self._evidence_window: tk.Toplevel | None = None
         self._build_window()
@@ -527,6 +553,7 @@ class LapSimDesktop:
         # Finish initial layout/theme idle work before this window can close.
         self.root.update_idletasks()
         self._watch_run_inputs()
+        self.root.protocol("WM_DELETE_WINDOW", self._request_close)
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         self._schedule_after(100, self._poll_result)
         if self.course_load_warnings:
@@ -553,6 +580,112 @@ class LapSimDesktop:
             after_id = self.root.after(delay_ms, invoke)
         self._owned_after_ids.add(after_id)
         return after_id
+
+    def _launch_or_close_blocked(self) -> bool:
+        # Tk dialogs and widget construction may run nested callbacks.
+        job = self._lap_job
+        return (
+            self._closed or self._opening_lab or self._handling_result
+            or self._root_close is not None
+            or (job is not None and (job.prompting or job.closing))
+        )
+
+    def _retire_closed_labs(self) -> None:
+        # Full clears the owner only after handling the matching result and
+        # worker exit. Destruction alone cannot retire an unresolved comparison.
+        if self._dynamics_labs:
+            self._dynamics_labs = tuple(
+                lab for lab in self._dynamics_labs
+                if not lab._closed or lab._comparison is not None
+            )
+
+    def _failed_lab_closes(self) -> tuple[Any, ...]:
+        # Full closes synchronously when idle. After a deferred close, its
+        # poll restores _poll_id only if the window survived teardown.
+        return tuple(
+            lab for lab in self._dynamics_labs
+            if not lab._closed and lab._close_requested
+            and lab._comparison is None and lab._poll_id is not None
+        )
+
+    def _advance_root_close(self) -> None:
+        """Only the first request and an explicit retry may call a lab's close."""
+        if self._closed or self._root_close in ("requesting", "destroying"):
+            return
+        first = self._root_close is None
+        targets = self._dynamics_labs if first else self._lab_close_retry
+        self._lab_close_retry = ()
+        self._root_close = "requesting"
+        try:
+            # A close callback can finish a sibling's comparison. Capture every
+            # owner and block Compare in all live labs before entering any Tk code.
+            live = tuple((lab, lab._comparison) for lab in targets if not lab._closed)
+            if first:
+                for lab, _ in live:
+                    lab._close_requested = True
+            for lab, owner in live:
+                # Full handles its own deferred close. If it failed, only a new
+                # operator request can retry it after the child poll unwinds.
+                if lab._closed or lab._comparison is not owner:
+                    continue
+                if lab._poll_id is None or (not first and owner is not None):
+                    continue
+                try:
+                    lab.close()
+                except Exception:
+                    # Isolate this window even if close failed before marking
+                    # its intent. Only the child can retire its comparison.
+                    lab._close_requested = True
+
+            self._retire_closed_labs()
+            if self._dynamics_labs:
+                note = (
+                    "A four-wheel lab could not close. Close LapSim again to retry."
+                    if self._failed_lab_closes() else "Waiting for the four-wheel labs to close…"
+                )
+                if self.status_text.get() != note:
+                    self.status_text.set(note)
+                return
+        finally:
+            self._root_close = "waiting"
+        if not self._closed:
+            self._root_close = "destroying"
+            self.root.destroy()
+
+    def _request_close(self) -> None:
+        """A normal window close never interrupts or restarts a lap."""
+        if self._root_close == "waiting":
+            # A saved lap is already retired but still busy. Let the existing
+            # tick consume one explicit request after child callbacks unwind.
+            if not self._handling_result and not any(
+                not lab._closed and lab._poll_id is None for lab in self._dynamics_labs
+            ):
+                self._lab_close_retry = self._failed_lab_closes()
+            return
+        if self._launch_or_close_blocked():
+            return
+        job = self._lap_job
+        if job is None:
+            if self.run_in_progress:
+                self.status_text.set("Task in progress. Close again when it finishes.")
+                return
+            self._advance_root_close()
+            return
+        # A Tk question runs a nested event loop. Keep result handling pending
+        # until the answer belongs to this same job.
+        job.prompting = True
+        try:
+            finish = messagebox.askyesno(
+                "Close LapSim?",
+                "Finish this run and save the results before closing?\n\n"
+                "Choose No to keep LapSim open and continue the run.",
+                default="no", parent=self.root,
+            )
+        finally:
+            job.prompting = False
+        if finish and self._lap_job is job and not self._closed:
+            job.closing = True
+            self.status_text.set("LapSim will close when this run finishes saving.")
 
     def _on_root_destroy(self, event: tk.Event) -> None:
         if event.widget is not self.root or self._closed:
@@ -963,8 +1096,18 @@ class LapSimDesktop:
 
     def _set_displayed_run_records(
         self, records: tuple[tuple[str, str], ...],
+        *, receipt: RunSaveReceipt | None = None,
     ) -> None:
-        if records != self._displayed_run_records and self._evidence_window is not None:
+        if receipt is not None and (
+            not isinstance(receipt, RunSaveReceipt)
+            or records != (("Lap result", receipt.run_id),)
+        ):
+            receipt = None
+        changed = (
+            records != self._displayed_run_records
+            or receipt is not self._displayed_save_receipt
+        )
+        if changed and self._evidence_window is not None:
             try:
                 if self._evidence_window.winfo_exists():
                     self._evidence_window.destroy()
@@ -972,6 +1115,7 @@ class LapSimDesktop:
                 pass
             self._evidence_window = None
         self._displayed_run_records = records
+        self._displayed_save_receipt = receipt
         if self.saved_runs_button is not None:
             self.saved_runs_button.configure(
                 state="normal" if records and not self.run_in_progress else "disabled"
@@ -988,6 +1132,7 @@ class LapSimDesktop:
             except tk.TclError:
                 pass
             self._evidence_window = None
+        receipt = getattr(self, "_displayed_save_receipt", None)
         pending = list(self._displayed_run_records)
         displayed: set[str] = set()
         sections: list[str] = []
@@ -998,10 +1143,27 @@ class LapSimDesktop:
             displayed.add(run_id)
             try:
                 path = _saved_run_path(run_id)
-                record = RunRecord.load(path).to_dict()
+                if receipt is not None and (
+                    receipt.run_id != run_id or str(receipt.path) != str(path)
+                ):
+                    raise ValueError("Original save receipt does not match the requested file")
+                loaded = RunRecord.load(path)
+                if loaded.run_id != run_id:
+                    raise ValueError("Saved record ID does not match the requested ID")
+                record = loaded.to_dict()
             except (OSError, ValueError, TypeError) as error:
                 sections.append(f"{label}\nRecord ID: {run_id}\nCould not read saved run: {error}")
                 continue
+            if receipt is not None:
+                sections.append(
+                    "Original Centerline save (copy JSON before changing results)\n"
+                    + json.dumps({
+                        "path": str(receipt.path),
+                        "run_id": receipt.run_id,
+                        "file_sha256": receipt.file_sha256,
+                        "byte_count": receipt.byte_count,
+                    })
+                )
             sections.append(_run_evidence_text(label, path, record))
             if label == "AI result":
                 planning = record.get("settings", {}).get("path_planning", {})
@@ -1464,15 +1626,7 @@ class LapSimDesktop:
                 "top_speed_kph": f"{speed_limit * 3.6:.1f}" if speed_limit else "model",
             }
         if editable:
-            values = {
-                "mass_kg": f"{setup.mass_kg:.3f}",
-                "peak_power_kw": f"{setup.peak_power_kw:.1f}",
-                "wheelbase_m": f"{setup.wheelbase_m:.4f}",
-                "tire_radius_m": f"{setup.tire_radius_m:.4f}",
-                "tire_mu": f"{setup.tire_mu:.3f}",
-                "drag_area_m2": f"{setup.drag_area_m2:.3f}",
-                "top_speed_kph": f"{setup.top_speed_kph:.1f}",
-            }
+            values = _editable_car_text(setup)
         for key, value in values.items():
             self.inputs[key].set(value)
             if not editable:
@@ -3305,6 +3459,7 @@ class LapSimDesktop:
         track_id: str | None = None,
         path_planning: dict[str, Any] | None = None,
         starting_speed_mps: float | None = None,
+        receipt_sink: Callable[[RunSaveReceipt], None] | None = None,
     ) -> str:
         """Persist the exact effective setup and aligned lap telemetry."""
 
@@ -3337,7 +3492,11 @@ class LapSimDesktop:
             result, manifest, settings, actual_vehicle=vehicle,
             user_overrides=overrides,
         )
-        record.save(default_run_directory() / f"{record.run_id}.json")
+        path = default_run_directory() / f"{record.run_id}.json"
+        if receipt_sink is None:
+            record.save(path)
+        else:
+            receipt_sink(record.save_with_receipt(path))
         return record.run_id
 
     @staticmethod
@@ -3359,19 +3518,28 @@ class LapSimDesktop:
             messagebox.showerror("Could not open simulator map", str(error), parent=self.root)
 
     def _open_basic_dynamics(self) -> None:
+        if self._launch_or_close_blocked():
+            return
         from .basic_dynamics import BasicDynamicsLab
 
         BasicDynamicsLab(self.root)
 
     def _open_dynamics_lab(self) -> None:
+        if self._launch_or_close_blocked():
+            return
         from .dynamics_lab import DynamicsLab
 
-        DynamicsLab(self.root, dark=self.is_dark.get())
+        self._opening_lab = True
+        try:
+            lab = DynamicsLab(self.root, dark=self.is_dark.get())
+            self._dynamics_labs += (lab,)
+        finally:
+            self._opening_lab = False
 
     def _start_pose_preview(self, *, use_selected_ai_path: bool = False) -> None:
         """Run a bounded synthetic control experiment outside the lap model."""
 
-        if self.run_in_progress:
+        if self._launch_or_close_blocked() or self.run_in_progress:
             return
         selected_ai_track = (
             self._eligible_selected_ai_pose_track() if use_selected_ai_path else None
@@ -3490,7 +3658,10 @@ class LapSimDesktop:
     def _save_pose_record(self) -> None:
         """Save the last frozen synthetic trace, never an endurance lap."""
 
-        if self.run_in_progress or self._latest_pose_run is None:
+        if (
+            self._launch_or_close_blocked() or self.run_in_progress
+            or self._latest_pose_run is None
+        ):
             return
         record_directory = default_pose_run_directory()
         record_directory.mkdir(parents=True, exist_ok=True)
@@ -3501,7 +3672,7 @@ class LapSimDesktop:
             defaultextension=".json",
             filetypes=(("JSON record", "*.json"),),
         )
-        if not path:
+        if self._launch_or_close_blocked() or not path:
             return
         run = self._latest_pose_run
         self._set_busy(True)
@@ -3537,7 +3708,7 @@ class LapSimDesktop:
         return f"declared controller agrees on {checked_controls:,} controls"
 
     def _load_pose_record(self) -> None:
-        if self.run_in_progress:
+        if self._launch_or_close_blocked() or self.run_in_progress:
             return
         record_directory = default_pose_run_directory()
         path = filedialog.askopenfilename(
@@ -3545,7 +3716,7 @@ class LapSimDesktop:
             initialdir=str(record_directory if record_directory.is_dir() else Path.home()),
             filetypes=(("JSON record", "*.json"),),
         )
-        if not path:
+        if self._launch_or_close_blocked() or not path:
             return
         self._set_busy(True)
         self.pose_record_status.set("Loading and checking synthetic trace…")
@@ -3592,8 +3763,63 @@ class LapSimDesktop:
         )
         self._render_driver_frame()
 
+    def _post_lap_result(
+        self, event: tuple[str, Any, BaseException | None],
+    ) -> None:
+        job = self._lap_job
+        if job is not None and job.worker is not None and current_thread() is job.worker:
+            if job.terminal is not None:
+                return
+            # Bind exactly one queue object to this worker, even on retries
+            # with the same inputs, run ID or thread identifier.
+            job.terminal = event
+        elif self._has_retired_lap or (job is not None and self.run_in_progress):
+            # Preserve direct non-busy calls on a fresh reader. A managed
+            # run accepts only its worker, even as it finishes.
+            return
+        self.result_queue.put(event)
+
+    def _start_lap_worker(
+        self, kind: str, *, target: Callable[..., None], args: tuple[Any, ...],
+    ) -> None:
+        """Give one launch either to its worker or to startup error recovery."""
+        job = self._lap_job = _LapJob(kind)
+
+        def startup_failure(error: Exception) -> None:
+            job.terminal = (kind, None, error)
+            self.result_queue.put(job.terminal)
+
+        try:
+            lock = Lock()
+            worker = threading.Thread(target=target, args=args, daemon=True)
+            job.worker = worker
+            pending: Callable[[], None] | None = worker.run
+        except Exception as error:
+            startup_failure(error)
+            return
+
+        def claim() -> Callable[[], None] | None:
+            nonlocal pending
+            with lock:
+                run, pending = pending, None
+                return run
+
+        def run_once() -> None:
+            run = claim()
+            if run is not None:
+                run()
+
+        try:
+            # Guard Thread.run so the target and its arguments stay unchanged.
+            worker.run = run_once
+            worker.start()
+        except Exception as error:
+            # A late run cannot enter after recovery. An entered worker owns its result.
+            if claim() is not None:
+                startup_failure(error)
+
     def _start_run(self) -> None:
-        if self.run_in_progress:
+        if self._launch_or_close_blocked() or self.run_in_progress:
             return
         try:
             setup, step_m, torque_fraction = self._read_run_inputs()
@@ -3626,18 +3852,17 @@ class LapSimDesktop:
             f"Calculating {profile_name}"
             + (" with experimental AI path…" if ai_assumptions else f" with Cell size (max) {step_m:g} m…")
         )
-        worker = threading.Thread(
+        self._start_lap_worker(
+            "ai_single" if ai_assumptions else "single",
             target=self._calculate_ai_single if ai_assumptions else self._calculate_single,
             args=(profile_id, profile_name, setup, step_m, torque_fraction)
                  + ((ai_assumptions,) if ai_assumptions else ())
                  + (road_grip_multiplier,)
                  + ((ai_road,) if ai_assumptions else ()),
-            daemon=True,
         )
-        worker.start()
 
     def _start_comparison(self) -> None:
-        if self.run_in_progress:
+        if self._launch_or_close_blocked() or self.run_in_progress:
             return
         try:
             torque_fraction, step_m = self._read_run_settings()
@@ -3666,11 +3891,11 @@ class LapSimDesktop:
         self.status_text.set(
             f"Comparing two cars on the same course with Cell size (max) {step_m:g} m…"
         )
-        threading.Thread(
+        self._start_lap_worker(
+            "comparison",
             target=self._calculate_comparison,
             args=(tuple(plans), step_m, torque_fraction, road_grip_multiplier),
-            daemon=True,
-        ).start()
+        )
 
     def _calculate_single(
         self,
@@ -3712,21 +3937,23 @@ class LapSimDesktop:
             )
             if result.completed:
                 summarize_lap(result, self.track.length_m)
+            receipts: list[RunSaveReceipt] = []
             run_id = self._save_run_record(
                 result=result, vehicle=vehicle, manifest=manifest,
                 solver_track=solver_track, profile_id=profile_id,
                 profile_name=profile_name, setup=setup, step_m=step_m,
                 torque_fraction=torque_fraction,
                 road_grip_multiplier=road_grip_multiplier,
+                receipt_sink=receipts.append,
             )
-            self.result_queue.put(
+            self._post_lap_result(
                 ("single", (
                     profile_name, step_m, result, run_id, solver_track,
-                    road_grip_multiplier,
+                    road_grip_multiplier, *receipts,
                 ), None)
             )
         except Exception as error:
-            self.result_queue.put(("single", None, error))
+            self._post_lap_result(("single", None, error))
 
     def _calculate_ai_single(
         self,
@@ -4231,7 +4458,7 @@ class LapSimDesktop:
                 path_planning=path_planning,
                 starting_speed_mps=selected_run.starting_speed_mps,
             )
-            self.result_queue.put((
+            self._post_lap_result((
                 "ai_single",
                 (profile_name, selected_run, selected_track, selected_mode,
                  plan, comparison, assumptions, run_id, road_grip_multiplier,
@@ -4239,7 +4466,7 @@ class LapSimDesktop:
                 None,
             ))
         except Exception as error:
-            self.result_queue.put(("ai_single", None, error))
+            self._post_lap_result(("ai_single", None, error))
 
     def _calculate_comparison(
         self,
@@ -4310,7 +4537,7 @@ class LapSimDesktop:
                 summarize_lap(result, self.track.length_m)
                 outcomes.append((name, result))
                 run_ids.append(run_id)
-            self.result_queue.put((
+            self._post_lap_result((
                 "comparison", (
                     step_m, torque_fraction, tuple(outcomes), tuple(run_ids),
                     solver_track, road_grip_multiplier,
@@ -4318,14 +4545,112 @@ class LapSimDesktop:
                 None,
             ))
         except Exception as error:
-            self.result_queue.put(("comparison", None, error))
+            self._post_lap_result(("comparison", None, error))
+
+    @staticmethod
+    def _saved_lap_complete(kind: str, payload: Any) -> bool:
+        """Check the worker's existing save evidence without reopening files."""
+        def digest(value: Any) -> bool:
+            return (
+                isinstance(value, str) and len(value) == 64
+                and all(c in "0123456789abcdef" for c in value)
+            )
+
+        if kind == "single":
+            if len(payload) != 7 or not isinstance(payload[6], RunSaveReceipt):
+                raise ValueError("The lap save receipt is missing.")
+            receipt = payload[6]
+            if (
+                receipt.run_id != payload[3] or not digest(receipt.file_sha256)
+                or receipt.byte_count <= 0
+                or receipt.path.name != f"{receipt.run_id}.json"
+            ):
+                raise ValueError("The save receipt does not match the lap.")
+            if not digest(receipt.run_id):
+                raise ValueError("The lap has no valid saved run ID.")
+            return payload[2].completed
+        if kind == "ai_single":
+            if not digest(payload[7]):
+                raise ValueError("The selected path has no valid saved run ID.")
+            return payload[1].completed and payload[3] in ("candidate", "centerline")
+        if kind == "comparison":
+            results = tuple(result for _, result in payload[2])
+            ids = payload[3]
+            if len(results) != 2 or len(ids) != 2:
+                raise ValueError("Both comparison saves must finish.")
+            if not all(digest(value) for value in ids):
+                raise ValueError("A comparison record has no valid saved run ID.")
+            if not all(result.completed for result in results):
+                raise ValueError("One of the comparison laps did not complete.")
+            return True
+        raise ValueError("Unknown lap result.")
 
     def _poll_result(self) -> None:
+        if self._closed or self._handling_result:
+            return
+        self._handling_result = True
+        try:
+            if self._root_close is None:
+                self._retire_closed_labs()
+                self._process_result()
+            else:
+                self._advance_root_close()
+            # Successful lap closure returns before the usual reschedule.
+            # Keep the same single Tk chain while a lab still owns a result.
+            if not self._closed and self._root_close in ("requesting", "waiting"):
+                self._schedule_after(100, self._poll_result)
+        finally:
+            self._handling_result = False
+
+    def _process_result(self) -> None:
         self._poll_live_progress()
         self._poll_pose_progress()
+        job = self._lap_job
+        if job is not None and (
+            job.prompting or (job.worker is not None and job.worker.is_alive())
+        ):
+            # Even a posted save receipt does not mean Thread.run has returned.
+            self._schedule_after(100, self._poll_result)
+            return
         try:
-            kind, payload, error = self.result_queue.get_nowait()
+            event = self.result_queue.get_nowait()
         except queue.Empty:
+            event = None
+
+        if job is not None:
+            if job.terminal is not None and event is not None and event is not job.terminal:
+                # The shared queue can contain an older operation. Drain one
+                # entry per tick without unlocking the current run's controls.
+                self._schedule_after(100, self._poll_result)
+                return
+            # A started thread retains its ident after exit. Unstarted direct
+            # calls can still use the legacy display path, never a pending close.
+            started = job.worker is not None and job.worker.ident is not None
+            if (started or job.closing or job.terminal is not None) and (
+                event is None or event is not job.terminal or event[0] != job.kind
+            ):
+                event = (job.kind, None, RuntimeError(
+                    "The worker exited without a matching lap result. Check saved runs."
+                ))
+            if event is not None:
+                self._has_retired_lap = True
+                self._lap_job = None
+
+        if event is None:
+            self._schedule_after(100, self._poll_result)
+            return
+        self._dispatch_result(job, event)
+
+    def _dispatch_result(
+        self, job: _LapJob | None, event: tuple[str, Any, BaseException | None],
+    ) -> None:
+        """Handle one queue result after the worker and ticket checks."""
+        kind, payload, error = event
+        if job is None and self._has_retired_lap and kind in (
+            "single", "ai_single", "comparison",
+        ):
+            # A later tuple may already have been queued behind the terminal.
+            # Ignore only orphaned lap events, one per existing polling tick.
             self._schedule_after(100, self._poll_result)
             return
 
@@ -4573,19 +4898,35 @@ class LapSimDesktop:
             return
 
         self._result_generation += 1
-        self._set_busy(False)
-        stale_inputs = (
-            self._active_run_input_signature is not None
-            and self._active_run_input_signature != self._run_input_signature()
-        )
         completed_input_signature = self._active_run_input_signature
+        closing = job is not None and job.closing
+        stale_inputs = (
+            completed_input_signature != self._run_input_signature()
+            if completed_input_signature is not None else closing
+        )
+        if closing and not stale_inputs and error is None:
+            try:
+                complete = self._saved_lap_complete(kind, payload)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+                error = exc
+            else:
+                if complete:
+                    self._advance_root_close()
+                    return
+                # Keep diagnostic and incomplete records available for inspection.
+        self._set_busy(False)
         self._active_run_input_signature = None
         if stale_inputs:
             self._set_calculation_progress("idle", "Inputs changed · run again")
             self._invalidate_stale_result(force=True)
-            self.status_text.set(
-                "Inputs changed during calculation · saved run is not displayed; run again"
-            )
+            if closing:
+                detail = str(error) if error is not None else "The run inputs changed."
+                self.status_text.set(f"LapSim stayed open. {detail}")
+                messagebox.showerror("LapSim stayed open", detail, parent=self.root)
+            else:
+                self.status_text.set(
+                    "Inputs changed during calculation · saved run is not displayed; run again"
+                )
             self._schedule_after(100, self._poll_result)
             return
         if self._driver_live_mode:
@@ -4620,7 +4961,8 @@ class LapSimDesktop:
             messagebox.showerror("Lap calculation failed", str(error), parent=self.root)
         elif kind == "single":
             profile_name, step_m, result, run_id, solver_track, *grip_setting = payload
-            self._set_displayed_run_records((("Lap result", run_id),))
+            receipt = grip_setting[1] if len(grip_setting) == 2 else None
+            self._set_displayed_run_records((("Lap result", run_id),), receipt=receipt)
             road_grip_multiplier = grip_setting[0] if grip_setting else 1.0
             self._set_driver_replay_options({}, selected="—")
             if result.completed:
@@ -5083,7 +5425,10 @@ class LapSimDesktop:
     def _start_ai_grid_check(self) -> None:
         """Optionally test fixed eligible paths at a finer numerical grid."""
 
-        if self.run_in_progress or not self._ai_grid_check_eligible():
+        if (
+            self._launch_or_close_blocked() or self.run_in_progress
+            or not self._ai_grid_check_eligible()
+        ):
             return
         assert self._path_comparison is not None
         assert self._ai_grid_check_inputs is not None

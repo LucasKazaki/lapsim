@@ -295,6 +295,64 @@ def _recorded_controls(payload: Mapping[str, Any], track: SpatialTrack) -> tuple
     )
 
 
+def _validate_accepted_endpoint(
+    result: Mapping[str, Any], trace: Mapping[str, Any],
+) -> None:
+    """Check a completed record against itself using capture's absolute bounds."""
+    names = (
+        "accepted_time_s", "accepted_distance_m", "accepted_speed_mps",
+        "accepted_state_of_charge",
+    )
+    if not any(name in result for name in names):
+        return  # Earlier v2 records omitted the entire group.
+    for name in names:
+        if name not in result:
+            raise ValueError(f"saved accepted endpoint is missing {name}")
+
+    def require_number(value: Any, label: str) -> None:
+        try:
+            _finite_number(value, label)
+        except OverflowError as exc:  # A JSON integer can exceed float range.
+            raise ValueError(f"{label} must be a finite number") from exc
+
+    for name in names:
+        require_number(result[name], f"saved {name}")
+        if result[name] < 0.0:
+            raise ValueError(f"saved {name} must be nonnegative")
+    if result["accepted_state_of_charge"] > 1.0:
+        raise ValueError("saved accepted_state_of_charge must be in [0, 1]")
+    if result["accepted_time_s"] > result["driving_time_s"] + 1e-9:
+        raise ValueError("saved accepted_time_s cannot exceed driving_time_s")
+
+    def match(name: str, source: str, value: float) -> None:
+        if abs(result[name] - value) > 1e-8:
+            raise ValueError(f"saved {name} does not match {source}")
+
+    for name, source in (
+        ("accepted_time_s", "driving_time_s"),
+        ("accepted_speed_mps", "ending_speed_mps"),
+        ("accepted_state_of_charge", "final_state_of_charge"),
+    ):
+        match(name, source, result[source])
+
+    # _recorded_controls already requires aligned axes and complete speed.
+    match("accepted_time_s", "sample_time_s", trace["sample_time_s"][-1])
+    match("accepted_distance_m", "sample_distance_m", trace["sample_distance_m"][-1])
+    channels = trace["channels"]
+    speed = "vehicle.speed_mps"
+    match("accepted_speed_mps", speed, channels[speed]["values"][-1])
+
+    charge = "battery.state_of_charge"
+    if charge in channels:
+        channel = channels[charge]
+        values = channel.get("values") if isinstance(channel, dict) else None
+        if not isinstance(values, list) or len(values) != len(trace["sample_time_s"]):
+            raise ValueError(f"saved accepted_state_of_charge needs aligned {charge}")
+        if values[-1] is not None:  # Capture uses null for a missing observation.
+            require_number(values[-1], f"saved accepted_state_of_charge source {charge}")
+            match("accepted_state_of_charge", charge, values[-1])
+
+
 def _provenance_warnings(payload: Mapping[str, Any]) -> tuple[str, ...]:
     warnings: list[str] = []
     configuration = _required_object(payload, "configuration", "configuration")
@@ -339,15 +397,29 @@ def replay_lap_record(
     exact agreement does not validate a car or a track against measurements.
     """
 
-    record = RunRecord.load(path)
+    return _replay_loaded_lap(RunRecord.load(path), tolerances=tolerances)
+
+
+def _replay_loaded_lap(
+    record: RunRecord, *, tolerances: LapReplayTolerances | None = None,
+) -> LapReplayReport:
+    """Use the validated record without opening its source path again."""
     payload = record.to_dict()
     if payload["schema_version"] != RUN_RECORD_SCHEMA_VERSION:
         raise ValueError("only v2 records with an embedded solver grid can be replayed")
     if payload.get("simulation_mode") != "prescribed_path_distance_domain":
         raise ValueError("unsupported lap simulation mode")
     saved_result = _required_object(payload, "result", "result")
-    if saved_result.get("status") != "completed" or saved_result.get("completed_laps") != 1:
+    if saved_result.get("status") != "completed":
         raise ValueError("only completed one-lap records can replay recorded controls")
+    completed_laps = saved_result.get("completed_laps")
+    if type(completed_laps) is not int or completed_laps != 1:
+        raise ValueError("saved completed_laps must be the integer 1")
+    if saved_result.get("termination_reason") != "completed":
+        raise ValueError("saved termination_reason must be 'completed' for a completed lap")
+    for name in ("failed_lap_index", "failed_cell_index", "failed_cell_update_completed"):
+        if name in saved_result:
+            raise ValueError(f"completed lap cannot contain {name}")
     selected_tolerances = tolerances or LapReplayTolerances()
     if not isinstance(selected_tolerances, LapReplayTolerances):
         raise TypeError("tolerances must be LapReplayTolerances")
@@ -428,6 +500,7 @@ def replay_lap_record(
         - _finite_number(saved_result["starting_speed_mps"], "recorded starting speed")
     ) > 1e-9:
         raise ValueError("explicit lap start speed disagrees with the saved result")
+    _validate_accepted_endpoint(saved_result, payload["telemetry"])
     provenance_warnings = _provenance_warnings(payload)
     try:
         solver = PathConstraintSolver(**solver_settings)

@@ -119,7 +119,36 @@ def _recipient_grid_identity(report: dict) -> dict:
 
 
 def _catalog_grid_identity(report: dict) -> dict:
-    """Bind declared demo inputs without comparing per-run numerical traces."""
+    """Check each saved catalog case locally, then compare only declared inputs."""
+    from copy import deepcopy
+    from math import cos, isclose, isfinite, pi, sin
+
+    def canonical_json(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def digest(value):
+        return sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+    def demo_points():
+        # Same eight segments and absolute tolerance as the desktop self-test.
+        yield 0.0, 0.0, 0.0
+        offset = 0.0
+        for count, x, y, dx, dy, cx, cy, angle in (
+            (80, 0, 0, 1, 0, 40, 12, -pi / 2),
+            (40, 52, 12, 0, 1, 40, 32, 0),
+            (80, 40, 44, -1, 0, 0, 32, pi / 2),
+            (40, -12, 32, 0, -1, 0, 12, pi),
+        ):
+            for i in range(1, count + 1):
+                u = i * 0.5
+                yield offset + u, x + u * dx, y + u * dy
+            offset += count * 0.5
+            for i in range(1, 39):
+                u = 6 * pi * i / 38
+                theta = angle + u / 12
+                yield offset + u, cx + 12 * cos(theta), cy + 12 * sin(theta)
+            offset += 6 * pi
+
     try:
         if (
             report["status"] != "passed"
@@ -130,16 +159,13 @@ def _catalog_grid_identity(report: dict) -> dict:
         if (
             grid["status"] != "passed"
             or grid["course_id"] != "synthetic_rounded_rectangle_v1"
+            or not isinstance(grid["cases"], list)
             or len(grid["cases"]) != 1
         ):
             raise ValueError("catalog-course identity is incorrect")
         source = grid["source"]
         geometry = grid["source_geometry"]
-        geometry_hash = sha256(
-            json.dumps(
-                geometry, sort_keys=True, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
-        ).hexdigest()
+        geometry_hash = digest(geometry)
         if (
             source["selected_course_id"] != grid["course_id"]
             or source["source_kind"] != "synthetic"
@@ -147,30 +173,121 @@ def _catalog_grid_identity(report: dict) -> dict:
             or source["source_generator"]
             != "lapsim.ui.course_catalog._synthetic_demo_track"
             or source["source_geometry_sha256"] != geometry_hash
+            or type(source["metadata_version"]) is not int
+            or source["metadata_version"] != 1
+            or source["source_geometry_hash_scope"]
+            != "canonical loaded closed/distance_m/x_m/y_m/curvature_per_m"
+            or source["boundary_status"] != "absent"
+            or source["coordinate_frame"] != "analytic_local_cartesian_xy_m"
+            or source["bundle_id"] is not None
+            or source["bundle_sha256"] is not None
+            or source["bundle_hash_scope"] is not None
         ):
             raise ValueError("catalog-source claims are incorrect")
+
+        channels = ("distance_m", "x_m", "y_m", "curvature_per_m")
+        curvature = []
+        for count in (80, 40, 80, 40):
+            curvature.extend([0.0] * count + [1 / 12] * 38)
+        if (
+            set(geometry) != {"closed", *channels}
+            or geometry["closed"] is not True
+            or any(
+                not isinstance(geometry[key], list)
+                or any(type(v) not in (int, float) for v in geometry[key])
+                for key in channels
+            )
+            or geometry["curvature_per_m"] != curvature
+        ):
+            raise ValueError("catalog demo geometry is invalid")
+        points = zip(*(geometry[key] for key in channels[:3]), strict=True)
+        for point, expected in zip(points, demo_points(), strict=True):
+            if any(
+                not isclose(v, want, abs_tol=1e-12, rel_tol=0.0)
+                for v, want in zip(point, expected, strict=True)
+            ):
+                raise ValueError("catalog geometry differs from the synthetic demo")
+
         row = grid["cases"][0]
         inputs = row["expected_inputs"]
-        inputs_hash = sha256(
-            json.dumps(
-                inputs, sort_keys=True, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
-        ).hexdigest()
+        inputs_hash = digest(inputs)
+        settings = inputs["settings"]
+        track = settings["track"]
         if (
             row["requested_maximum_cell_length_m"] != 5.0
+            or settings["solver"]["requested_maximum_cell_length_m"] != 5.0
+            or type(row["cell_count"]) is not int
             or row["cell_count"] != 392
-            or row["geometry"] != geometry
+            or type(track["cell_count"]) is not int
+            or track["cell_count"] != 392
+            or track["id"] != grid["course_id"]
+            or track["closed"] is not True
+            or track["length_m"] != geometry["distance_m"][-1]
+            or digest(track["source_course"]) != digest(source)
+            or digest(row["geometry"]) != geometry_hash
+            or digest(track["geometry"]) != geometry_hash
             or row["geometry_sha256"] != geometry_hash
+            or track["geometry_sha256"] != geometry_hash
             or row["expected_inputs_sha256"] != inputs_hash
             or row["recorded_inputs_sha256"] != inputs_hash
-            or inputs["settings"]["track"]["source_course"] != source
-            or inputs["settings"]["track"]["geometry"] != geometry
-            or inputs["selected_profile_id"] != "repository_baseline"
-            or row["record_unchanged"] is not True
-            or row["replay"]["model_agreement"] is not True
-            or row["replay"]["replay_completed"] is not True
         ):
-            raise ValueError("catalog grid or saved inputs/replay are incorrect")
+            raise ValueError("catalog grid or saved inputs differ from the request")
+
+        conditions = settings["conditions"]
+        tire = inputs["effective_vehicle_config"]["fields"]["tire"]["fields"]
+        start = row["starting_speed"]
+        if (
+            inputs["selected_profile_id"] != "repository_baseline"
+            or settings["profile_id"] != inputs["selected_profile_id"]
+            or not isinstance(inputs["base_vehicle_config"], dict)
+            or not inputs["base_vehicle_config"]
+            or settings["driver"] != {"torque_request_fraction": 0.8}
+            or conditions != {
+                "source": "assumed_uniform_surface_sensitivity",
+                "road_grip_multiplier": 1.0,
+            }
+            or isinstance(conditions["road_grip_multiplier"], bool)
+            or isinstance(tire["road_grip_multiplier"], bool)
+            or tire["road_grip_multiplier"] != 1.0
+            or type(settings["endurance_config"]["laps"]) is not int
+            or settings["endurance_config"]["laps"] != 1
+            or settings["endurance_config"]["starting_speed_mps"] is not None
+            or start["configured_override_mps"] is not None
+            or type(start["resolved_mps"]) not in (int, float)
+            or not isfinite(start["resolved_mps"])
+            or start["resolved_mps"] < 0
+        ):
+            raise ValueError("catalog vehicle, driver, grip or start is incorrect")
+
+        # The catalog case supplies uniform grip and no setup overrides.
+        base = inputs["base_vehicle_config"]
+        base_grip = base["fields"]["tire"]["fields"]["road_grip_multiplier"]
+        normalized = deepcopy(inputs["effective_vehicle_config"])
+        normalized["fields"]["tire"]["fields"]["road_grip_multiplier"] = base_grip
+        if canonical_json(normalized) != canonical_json(base):
+            raise ValueError("catalog effective vehicle differs from base setup")
+
+        replay = row["replay"]
+        if (
+            any(
+                not isinstance(pin, str)
+                or len(pin) != 64
+                or set(pin) - set("0123456789abcdef")
+                for pin in (row["record_run_id"], row["record_sha256"])
+            )
+            or type(row["record_bytes"]) is not int
+            or row["record_bytes"] <= 0
+            or row["record_unchanged"] is not True
+            or replay["run_id"] != row["record_run_id"]
+            or replay["model_agreement"] is not True
+            or replay["replay_completed"] is not True
+            or replay["mismatch_reasons"] != []
+            or any(
+                type(replay[key]) is not int or replay[key] != 392
+                for key in ("recorded_sample_count", "replayed_sample_count")
+            )
+        ):
+            raise ValueError("catalog saved record or replay is inconsistent")
         return {
             "course_id": grid["course_id"],
             "source": source,
@@ -184,10 +301,74 @@ def _catalog_grid_identity(report: dict) -> dict:
                 }
             ],
         }
-    except (KeyError, TypeError, ValueError) as error:
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
         raise RuntimeError(
             f"Recipient catalog-grid report is invalid: {error}"
         ) from error
+
+
+def _check_replay_metrics(metrics: list, label: str) -> None:
+    """All current self-test laps use the same replay tolerances."""
+    from math import isfinite
+
+    tolerances = {
+        "driving_time_s": 0.01,
+        "lap_time_s": 0.01,
+        "starting_speed_mps": 0.01,
+        "ending_speed_mps": 0.01,
+        "pack_energy_kwh": 1e-5,
+        "final_state_of_charge": 1e-5,
+        "sample_time_s": 0.01,
+        "sample_distance_m": 1e-8,
+        "speed_trace_mps": 0.01,
+        "path_speed_ceiling_mps": 0.01,
+        "controls.motor_torque_request_nm": 0.0,
+        "controls.front_brake_pressure_psi": 0.0,
+        "controls.rear_brake_pressure_psi": 0.0,
+        "controls.rear_regenerative_brake_force_request_n": 0.0,
+        "controls.steering_angle_rad": 0.0,
+        "controls.front_regenerative_brake_force_request_n": 0.0,
+        "tire.road_grip_multiplier": 0.0,
+    }
+    metric_names = [metric["name"] for metric in metrics]
+    if set(metric_names) != set(tolerances) or len(metric_names) != len(tolerances):
+        raise ValueError(f"{label} replay metrics are missing, extra or duplicated")
+    for metric in metrics:
+        error, tolerance = metric["maximum_absolute_error"], metric["tolerance"]
+        if (
+            metric["passed"] is not True
+            or any(
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not isfinite(value)
+                or value < 0.0
+                for value in (error, tolerance)
+            )
+            or tolerance != tolerances[metric["name"]]
+            or error > tolerance
+        ):
+            raise ValueError(f"{label} replay metric contradicts model agreement")
+
+
+def _check_desktop_replay(replay: dict, samples: int, label: str) -> None:
+    if (
+        replay["model_agreement"] is not True
+        or replay["replay_completed"] is not True
+        or replay["mismatch_reasons"] != []
+        or "error" in replay
+        or "failure" in replay
+        or not isinstance(replay["run_id"], str)
+        or len(replay["run_id"]) != 64
+        or set(replay["run_id"]) - set("0123456789abcdef")
+        or any(
+            type(replay[key]) is not int or replay[key] != samples
+            for key in ("recorded_sample_count", "replayed_sample_count")
+        )
+        or not isinstance(replay["metrics"], list)
+    ):
+        raise ValueError(f"{label} replay contradicts the reported success")
+    # Provenance warnings are separate from numerical agreement.
+    _check_replay_metrics(replay["metrics"], label)
 
 
 def _fused_grid_identity(report: dict, *, source_root: Path | None = None) -> dict:
@@ -382,64 +563,12 @@ def _fused_grid_identity(report: dict, *, source_root: Path | None = None) -> di
                 or track["closed"] is not True
                 or inputs["selected_profile_id"] != "repository_baseline"
                 or row["record_unchanged"] is not True
-                or row["replay"]["model_agreement"] is not True
-                or row["replay"]["replay_completed"] is not True
+                or type(row["cell_count"]) is not int
+                or row["replay"]["run_id"] != row["record_run_id"]
             ):
                 raise ValueError("fused saved inputs or replay differ from the request")
             replay = row["replay"]
-            tolerances = {
-                "driving_time_s": 0.01,
-                "lap_time_s": 0.01,
-                "starting_speed_mps": 0.01,
-                "ending_speed_mps": 0.01,
-                "pack_energy_kwh": 1e-5,
-                "final_state_of_charge": 1e-5,
-                "sample_time_s": 0.01,
-                "sample_distance_m": 1e-8,
-                "speed_trace_mps": 0.01,
-                "path_speed_ceiling_mps": 0.01,
-                "controls.motor_torque_request_nm": 0.0,
-                "controls.front_brake_pressure_psi": 0.0,
-                "controls.rear_brake_pressure_psi": 0.0,
-                "controls.rear_regenerative_brake_force_request_n": 0.0,
-                "controls.steering_angle_rad": 0.0,
-                "controls.front_regenerative_brake_force_request_n": 0.0,
-                "tire.road_grip_multiplier": 0.0,
-            }
-            if (
-                not isinstance(row["record_run_id"], str)
-                or len(row["record_run_id"]) != 64
-                or set(row["record_run_id"]) - set("0123456789abcdef")
-                or replay["run_id"] != row["record_run_id"]
-                or replay["recorded_sample_count"] != cell_count
-                or replay["replayed_sample_count"] != cell_count
-                or replay["mismatch_reasons"] != []
-                or not isinstance(replay["metrics"], list)
-                or not replay["metrics"]
-            ):
-                raise ValueError("fused replay identity or accepted-cell counts differ")
-            metric_names = [metric["name"] for metric in replay["metrics"]]
-            if set(metric_names) != set(tolerances) or len(metric_names) != len(
-                tolerances
-            ):
-                raise ValueError(
-                    "fused replay metrics are missing, extra or duplicated"
-                )
-            for metric in replay["metrics"]:
-                error, tolerance = metric["maximum_absolute_error"], metric["tolerance"]
-                if (
-                    metric["passed"] is not True
-                    or any(
-                        not isinstance(value, (int, float))
-                        or isinstance(value, bool)
-                        or not isfinite(value)
-                        or value < 0.0
-                        for value in (error, tolerance)
-                    )
-                    or tolerance != tolerances[metric["name"]]
-                    or error > tolerance
-                ):
-                    raise ValueError("fused replay metric contradicts model agreement")
+            _check_desktop_replay(replay, cell_count, "fused")
             # Remove only four reviewed contextual leaves after local validation.
             declared = json.loads(json.dumps(inputs, allow_nan=False))
             declared_track = declared["settings"]["track"]
@@ -512,6 +641,153 @@ def run(argv: list[str], cwd: Path, log: Path, *, timeout=300, offline=False) ->
         raise RuntimeError(f"Installed-package check failed; inspect {log.name}")
 
 
+# Plain --self-test runs without a native record on all three package routes.
+_DESKTOP_CHECKS = {
+    "tkagg_canvas",
+    "desktop_widgets",
+    "four_wheel_lab_widgets",
+    "native_record_viewer_widgets",
+    "basic_bicycle_default",
+    "basic_bicycle_ui_run",
+    "control_study_ui_run",
+    "component_study_ui_run",
+    "component_study_saved_replay",
+    "component_geometry_recomputes_mass_inertia",
+    "component_invalid_input_clears_result",
+    "imported_course_grid",
+    "catalog_course_grid",
+    "fused_course_grid",
+    "bundled_course",
+    "bundled_course_provenance",
+    "offline_map",
+    "offline_source_links",
+    "synthetic_lap",
+    "record_round_trip",
+    "recorded_control_replay",
+    "basic_bicycle_record_replay",
+    "control_study_record_replay",
+}
+
+
+def _check_desktop_success(report: dict, expected_source: str) -> None:
+    if (
+        report["status"] != "passed"
+        or "error" in report
+        or "failure" in report
+        or report["frozen"] is not False
+        or report["build"]["build_kind"] != "installed_python_resource_bundle"
+        or report["build"]["source_sha256"] != expected_source
+    ):
+        raise ValueError("desktop status, mode or resource identity differs")
+    checks = report["checks"]
+    if not isinstance(checks, dict) or checks.keys() != _DESKTOP_CHECKS:
+        raise ValueError("unexpected or missing plain desktop checks")
+    for name, value in checks.items():
+        if value is not True:
+            raise ValueError(f"desktop check did not pass: {name}")
+
+    viewer = report["native_record_viewer"]
+    bicycle = report["basic_bicycle"]
+    if (
+        viewer["empty_viewer_widgets"] is not True
+        or viewer["saved_record"] != {"status": "not_requested"}
+        or bicycle["model_id"] != "dynamic_bicycle_v1"
+        or type(bicycle["plant_ticks"]) is not int
+        or bicycle["plant_ticks"] <= 0
+    ):
+        raise ValueError("viewer or bicycle evidence contradicts the desktop checks")
+    for name, backend in (
+        ("control_study", "python_reference"),
+        ("component_study", "analytic_python"),
+    ):
+        study = report[name]
+        if (
+            study["backend_id"] != backend
+            or type(study["runs_replayed"]) is not int
+            or study["runs_replayed"] != 2
+        ):
+            raise ValueError(f"{name} replay contradicts the desktop checks")
+
+    # The bundled course and the 25 m radius circle are different laps.
+    cells = report["course_cells"]
+    stations = report["recipient_fused_grid"]["source_geometry"]["distance_m"]
+    if type(cells) is not int or cells <= 0 or cells != len(stations) - 1:
+        raise ValueError("bundled course count differs from the fused source")
+    samples = report["telemetry_samples"]
+    time = report["synthetic_lap_time_s"]
+    if (
+        type(samples) is not int
+        or samples != 32  # ceil(2 * pi * 25 / 5)
+        or type(time) not in (int, float)
+        or time <= 0
+    ):
+        raise ValueError("invalid synthetic lap time or sample count")
+    _check_desktop_replay(report["replay"], samples, "synthetic")
+    # The fused reader calls the same replay check with its fixed cell counts.
+    for name in ("recipient_grid", "recipient_catalog_grid"):
+        for row in report[name]["cases"]:
+            if (
+                type(row["cell_count"]) is not int
+                or row["replay"]["run_id"] != row["record_run_id"]
+            ):
+                raise ValueError(f"{name} replay count or saved identity is invalid")
+            _check_desktop_replay(row["replay"], row["cell_count"], name)
+
+
+def _decode_evidence(raw: bytes) -> dict:
+    from math import isfinite
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate evidence key: {key}")
+            result[key] = value
+        return result
+
+    def finite_float(token):
+        value = float(token)
+        if not isfinite(value):
+            raise ValueError("nonfinite evidence value")
+        return value
+
+    result = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=unique_object,
+        parse_constant=finite_float,
+        parse_float=finite_float,
+    )
+    if not isinstance(result, dict):
+        raise ValueError("expected an evidence object")
+    return result
+
+
+def _report_stamp(path: Path) -> tuple:
+    info = path.stat()
+    return info.st_size, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _desktop_grid_inputs(
+    path: Path, expected_source: str, *, source_root: Path | None = None
+) -> tuple[dict, tuple]:
+    """Read once. Keep all three comparisons tied to this decoded report."""
+    try:
+        stamp = _report_stamp(path)
+        raw = path.read_bytes()
+        if len(raw) != stamp[0] or _report_stamp(path) != stamp:
+            raise ValueError("desktop report changed during capture")
+        report = _decode_evidence(raw)
+        _check_desktop_success(report, expected_source)
+        inputs = {
+            "recipient_grid_inputs": _recipient_grid_identity(report),
+            "catalog_grid_inputs": _catalog_grid_identity(report),
+            "fused_grid_inputs": _fused_grid_identity(report, source_root=source_root),
+        }
+        return inputs, stamp
+    except (KeyError, TypeError, ValueError, OverflowError, OSError) as error:
+        raise RuntimeError(f"Invalid {path.name}: {error}") from error
+
+
 def verify(output: Path, *, desktop: bool) -> dict:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -529,6 +805,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
     probe.write_text(PROBE, encoding="utf-8")
     results = {}
     bootstrap_fused = None
+    desktop_stamps = {}
     # The spaces/non-ASCII directory and unrelated CWD exercise real installers
     # and installed code. Only these owned temporary environments are removed.
     with TemporaryDirectory(prefix="lapsim package λ ") as temporary:
@@ -604,21 +881,11 @@ def verify(output: Path, *, desktop: bool) -> dict:
                     output / (kind + "-desktop.log"),
                     timeout=300,
                 )
-                results[kind]["recipient_grid_inputs"] = _recipient_grid_identity(
-                    json.loads(desktop_report.read_text(encoding="utf-8"))
+                inputs, stamp = _desktop_grid_inputs(
+                    desktop_report, results[kind]["source"]["source_sha256"]
                 )
-                results[kind]["catalog_grid_inputs"] = _catalog_grid_identity(
-                    json.loads(desktop_report.read_text(encoding="utf-8"))
-                )
-                fused_report = json.loads(desktop_report.read_text(encoding="utf-8"))
-                if (
-                    fused_report["build"]["source_sha256"]
-                    != results[kind]["source"]["source_sha256"]
-                ):
-                    raise RuntimeError(
-                        "Desktop and probed package resource identities differ"
-                    )
-                results[kind]["fused_grid_inputs"] = _fused_grid_identity(fused_report)
+                results[kind].update(inputs)
+                desktop_stamps[desktop_report] = stamp
         assert (
             results["wheel"]["source"]["source_sha256"]
             == results["sdist"]["source"]["source_sha256"]
@@ -643,6 +910,10 @@ def verify(output: Path, *, desktop: bool) -> dict:
         with tarfile.open(packages["sdist"]) as archive:
             archive.extractall(extracted, filter="data")
         source = next(path for path in extracted.iterdir() if path.is_dir())
+        if desktop:
+            # The editable bootstrap uses the extracted sdist's own capture.
+            capture = source / ".lapsim-source-info.json"
+            bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
         launch = (
             ["--launch", "--desktop-self-test", str(output / "bootstrap-desktop.json")]
             if desktop
@@ -655,30 +926,22 @@ def verify(output: Path, *, desktop: bool) -> dict:
             timeout=420,
         )
         if desktop:
-            bootstrap_grid = _recipient_grid_identity(
-                json.loads(
-                    (output / "bootstrap-desktop.json").read_text(encoding="utf-8")
-                )
+            desktop_report = output / "bootstrap-desktop.json"
+            inputs, stamp = _desktop_grid_inputs(
+                desktop_report, bootstrap_source, source_root=source
             )
+            desktop_stamps[desktop_report] = stamp
+            bootstrap_grid = inputs["recipient_grid_inputs"]
             if bootstrap_grid != results["wheel"]["recipient_grid_inputs"]:
                 raise RuntimeError(
                     "Source bootstrap and wheel imported-course inputs differ"
                 )
-            bootstrap_catalog = _catalog_grid_identity(
-                json.loads(
-                    (output / "bootstrap-desktop.json").read_text(encoding="utf-8")
-                )
-            )
+            bootstrap_catalog = inputs["catalog_grid_inputs"]
             if bootstrap_catalog != results["wheel"]["catalog_grid_inputs"]:
                 raise RuntimeError(
                     "Source bootstrap and wheel catalog-course inputs differ"
                 )
-            bootstrap_fused = _fused_grid_identity(
-                json.loads(
-                    (output / "bootstrap-desktop.json").read_text(encoding="utf-8")
-                ),
-                source_root=source,
-            )
+            bootstrap_fused = inputs["fused_grid_inputs"]
             if (
                 bootstrap_fused["identity"]
                 != results["wheel"]["fused_grid_inputs"]["identity"]
@@ -696,6 +959,10 @@ def verify(output: Path, *, desktop: bool) -> dict:
             offline=True,
         )
         assert previous == (marker.read_bytes(), marker.stat().st_mtime_ns)
+    # No second content read. Refuse observable replacements before success.
+    for path, stamp in desktop_stamps.items():
+        if _report_stamp(path) != stamp:
+            raise RuntimeError(f"Desktop report changed after capture: {path.name}")
     summary = {
         "schema": "lapsim.actual-package-verification.v1",
         "status": "passed",

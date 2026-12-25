@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,13 +19,21 @@ def read_json_bounded(path: Path, *, maximum_bytes: int) -> Any:
         )
 
 
-def write_text_atomic(path: Path, text: str, *, newline: str | None = None) -> None:
-    """Leave prior evidence intact when writing or replacement fails."""
+def write_text_atomic(
+    path: Path,
+    text: str,
+    *,
+    newline: str | None = None,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """An optional check may raise after close to leave the destination intact."""
     temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
     try:
         # Preserve legacy native-text behavior by default. CSV serializers opt
         # out of translation explicitly to prevent CRLF becoming CRCRLF.
         temporary.write_text(text, encoding="utf-8", newline=newline)
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

@@ -1,0 +1,240 @@
+"""R257 desktop source regression. No Tk root, real worker, lap or run file."""
+from dataclasses import asdict, replace
+import json
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+from lapsim.profiles import adapter, snapshot_vehicle_config
+from lapsim.ui import app as ui
+from lapsim.ui.garage import CAR_INPUT_KEYS, ProfileStore
+from lapsim.ui.presets import VehicleSetup, make_prius_benchmark
+
+
+PRIUS = "prius_2026_le"
+BASE = "repository_baseline"
+DEFAULT = VehicleSetup(torque_request_fraction=0.8)
+PRECISE = VehicleSetup(
+    mass_kg=1404.77556989123, peak_power_kw=153.1234567890123,
+    wheelbase_m=2.75081234567891, tire_radius_m=0.332912345678901,
+    tire_mu=0.956789123456789, drag_area_m2=0.591234567890123,
+    top_speed_kph=180.1234567890123, torque_request_fraction=0.8,
+)
+
+
+class Var:
+    def __init__(self, value=""):
+        self.set(value)
+
+    def set(self, value):
+        self.value = str(value)
+
+    def get(self):
+        return self.value
+
+    def trace_add(self, *_):
+        pass
+
+
+class AtRecordBoundary(Exception):
+    """Stop before constructing a run record."""
+
+
+def fields(d):
+    return {key: float(d.inputs[key].get()) for key in CAR_INPUT_KEYS}
+
+
+def car(setup):
+    return {key: getattr(setup, key) for key in CAR_INPUT_KEYS}
+
+
+@pytest.fixture
+def desktop(monkeypatch, tmp_path):
+    store = ProfileStore(tmp_path / "profiles.json")
+    spec = next(c for c in ui.COURSE_OPTIONS if c.course_id == ui.SYNTHETIC_DEMO_COURSE_ID)
+    monkeypatch.setattr(ui, "COURSE_OPTIONS", (spec,))
+    monkeypatch.setattr(ui, "default_run_directory", lambda: tmp_path / "runs")
+    monkeypatch.setattr(ui, "load_imported_course_catalog", lambda _: ({}, ()))
+    monkeypatch.setattr(ui, "ProfileStore", lambda: store)
+    monkeypatch.setattr(adapter, "default_bundle_dir", lambda: None)
+    monkeypatch.setattr(adapter, "_code_identity", lambda: (None, None))
+
+    def widgets(d):
+        d.initial = fields(d)
+        d.car_entries = {key: Mock() for key in CAR_INPUT_KEYS}
+        d.status_text = Var()
+        for name in ("profile_menu", "compare_a_menu", "compare_b_menu"):
+            setattr(d, name, {"menu": Mock()})
+
+    monkeypatch.setattr(ui, "tk", NS(StringVar=Var, BooleanVar=Var, DoubleVar=Var))
+    monkeypatch.setattr(ui, "messagebox", NS(showerror=Mock(), showinfo=Mock()))
+    monkeypatch.setattr(ui, "simpledialog", NS(askstring=Mock()))
+    monkeypatch.setattr(ui.LapSimDesktop, "_build_window", widgets)
+    monkeypatch.setattr(ui.LapSimDesktop, "_apply_theme", lambda self: None)
+    monkeypatch.setattr(ui, "threading", NS(Thread=Mock()))
+    monkeypatch.setattr(ui, "prepare_one_lap_constraints",
+                        Mock(return_value=NS(braking_speed_ceiling_mps=(10.0,))))
+    monkeypatch.setattr(ui, "run_one_lap", Mock(return_value=NS(completed=False)))
+    monkeypatch.setattr(ui, "capture_lap_run", Mock(side_effect=AtRecordBoundary))
+    d = ui.LapSimDesktop(Mock())
+    d._set_busy = Mock()
+    d._begin_live_calculation = Mock()
+    d.inputs["torque_request_percent"].set("80")
+    return d
+
+
+def observe(d, profile, *, compare):
+    """Inspect the selected car at dispatch, solver entry and record handoff."""
+    thread = ui.threading.Thread
+    for spy in (thread, ui.run_one_lap, ui.capture_lap_run):
+        spy.reset_mock()
+    if compare:
+        d.compare_a_var.set(d.profile_id_to_display[profile])
+        d.compare_b_var.set(d.profile_id_to_display[PRIUS if profile == BASE else BASE])
+        d._start_comparison()
+    else:
+        d._start_run()
+    thread.assert_called_once()
+    thread.return_value.start.assert_called_once_with()
+    worker = thread.call_args.kwargs
+    assert worker["target"] == (d._calculate_comparison if compare else d._calculate_single)
+    args = worker["args"]
+    selected, _, setup = args[0][0] if compare else args[:3]
+    assert selected == profile
+    assert args[-3:] == (1.0, 0.8, 1.0)
+
+    # Drive the real handler synchronously up to the first capture call.
+    worker["target"](*args)
+    kind, payload, error = d.result_queue.get_nowait()
+    assert kind == ("comparison" if compare else "single")
+    assert payload is None and isinstance(error, AtRecordBoundary), error
+    ui.run_one_lap.assert_called_once()
+    ui.capture_lap_run.assert_called_once()
+    solver = ui.run_one_lap.call_args
+    call = ui.capture_lap_run.call_args
+    vehicle = call.kwargs["actual_vehicle"]
+    assert solver.args[0] is vehicle
+    assert solver.kwargs["torque_request_fraction"] == 0.8
+    settings = call.args[2].to_dict()
+    assert settings["profile_id"] == profile
+    assert settings["driver"]["torque_request_fraction"] == 0.8
+    assert settings["conditions"]["road_grip_multiplier"] == 1.0
+    assert settings["solver"]["requested_maximum_cell_length_m"] == 1.0
+    return setup, snapshot_vehicle_config(vehicle), call.kwargs["user_overrides"]
+
+
+def expected(setup, override):
+    vehicle = make_prius_benchmark(setup)
+    ui.apply_uniform_road_grip(vehicle, 1.0)
+    return setup, snapshot_vehicle_config(vehicle), override
+
+
+def both(d, profile, wanted):
+    assert observe(d, profile, compare=False) == wanted
+    assert observe(d, profile, compare=True) == wanted
+
+
+def save(d, name, setup):
+    ui.simpledialog.askstring.return_value = name
+    d._save_profile()
+    stored = ProfileStore(d.profile_store.path).list_profiles()
+    saved, = (p for p in stored if p.name == name)
+    assert saved.profile_id.startswith("user:")
+    assert saved.inputs == car(setup)
+    assert saved.setup(0.8) == setup
+    assert d.profile_display_to_id[d.profile_var.get()] == saved.profile_id
+    assert fields(d) == car(setup)
+    return saved.profile_id
+
+
+def test_untouched_prius_80(desktop):
+    d = desktop
+    assert len(CAR_INPUT_KEYS) == 7
+    assert d.initial == fields(d) == car(DEFAULT)
+    assert DEFAULT.peak_power_kw == 144.665775168
+    assert d._read_run_inputs() == (DEFAULT, 1.0, 0.8)
+    both(d, PRIUS, expected(DEFAULT, None))
+
+
+def test_precise_saved_reselection(desktop):
+    d = desktop
+    for key, value in car(PRECISE).items():
+        d.inputs[key].set(repr(value))
+    profile = save(d, "Precise", PRECISE)
+    previous = d.profile_store.path.read_bytes()
+    d._select_profile(PRIUS)
+    d._refresh_profile_menus()
+    d._select_profile(profile)
+    assert fields(d) == car(PRECISE)
+    both(d, profile, expected(PRECISE, asdict(PRECISE)))
+    assert d.profile_store.path.read_bytes() == previous
+
+
+def test_explicit_power_edit(desktop):
+    d = desktop
+    edited = replace(DEFAULT, peak_power_kw=144.7)
+    d.inputs["peak_power_kw"].set("144.7")
+    assert fields(d) == car(edited)
+    assert observe(d, PRIUS, compare=False) == expected(edited, asdict(edited))
+    assert observe(d, PRIUS, compare=True) == expected(DEFAULT, None)
+    profile = save(d, "Edited", edited)
+    both(d, profile, expected(edited, asdict(edited)))
+
+
+def test_switch_and_default_clone_provenance(desktop):
+    d = desktop
+    clone = save(d, "Exact clone", DEFAULT)
+    d.inputs["mass_kg"].set("1500")
+    d._select_profile(BASE)
+    d._select_profile(clone)
+    assert fields(d) == car(DEFAULT)
+    both(d, clone, expected(DEFAULT, asdict(DEFAULT)))
+    d._select_profile(PRIUS)
+    both(d, PRIUS, expected(DEFAULT, None))
+
+
+def test_existing_profile_keeps_its_stored_values(desktop):
+    d = desktop
+    historical = replace(DEFAULT, mass_kg=1404.776, peak_power_kw=144.7, wheelbase_m=2.7508)
+    item = {"profile_id": "user:legacy", "name": "Legacy", "inputs": car(historical)}
+    original = json.dumps({"schema_version": 1, "profiles": [item]}).encode()
+    d.profile_store.path.write_bytes(original)
+    d._refresh_profile_menus()
+    d._select_profile("user:legacy")
+    both(d, "user:legacy", expected(historical, asdict(historical)))
+    assert d.profile_store.path.read_bytes() == original
+
+
+def test_read_only_baseline(desktop):
+    d = desktop
+    d._select_profile(BASE)
+    for entry in d.car_entries.values():
+        entry.configure.assert_called_with(state="disabled")
+    assert d._read_run_inputs() == (None, 1.0, 0.8)
+    vehicle, _ = ui.build_vehicle(BASE)
+    ui.apply_uniform_road_grip(vehicle, 1.0)
+    both(d, BASE, (None, snapshot_vehicle_config(vehicle), None))
+    d._save_profile()
+    ui.messagebox.showinfo.assert_called_once()
+    ui.simpledialog.askstring.assert_not_called()
+    assert not d.profile_store.path.exists()
+    d._select_profile(PRIUS)
+    for entry in d.car_entries.values():
+        entry.configure.assert_called_with(state="normal")
+
+
+@pytest.mark.parametrize(("key", "value", "reason"), [
+    pytest.param("torque_request_percent", "101", "Driver request", id="request"),
+    pytest.param("road_grip_percent", "nan", "road grip", id="grip"),
+    pytest.param("solver_step_m", "0", "Cell size", id="grid"),
+    pytest.param("solver_step_m", "0.01", "5000-cell", id="cap"),
+])
+def test_invalid_settings_block_both(desktop, key, value, reason):
+    desktop.inputs[key].set(value)
+    for action in (desktop._start_run, desktop._start_comparison):
+        ui.messagebox.showerror.reset_mock()
+        action()
+        ui.messagebox.showerror.assert_called_once()
+        assert reason in ui.messagebox.showerror.call_args.args[1]
+        ui.threading.Thread.assert_not_called()

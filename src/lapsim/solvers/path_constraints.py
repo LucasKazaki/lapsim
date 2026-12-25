@@ -9,6 +9,7 @@ from math import atan, isfinite
 from numbers import Integral, Real
 from operator import index
 
+import numpy as np
 from scipy.optimize import brentq
 
 from vehicle_model.aero import Aero
@@ -61,6 +62,44 @@ def _validate_cell_road_grip_multiplier(
         raise ValueError("cell road grip values must be finite and positive")
 
 
+def _checked_speed_limits(
+    values: tuple[float, ...], expected: int, label: str,
+) -> tuple[float, ...]:
+    """Detach both the tuple and its numeric values from caller-owned objects."""
+    if not isinstance(values, tuple):
+        raise ValueError(f"{label} must be a tuple")
+    values = tuple(values)
+    if len(values) != expected:
+        raise ValueError(f"{label} must contain one value per track cell")
+
+    checked: list[float] = []
+    for cell, value in enumerate(values):
+        error = f"{label}[{cell}] must be a finite nonnegative real speed"
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise ValueError(error)
+        try:
+            if isinstance(value, np.generic):
+                # Preserve scalar precision when the event adds its tolerance.
+                dtype = np.dtype(type(value))
+                if dtype.kind not in "iuf":
+                    raise TypeError("expected a real numeric dtype")
+                speed = dtype.type(value)
+            else:
+                speed = index(value) if isinstance(value, Integral) else float(value)
+            probe = float(speed)
+            # Conversion must not turn a nonzero real into a valid zero limit.
+            valid = (
+                isfinite(probe) and probe >= 0.0
+                and (probe != 0.0 or value == 0)
+            )
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            raise ValueError(error) from exc
+        if not valid:
+            raise ValueError(error)
+        checked.append(speed)
+    return tuple(checked)
+
+
 @dataclass(frozen=True, slots=True)
 class PathSpeedConstraints:
     """Local corner limits and cyclic maximum-braking speed ceiling."""
@@ -73,11 +112,15 @@ class PathSpeedConstraints:
 
     def __post_init__(self) -> None:
         expected = self.track.cell_count
-        if len(self.local_corner_speed_mps) != expected:
-            raise ValueError("Local limits must contain one value per track cell")
-        if len(self.braking_speed_ceiling_mps) != expected:
-            raise ValueError("Braking ceilings must contain one value per track cell")
+        local = _checked_speed_limits(
+            self.local_corner_speed_mps, expected, "Local limits",
+        )
+        braking = _checked_speed_limits(
+            self.braking_speed_ceiling_mps, expected, "Braking ceilings",
+        )
         _validate_cell_road_grip_multiplier(self.track, self.cell_road_grip_multiplier)
+        object.__setattr__(self, "local_corner_speed_mps", local)
+        object.__setattr__(self, "braking_speed_ceiling_mps", braking)
 
 
 class PathConstraintSolver:

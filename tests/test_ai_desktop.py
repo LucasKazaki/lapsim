@@ -126,7 +126,7 @@ def _open_grid_secondary_views(app: LapSimDesktop) -> tuple[tk.Toplevel, tk.Topl
     with (
         patch("lapsim.ui.app._saved_run_path", return_value=Path(f"{run_id}.json")),
         patch("lapsim.ui.app.RunRecord.load", return_value=SimpleNamespace(
-            to_dict=lambda: record,
+            run_id=record["run_id"], to_dict=lambda: record,
         )),
     ):
         app._open_saved_run_details()
@@ -713,12 +713,32 @@ def test_real_synthetic_ai_desktop_finer_grid_check(tmp_path: Path) -> None:
         root.update_idletasks()
         with patch("lapsim.ui.app.default_run_directory", return_value=tmp_path):
             with patch("lapsim.ui.app.threading.Thread") as thread_class:
+                worker = thread_class.return_value
+                # The app wraps this original run method with a one-shot guard.
+                run_target = worker.run
                 app._start_run()
                 ai_worker = thread_class.call_args.kwargs
-            ai_worker["target"](*ai_worker["args"])
+            worker.start.assert_called_once_with()
+            run_target.side_effect = lambda: ai_worker["target"](*ai_worker["args"])
+            worker.ident = 1
+            worker.is_alive.return_value = True
+            try:
+                with patch("lapsim.ui.app.current_thread", return_value=worker):
+                    worker.run()
+            finally:
+                worker.is_alive.return_value = False
+            run_target.assert_called_once_with()
+            job = app._lap_job
+            assert job is not None and job.worker is worker
+            terminal = job.terminal
+            assert terminal is not None and terminal[0] == "ai_single"
+            assert terminal[2] is None, terminal[2]
+            assert app.result_queue.qsize() == 1
             app._poll_result()
+            assert app._lap_job is None and app.result_queue.empty()
             assert app._path_comparison is not None
             comparison = app._path_comparison[1]
+            assert comparison is terminal[1][5]
             assert comparison.rank_status == "candidate_selected"
             assert app.ai_grid_check_button["state"] == "normal"
             original_selected_run = comparison.selected_run
@@ -768,6 +788,67 @@ def test_course_warning_includes_arc_chord_mismatch_without_chord_excess() -> No
     assert "0.0101 m" in precise_warning
 
 
+def _start_deferred_lap(app: LapSimDesktop, kind: str):
+    """Capture one managed launch and let the test choose when its target runs."""
+    assert app._lap_job is None and app.result_queue.empty()
+    with patch("lapsim.ui.app.threading.Thread") as factory:
+        thread = factory.return_value
+        original_run = thread.run  # The desktop wraps this with its one-shot guard.
+        if kind == "comparison":
+            app._start_comparison()
+        else:
+            app._start_run()
+    thread.start.assert_called_once_with()
+    job = app._lap_job
+    assert job is not None and job.kind == kind and job.worker is thread
+    launch = factory.call_args.kwargs
+    original_run.side_effect = lambda: launch["target"](*launch["args"])
+    thread.ident = id(thread)
+    thread.is_alive.return_value = True
+
+    def finish():
+        assert app._lap_job is job and job.terminal is None and thread.is_alive()
+        try:
+            with (
+                patch("lapsim.ui.app.current_thread", return_value=thread),
+                patch.object(
+                    app.result_queue, "put", wraps=app.result_queue.put,
+                ) as post,
+            ):
+                thread.run()
+        finally:
+            thread.is_alive.return_value = False
+        original_run.assert_called_once_with()
+        assert job.terminal is not None and job.terminal[0] == kind
+        post.assert_called_once()
+        assert post.call_args.args[0] is job.terminal
+        assert app.result_queue.qsize() == 1
+        return job.terminal
+
+    return factory, finish
+
+
+def _poll_finished_lap(app: LapSimDesktop) -> None:
+    job = app._lap_job
+    assert job is not None and job.terminal is not None
+    assert job.worker is not None and job.worker.is_alive() is False
+    app._poll_result()
+    assert app._lap_job is None and not app.run_in_progress
+    assert app.result_queue.empty()
+
+
+def _finish_failed_lap(app: LapSimDesktop, finish, message: str) -> None:
+    # Let the real worker catch and publish the error through its normal path.
+    failure = RuntimeError(message)
+    with patch.object(app, "_vehicle_for_profile", side_effect=failure):
+        _, payload, error = finish()
+    assert payload is None and error is failure
+    with patch("lapsim.ui.app.messagebox.showerror") as dialog:
+        _poll_finished_lap(app)
+    dialog.assert_called_once_with("Lap calculation failed", message, parent=app.root)
+    assert app.status_text.get() == f"Calculation failed: {message}"
+
+
 def test_live_view_clears_old_numbers_and_distinguishes_empty_failure() -> None:
     try:
         root = tk.Tk()
@@ -783,8 +864,7 @@ def test_live_view_clears_old_numbers_and_distinguishes_empty_failure() -> None:
         for value in app.output_values.values():
             value.configure(text="previous run")
         app.driver_progress_var.set(700.0)
-        with patch("lapsim.ui.app.threading.Thread"):
-            app._start_run()
+        _, finish = _start_deferred_lap(app, "single")
 
         assert app._active_tab == "Driver view"
         assert app.driver_playback is None
@@ -793,15 +873,12 @@ def test_live_view_clears_old_numbers_and_distinguishes_empty_failure() -> None:
         assert all(value.get() == "—" for value in app.driver_decision_values.values())
         assert app.driver_decision_title.get().startswith("Last accepted cell")
         assert all(value["text"] == "—" for value in app.output_values.values())
-        app.result_queue.put(("single", None, RuntimeError("planning failed")))
-        with patch("lapsim.ui.app.messagebox.showerror"):
-            app._poll_result()
+        _finish_failed_lap(app, finish, "planning failed")
         assert app.driver_run_label.get() == (
             "No accepted model step · calculation ended"
         )
 
-        with patch("lapsim.ui.app.threading.Thread"):
-            app._start_run()
+        _, finish = _start_deferred_lap(app, "single")
         station_m = app.track.distance_m[1]
         app._queue_live_progress(
             "Prius", "Centerline model", app.track,
@@ -832,9 +909,7 @@ def test_live_view_clears_old_numbers_and_distinguishes_empty_failure() -> None:
         assert app.driver_decision_values["regenerative_braking_force_n"].get() == "0.05"
         assert app.driver_decision_values["longitudinal_acceleration_mps2"].get() == "+0.10"
         assert app.driver_decision_values["battery_power_w"].get() == "-1.50"
-        app.result_queue.put(("single", None, RuntimeError("later failure")))
-        with patch("lapsim.ui.app.messagebox.showerror"):
-            app._poll_result()
+        _finish_failed_lap(app, finish, "later failure")
         assert app.driver_run_label.get().startswith("Last accepted step · ")
         assert app.driver_values["speed"].get() == "14.4"
     finally:
@@ -868,11 +943,7 @@ def test_new_calculation_clears_previous_analysis_trace_even_if_it_fails(
         app._draw_plots()
         assert len(app.speed_ax.lines) == (2 if previous_kind == "comparison" else 1)
 
-        with patch("lapsim.ui.app.threading.Thread"):
-            if next_kind == "comparison":
-                app._start_comparison()
-            else:
-                app._start_run()
+        _, finish = _start_deferred_lap(app, next_kind)
         assert app.run_in_progress
         assert app._last_result is None
         assert app._comparison_results is None
@@ -881,9 +952,7 @@ def test_new_calculation_clears_previous_analysis_trace_even_if_it_fails(
         assert app.ai_compare_button["state"] == "disabled"
         assert not app.speed_ax.lines
 
-        app.result_queue.put((next_kind, None, RuntimeError("new run failed")))
-        with patch("lapsim.ui.app.messagebox.showerror"):
-            app._poll_result()
+        _finish_failed_lap(app, finish, "new run failed")
         assert not app.speed_ax.lines
         assert app.status_text.get() == "Calculation failed: new run failed"
     finally:
@@ -955,14 +1024,20 @@ def test_input_changed_during_worker_cannot_display_its_old_result() -> None:
     root.withdraw()
     try:
         app = LapSimDesktop(root)
-        with patch("lapsim.ui.app.threading.Thread"):
-            app._start_run()
+        _, finish = _start_deferred_lap(app, "single")
         assert app.run_in_progress
         app.inputs["road_grip_percent"].set("70")
-        app.result_queue.put((
-            "single", ("old scenario", 1.0, object(), "saved-id", app.track), None,
-        ))
-        app._poll_result()
+        result = SimpleNamespace(completed=True)
+        with (
+            patch("lapsim.ui.app.run_one_lap", return_value=result),
+            patch("lapsim.ui.app.summarize_lap"),
+            patch.object(app, "_save_run_record", return_value="saved-id") as save,
+        ):
+            _, payload, error = finish()
+        assert error is None and payload[2] is result
+        save.assert_called_once()
+        assert save.call_args.kwargs["road_grip_multiplier"] == 1.0
+        _poll_finished_lap(app)
         assert app._last_result is None
         assert all(label["text"] == "—" for label in app.output_values.values())
         assert "not displayed" in app.status_text.get()
@@ -1058,33 +1133,40 @@ def test_ai_path_keeps_invalid_model_trials_as_diagnostics(tmp_path: Path) -> No
         ]
         assert len(warning) == 1
         assert "542.633 m" in warning[0]
-        with patch("lapsim.ui.app.threading.Thread") as worker:
-            app._start_run()
-            assert worker.call_args.kwargs["target"].__name__ == "_calculate_single"
-        app._set_busy(False)
+        worker, finish = _start_deferred_lap(app, "single")
+        assert worker.call_args.kwargs["target"].__name__ == "_calculate_single"
+        _finish_failed_lap(app, finish, "centerline dispatch probe")
         app.driving_mode_var.set("AI racing line (experimental)")
         app._on_driving_mode_change()
-        with patch("lapsim.ui.app.threading.Thread") as worker:
-            app._start_run()
-            assert worker.call_args.kwargs["target"].__name__ == "_calculate_ai_single"
-            assert worker.call_args.kwargs["args"][-3:] == (
-                (2.0, 1.8, 0.2), 1.0, None,
-            )
-        app._set_busy(False)
+        worker, finish = _start_deferred_lap(app, "ai_single")
+        assert worker.call_args.kwargs["target"].__name__ == "_calculate_ai_single"
+        assert worker.call_args.kwargs["args"][-3:] == (
+            (2.0, 1.8, 0.2), 1.0, None,
+        )
+        _finish_failed_lap(app, finish, "default AI dispatch probe")
+
+        # The diagnostic has a narrower car and a larger margin than the probe.
+        app.ai_vehicle_width_var.set("1.78308")
+        app.ai_margin_var.set("0.3")
+        root.update_idletasks()
         with patch("lapsim.ui.app.default_run_directory", return_value=tmp_path):
-            app._calculate_ai_single(
+            with patch.dict(
+                app.profile_id_to_display,
+                {"prius_2026_le": "Prius geometry diagnostic"},
+            ):
+                worker, finish = _start_deferred_lap(app, "ai_single")
+            assert worker.call_args.kwargs["args"] == (
                 "prius_2026_le", "Prius geometry diagnostic", VehicleSetup(),
-                1.0, 1.0, (2.0, 1.78308, 0.3),
+                1.0, 1.0, (2.0, 1.78308, 0.3), 1.0, None,
             )
-            kind, payload, error = app.result_queue.get_nowait()
+            kind, payload, error = finish()
             assert error is None, error
             assert kind == "ai_single"
             assert app.progress_queue.qsize() == 1
-            app._set_busy(True)
             app._poll_live_progress()
             assert "Three-quarter AI line" in app.driver_run_label.get()
-            app.result_queue.put((kind, payload, error))
-            app._poll_result()
+            _poll_finished_lap(app)
+            assert app._path_comparison[1] is payload[5]
             root.update()
 
         plan, comparison = payload[4], payload[5]

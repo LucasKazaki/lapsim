@@ -1,0 +1,656 @@
+"""R337. Manual Tk ticks and worker phases, with no model, OS thread or file writes."""
+from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+from lapsim.ui import app as ui
+from lapsim.ui import dynamics_lab as full
+from test_r293_lap_worker_start import _desktop
+from test_r318_lap_close import _launch
+
+
+def _idle(monkeypatch):
+    d = _desktop("single", monkeypatch)
+    timers = {}
+
+    def after(delay, callback):
+        assert delay == 100 and not timers and not d._closed
+        key = object()
+        timers[key] = callback
+        return key
+
+    def tick():
+        assert len(timers) == 1 and set(timers) == d._owned_after_ids
+        _, callback = timers.popitem()
+        callback()
+        assert len(timers) == int(not d._closed)
+        assert set(timers) == d._owned_after_ids
+
+    def destroy():
+        assert not d._dynamics_labs and not d._closed
+        d._request_close()  # Reentry during root destruction.
+        d._on_root_destroy(NS(widget=d.root))
+
+    d.root.after.side_effect = after
+    d.root.after_cancel.side_effect = timers.pop
+    d.root.tk.call.return_value = ()
+    d.root.destroy.side_effect = destroy
+    d._schedule_after(100, d._poll_result)
+    return NS(d=d, timers=timers, tick=tick)
+
+
+def _labs(monkeypatch, d):
+    """Use Full's real begin, claim, save path, poll, presentation and close methods."""
+    b = NS(labs=[], workers=[], saves=[], invalid=False, fail_save=False)
+    d.is_dark = Mock()
+    d.is_dark.get.return_value = False
+
+    class Worker:
+        def __init__(self, *, target, daemon):
+            self.publish = target
+            self.live = False
+            b.workers.append(self)
+
+        def start(self):
+            self.live = True
+
+        def is_alive(self):
+            return self.live
+
+        def join(self, *args, **kwargs):
+            pytest.fail("Tk must not join a comparison")
+
+    def init(lab, parent, *, dark):
+        assert parent is d.root and dark is False
+        b.labs.append(lab)
+        lab._closed = lab._close_requested = False
+        lab._comparison = lab.canvas = lab.settings = lab.runs = None
+        lab.status, lab.run_button = Mock(), Mock()
+        lab.status.get.side_effect = lambda: (
+            lab.status.set.call_args.args[0] if lab.status.set.called else "Ready"
+        )
+        lab.time_scale, lab.time_index, lab.metric_values = Mock(), Mock(), {}
+        lab._draw_results = Mock()
+        lab._read_settings = Mock(return_value=NS(
+            config=object(), environment=object(), controls=lambda name: name,
+            step_count=1, output_step_s=0.01, equal_total_required=True,
+        ))
+        timers = {}
+
+        def after(delay, callback):
+            assert delay == 100 and not timers and not lab._closed
+            key = object()
+            timers[key] = callback
+            return key
+
+        def tick():
+            assert len(timers) == 1
+            timers.pop(lab._poll_id)()
+            assert len(timers) == int(not lab._closed)
+
+        def destroy():
+            assert lab._comparison is None and not lab._closed
+            if d._root_close is not None:
+                d._request_close()  # Reentry during child teardown.
+            lab._on_destroy(NS(widget=lab.window))
+
+        lab.window = NS(
+            after=after, after_cancel=timers.pop, destroy=Mock(side_effect=destroy),
+        )
+        lab._poll_id = after(100, lab._poll_result)
+        lab.tick = tick
+        lab.close = Mock(wraps=lab.close)
+
+    def pair(settings):
+        run = NS(states=[NS(yaw_rate_rad_s=0.0)], road_valid=not b.invalid,
+                 invalid_road_queries=int(b.invalid),
+                 evaluations=[NS(energy_balance_residual_w=0.0)])
+        return run, run
+
+    def capture(**kwargs):
+        def save(path):
+            b.saves.append(path)
+            if b.fail_save:
+                raise OSError("lab disk full")
+
+        return NS(run_id=f"{len(b.saves) + 1:064x}", save=save)
+
+    def open_lab(*, busy=True):
+        d._open_dynamics_lab()
+        lab = b.labs[-1]
+        assert lab in d._dynamics_labs
+        if busy:
+            lab._start_run()
+            assert lab._comparison.worker is b.workers[-1]
+        return lab
+
+    b.open = open_lab
+    monkeypatch.setattr(full.DynamicsLab, "__init__", init)
+    monkeypatch.setattr(full, "threading", NS(Thread=Worker, Lock=Lock))
+    monkeypatch.setattr(full, "run_maneuver_pair", pair)
+    monkeypatch.setattr(full, "capture_dynamics_comparison", capture)
+    monkeypatch.setattr(full, "default_dynamics_run_directory", lambda: Path("dry"))
+    monkeypatch.setattr(full, "messagebox", Mock())
+    return b
+
+
+def _repeat(d, b):
+    count = len(b.labs)
+    job = d._lap_job
+    d._request_close()
+    d._open_dynamics_lab()
+    d._start_run()
+    d._start_comparison()
+    d._start_ai_grid_check()
+    d._start_pose_preview()
+    d._save_pose_record()
+    d._load_pose_record()
+    assert len(b.labs) == count and d._lap_job is job
+    d.root.destroy.assert_not_called()
+
+
+def test_no_labs_close_once(monkeypatch):
+    c = _idle(monkeypatch)
+    c.d._request_close()
+    c.d._request_close()
+    assert c.d._closed and not c.timers
+    c.d.root.destroy.assert_called_once_with()
+
+
+def test_multiple_labs_and_previously_closed_window(monkeypatch):
+    c = _idle(monkeypatch)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    old = b.open(busy=False)
+    old.close()
+    first, idle, second = b.open(), b.open(busy=False), b.open()
+    a, z = b.workers
+    d._request_close()
+    _repeat(d, b)
+    old.close.assert_called_once_with()
+    for lab in old, idle:
+        lab.window.destroy.assert_called_once_with()
+    assert d._dynamics_labs == (first, second)
+    for lab in first, second:
+        assert lab._close_requested
+        lab.close.assert_called_once_with()
+        lab._start_run()
+    assert len(b.workers) == 2
+    a.publish()
+    a.publish()
+    first.tick()
+    z.publish()
+    z.live = False
+    second.tick()
+    c.tick()
+    _repeat(d, b)
+    assert second._closed and not first._closed and d._dynamics_labs == (first,)
+    assert len(set(b.saves)) == len(b.saves) == 2
+    a.live = False
+    first.tick()
+    d.root.destroy.assert_not_called()
+    c.tick()
+    assert d._closed and not c.timers
+    d.root.destroy.assert_called_once_with()
+    for lab in first, second:
+        lab.window.destroy.assert_called_once_with()
+        lab._draw_results.assert_called_once_with(immediate=True)
+
+
+@pytest.mark.parametrize("fault", ["missing", "token", "settings", "lost-window"])
+def test_unresolved_lab_blocks_root(monkeypatch, fault):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    lab = b.open()
+    job = lab._comparison
+    c.d._request_close()
+    job.worker.live = False
+    if fault == "token":
+        job._terminal = (object(), (job.settings, None, "foreign", None))
+    if fault == "settings":
+        job._terminal = (job._token, (object(), None, "wrong", None))
+    lab.tick()
+    assert "outcome unknown" in lab.status.set.call_args.args[0]
+    if fault == "lost-window":
+        lab._on_destroy(NS(widget=lab.window))
+    for _ in range(3):
+        c.tick()
+        _repeat(c.d, b)
+    assert c.d._dynamics_labs == (lab,) and lab._comparison is job
+    assert not b.saves and len(b.workers) == 1
+    lab.close.assert_called_once_with()
+    lab.window.destroy.assert_not_called()
+
+
+@pytest.mark.parametrize("first", ["desktop", "lab"])
+def test_simultaneous_saves_wait_for_both_owners(monkeypatch, first):
+    c = _launch(monkeypatch)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    lab = b.open()
+    worker, = b.workers
+    d._request_close()
+    _repeat(d, b)
+    lab.close.assert_not_called()
+    c.worker.publish()
+    c.worker.publish()
+    worker.publish()
+    worker.publish()
+    c.tick()
+    lab.tick()
+    lab.close.assert_not_called()
+    d.root.destroy.assert_not_called()
+    if first == "lab":
+        worker.live = False
+        lab.tick()
+        assert lab._comparison is None and not lab._closed
+    c.worker.live = False
+    c.tick()
+    if first == "desktop":
+        assert d._lap_job is None and lab._close_requested
+        _repeat(d, b)
+        c.tick()
+        d.root.destroy.assert_not_called()
+        worker.live = False
+        lab.tick()
+        c.tick()
+    assert len(b.saves) == len(b.workers) == len(c.threads) == 1
+    d._save_run_record.assert_called_once()
+    ui.messagebox.askyesno.assert_called_once()
+    lab.window.destroy.assert_called_once_with()
+    d.root.destroy.assert_called_once_with()
+    assert d._closed and not c.timers
+
+
+def test_stay_open_keeps_every_lab_and_result(monkeypatch):
+    c = _launch(monkeypatch)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    busy, idle = b.open(), b.open(busy=False)
+
+    def stay(*args, **kwargs):
+        _repeat(d, b)
+        c.worker.publish()
+        c.worker.live = False
+        c.tick()
+        assert d.result_queue.qsize() == 1
+        return False
+
+    ui.messagebox.askyesno.side_effect = stay
+    d._request_close()
+    c.tick()
+    assert d._displayed_save_receipt is c.receipt and d._root_close is None
+    for lab in busy, idle:
+        lab.close.assert_not_called()
+    d.root.destroy.assert_not_called()
+    d._save_run_record.assert_called_once()
+    ui.messagebox.askyesno.assert_called_once()
+
+
+@pytest.mark.parametrize("fault", ["save", "missing", "silent", "stale", "incomplete"])
+def test_desktop_refusal_precedes_child_close(monkeypatch, fault):
+    c = _launch(monkeypatch, fault=fault)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    lab = b.open()
+    if fault == "incomplete":
+        c.result.completed = False
+    d._request_close()
+    if fault == "stale":
+        d._run_input_signature.return_value = ("changed",)
+    ui.messagebox.showerror.side_effect = lambda *a, **kw: _repeat(d, b)
+    c.worker.publish()
+    c.worker.live = False
+    c.tick()
+    c.tick()
+    ui.messagebox.showerror.assert_called_once()
+    assert d._root_close is None and not d.run_in_progress
+    assert len(c.threads) == 1 and d._save_run_record.call_count == int(fault != "silent")
+    lab.close.assert_not_called()
+    d.root.destroy.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["save-error", "invalid-road"])
+def test_child_dialog_retains_ownership(monkeypatch, outcome):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    b.invalid = outcome == "invalid-road"
+    b.fail_save = outcome == "save-error"
+    lab = b.open()
+    worker, = b.workers
+    c.d._request_close()
+    worker.publish()
+    worker.live = False
+
+    def nested(title, detail, *, parent):
+        assert parent is lab.window and lab._comparison is not None
+        assert ("A/B ranking withheld" if b.invalid else "lab disk full") in detail
+        lab._start_run()
+        lab._poll_result()
+        _repeat(c.d, b)
+        c.tick()
+        c.d.root.destroy.assert_not_called()
+
+    dialog = full.messagebox.showwarning if b.invalid else full.messagebox.showerror
+    dialog.side_effect = nested
+    lab.tick()
+    dialog.assert_called_once()
+    assert lab._closed and len(b.workers) == len(b.saves) == 1
+    c.tick()
+    c.d.root.destroy.assert_called_once_with()
+
+
+def test_close_in_lab_constructor_cannot_bypass_registration(monkeypatch):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    original = full.DynamicsLab.__init__
+
+    def nested(lab, *args, **kwargs):
+        _repeat(c.d, b)
+        original(lab, *args, **kwargs)
+
+    monkeypatch.setattr(full.DynamicsLab, "__init__", nested)
+    lab = b.open(busy=False)
+    assert c.d._dynamics_labs == (lab,)
+    c.d._request_close()
+    lab.window.destroy.assert_called_once_with()
+    c.d.root.destroy.assert_called_once_with()
+
+
+def test_busy_nonlap_cannot_be_mistaken_for_idle(monkeypatch):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    lab = b.open(busy=False)
+    c.d.run_in_progress = True
+    c.d._request_close()
+    c.d.root.destroy.assert_not_called()
+    lab.close.assert_not_called()
+    assert c.d._root_close is None
+    c.d.run_in_progress = False
+    c.d._request_close()
+    lab.window.destroy.assert_called_once_with()
+    c.d.root.destroy.assert_called_once_with()
+
+
+@pytest.mark.parametrize("path", ["idle", "saved"])
+@pytest.mark.parametrize("stage", ["callback", "image", "destroy"])
+def test_retry_only_failed_lab(monkeypatch, path, stage):
+    c = _launch(monkeypatch) if path == "saved" else _idle(monkeypatch)
+    d = c.d
+    d._saved_lap_complete = Mock(wraps=d._saved_lap_complete)
+    b = _labs(monkeypatch, d)
+    failed, later, active = b.open(busy=False), b.open(busy=False), b.open()
+    worker, = b.workers
+    destroy = failed.window.destroy.side_effect
+
+    def teardown(*args):
+        _repeat(d, b)  # A nested close cannot start a second pass.
+        if attempt.call_count == 1:
+            failed._start_run()
+            later._start_run()
+            raise ui.tk.TclError("teardown interrupted")
+        if stage == "destroy":
+            destroy()
+
+    attempt = Mock(side_effect=teardown)
+    if stage == "destroy":
+        failed.window.destroy = attempt
+    else:
+        failed.canvas = NS(
+            get_tk_widget=lambda: NS(after_cancel=attempt),
+            _idle_draw_id="draw" if stage == "callback" else None,
+            _tkphoto=NS(name="plot", tk=NS(call=attempt)) if stage == "image" else None,
+        )
+
+    d._request_close()
+    if path == "saved":
+        failed.close.assert_not_called()
+        c.worker.publish()
+        c.worker.live = False
+        c.tick()
+        assert d._lap_job is None and d._has_retired_lap and d.run_in_progress
+        assert d.result_queue.empty()
+    assert d._root_close == "waiting" and d._failed_lab_closes() == (failed,)
+    assert d._dynamics_labs == (failed, active)
+    assert "Close LapSim again to retry" in d.status_text.set.call_args.args[0]
+    assert later._closed and active._close_requested
+    assert len(c.timers) == 1 and set(c.timers) == d._owned_after_ids
+    for lab in failed, later, active:
+        lab.close.assert_called_once_with()
+    d._open_dynamics_lab()
+    d._start_run()
+    failed._start_run()
+    assert len(b.labs) == 3 and len(b.workers) == 1
+    worker.publish()
+    worker.publish()
+    active.tick()
+    for _ in range(2):
+        c.tick()
+    failed.close.assert_called_once_with()
+    assert attempt.call_count == 1 and active._comparison is not None
+    d.root.destroy.assert_not_called()
+
+    d._request_close()
+    d._request_close()
+    assert d._lab_close_retry == (failed,) and len(c.timers) == 1
+    c.tick()
+    assert not d._lab_close_retry
+    assert failed._closed and failed.close.call_count == attempt.call_count == 2
+    assert not d._failed_lab_closes() and d._dynamics_labs == (active,)
+    assert len(c.timers) == 1 and set(c.timers) == d._owned_after_ids
+    _repeat(d, b)
+    c.tick()
+    later.close.assert_called_once_with()
+    active.close.assert_called_once_with()
+    assert active._comparison is not None and not active._closed
+    d.root.destroy.assert_not_called()
+    worker.live = False
+    active.tick()
+    c.tick()
+    d._request_close()
+    d.root.destroy.assert_called_once_with()
+    assert d._closed and not c.timers and not d._owned_after_ids
+    assert failed.close.call_count == 2 and len(b.workers) == len(b.saves) == 1
+    expected = int(path == "saved")
+    assert d._saved_lap_complete.call_count == d._save_run_record.call_count == expected
+    assert ui.messagebox.askyesno.call_count == expected
+    if path == "saved":
+        assert len(c.threads) == ui.run_one_lap.call_count == d.result_queue.put.call_count == 1
+
+
+def test_deferred_teardown_failure_requires_an_explicit_retry(monkeypatch):
+    c = _idle(monkeypatch)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    first, deferred, sibling = b.open(busy=False), b.open(), b.open()
+    for lab in first, deferred:
+        lab._cancel_canvas_callbacks = Mock(side_effect=[ui.tk.TclError("teardown"), None])
+    d._request_close()
+    assert d._failed_lab_closes() == (first,)
+    for worker in b.workers:
+        worker.publish()
+        worker.live = False
+    # Full's finalizer re-arms its own poll after the window fails to close.
+    with pytest.raises(ui.tk.TclError, match="teardown"):
+        deferred.tick()
+    assert deferred._comparison is None and deferred._poll_id is not None
+    sibling.tick()  # Its nested close request must not resubmit the first failure.
+    first.close.assert_called_once_with()
+    assert not d._lab_close_retry
+    assert sibling._closed and sibling.close.call_count == 2
+    c.tick()
+    assert d._failed_lab_closes() == (first, deferred)
+    deferred.tick()
+    c.tick()
+    assert deferred.close.call_count == 2 and first.close.call_count == 1
+    d.root.destroy.assert_not_called()
+    d._request_close()
+    assert d._lab_close_retry == (first, deferred)
+    first.close()  # The operator closed this child before the retry tick.
+    c.tick()
+    assert first.close.call_count == 2 and deferred.close.call_count == 3
+    assert all(lab._closed for lab in b.labs)
+    assert len(b.saves) == len(b.workers) == 2
+    assert not c.timers and not d._owned_after_ids
+    d.root.destroy.assert_called_once_with()
+
+
+def test_second_failure_waits_for_another_close(monkeypatch):
+    c = _idle(monkeypatch)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    first, second = b.open(busy=False), b.open(busy=False)
+    first._cancel_canvas_callbacks = Mock(side_effect=[
+        ui.tk.TclError("first attempt"), ui.tk.TclError("retry"), None,
+    ])
+    second._cancel_canvas_callbacks = Mock(side_effect=[ui.tk.TclError("busy"), None])
+    d._request_close()
+    assert d._failed_lab_closes() == (first, second)
+    d._request_close()
+    c.tick()
+    assert second._closed and d._failed_lab_closes() == (first,)
+    assert not d._lab_close_retry and d._root_close == "waiting"
+    for _ in range(2):
+        c.tick()
+    assert first.close.call_count == second.close.call_count == 2
+    d.root.destroy.assert_not_called()
+    d._request_close()
+    assert d._lab_close_retry == (first,)
+    c.tick()
+    assert first.close.call_count == 3 and second.close.call_count == 2
+    assert d._closed and not c.timers and not b.workers and not b.saves
+    d.root.destroy.assert_called_once_with()
+
+
+@pytest.mark.parametrize("path", ["idle", "saved"])
+@pytest.mark.parametrize("teardown", ["ok", "fail"])
+def test_nested_sibling_completion_blocks_relaunch(monkeypatch, path, teardown):
+    c = _launch(monkeypatch) if path == "saved" else _idle(monkeypatch)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    first, active, last = b.open(busy=False), b.open(), b.open(busy=False)
+    worker, = b.workers
+    owner = active._comparison
+    worker.publish()
+    worker.live = False
+    assert owner.result[0] is owner.settings and active._comparison is owner
+    assert not worker.is_alive() and len(b.saves) == 1
+    events = []
+
+    def observe_destroy(window, label):
+        destroy = window.destroy.side_effect
+
+        def observed():
+            destroy()
+            events.append(label)
+
+        window.destroy.side_effect = observed
+
+    for lab, label in ((first, "first"), (active, "active"), (last, "last")):
+        observe_destroy(lab.window, label)
+    observe_destroy(d.root, "root")
+    present = active._present_comparison
+
+    def presentation(job):
+        events.append(("present", job is owner, active._comparison is owner))
+        present(job)
+
+    def release():
+        events.append("release")
+        if teardown == "fail" and active._cancel_canvas_callbacks.call_count == 1:
+            raise ui.tk.TclError("deferred teardown failed")
+
+    def finish_sibling():
+        # Observe here and assert after the desktop's close exception boundary.
+        events.append(("intent", tuple(lab._close_requested for lab in b.labs)))
+        try:
+            active.tick()
+        except ui.tk.TclError as error:
+            events.append(str(error))
+        events.append(("relaunch", active._comparison is None, active._closed))
+        active._start_run()
+        events.append(("returned", len(b.workers), len(b.saves), d.root.destroy.call_count))
+
+    active._present_comparison = presentation
+    active._cancel_canvas_callbacks = Mock(side_effect=release)
+    active._start_run = Mock(wraps=active._start_run)
+    first._cancel_canvas_callbacks = Mock(side_effect=finish_sibling)
+    d._saved_lap_complete = Mock(wraps=d._saved_lap_complete)
+    d._request_close()
+    if path == "saved":
+        assert not events
+        c.worker.publish()
+        c.worker.live = False
+        c.tick()
+        assert d._has_retired_lap and d._lap_job is None and d.result_queue.empty()
+
+    failed = teardown == "fail"
+    expected = [
+        ("intent", (True, True, True)), ("present", True, True), "release",
+        "deferred teardown failed" if failed else "active",
+        ("relaunch", True, not failed), ("returned", 1, 1, 0), "first", "last",
+    ]
+    active._start_run.assert_called_once_with()
+    active._read_settings.assert_called_once_with()
+    active.run_button.configure.assert_called_once_with(state="disabled")
+    active._draw_results.assert_called_once_with(immediate=True)
+    active.close.assert_called_once_with()
+    assert active._comparison is None and not d._lab_close_retry
+    if failed:
+        assert events == expected and active._poll_id is not None
+        assert d._dynamics_labs == d._failed_lab_closes() == (active,)
+        assert d._root_close == "waiting" and d.run_in_progress == (path == "saved")
+        assert "Close LapSim again to retry" in d.status_text.set.call_args.args[0]
+        active.tick()
+        c.tick()
+        c.tick()
+        assert events == expected and len(c.timers) == 1
+        active.close.assert_called_once_with()
+        active.window.destroy.assert_not_called()
+        d.root.destroy.assert_not_called()
+        d._request_close()
+        d._request_close()
+        assert d._lab_close_retry == (active,) and len(c.timers) == 1
+        c.tick()
+        expected.extend(["release", "active"])
+    assert events == expected + ["root"]
+    assert first.close.call_count == last.close.call_count == 1
+    assert active.close.call_count == active._cancel_canvas_callbacks.call_count == 1 + int(failed)
+    for lab in first, active, last:
+        assert lab._closed and lab._comparison is None and lab._poll_id is None
+        lab.window.destroy.assert_called_once_with()
+    assert b.workers == [worker] and len(b.saves) == 1
+    count = int(path == "saved")
+    assert d._saved_lap_complete.call_count == d._save_run_record.call_count == count
+    assert ui.messagebox.askyesno.call_count == count
+    if path == "saved":
+        assert len(c.threads) == ui.run_one_lap.call_count == d.result_queue.put.call_count == 1
+    assert d._closed and not d._dynamics_labs and not d._lab_close_retry
+    assert not c.timers and not d._owned_after_ids
+    d.root.destroy.assert_called_once_with()
+
+
+def test_root_close_during_child_finalizer_does_not_reenter(monkeypatch):
+    c = _idle(monkeypatch)
+    d = c.d
+    b = _labs(monkeypatch, d)
+    lab = b.open()
+    worker, = b.workers
+    lab.close()
+    worker.publish()
+    worker.live = False
+    # Full has cleared its owner but is still inside the poll's deferred close.
+    lab._cancel_canvas_callbacks = Mock(side_effect=d._request_close)
+    lab.tick()
+    assert lab._closed and lab._comparison is None and lab._poll_id is None
+    assert lab.close.call_count == 2 and len(b.workers) == len(b.saves) == 1
+    lab._cancel_canvas_callbacks.assert_called_once_with()
+    lab.window.destroy.assert_called_once_with()
+    assert not d._lab_close_retry and len(c.timers) == 1
+    d.root.destroy.assert_not_called()
+    c.tick()
+    assert d._closed and not c.timers
+    d.root.destroy.assert_called_once_with()

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 from math import ceil, isclose, isfinite, sqrt
+from os import linesep
 from pathlib import Path
 from time import perf_counter, process_time
 from typing import Any
@@ -259,6 +260,17 @@ def _metrics(
     }
 
 
+def _serialized_output(record: dict) -> tuple[str, int]:
+    """Count exactly the UTF-8 text sent to the writer with translation off."""
+    text = _canonical_json(record) + linesep
+    return text, len(text.encode("utf-8"))
+
+
+def _check_output_size(size: int) -> None:
+    if size > MAX_BYTES:
+        raise ValueError("Completed suspension record exceeds the replay byte budget")
+
+
 def run_study(
     scenario: SuspensionScenario,
     *,
@@ -322,7 +334,11 @@ def run_study(
                     "Vehicle has not settled under gravity; increase settle_s or inspect the recorded native model"
                 )
             if tick % controller_ticks == 0:
-                command = _command(scenario, tick * scenario.plant_step_s)
+                # At onset, tick * dt can round below settle_s. Keep the recorded clock.
+                phase_time_s = (
+                    scenario.settle_s if tick == settle_tick else tick * scenario.plant_step_s
+                )
+                command = _command(scenario, phase_time_s)
                 plant.set_command(command)
                 commands.append(
                     {"time_s": tick * scenario.plant_step_s, "request": asdict(command)}
@@ -370,13 +386,13 @@ def run_study(
             },
         }
         record["receipt_id"] = _content_id(record)
-        if len(_canonical_json(record).encode("utf-8")) > MAX_BYTES:
-            raise ValueError(
-                "Completed suspension record exceeds the replay byte budget"
-            )
-        return record
+        body_size = len(_canonical_json(record).encode("utf-8"))
     finally:
         plant.close()
+    if cancel and cancel():
+        raise StudyCancelled("Study cancelled before completion")
+    _check_output_size(body_size)
+    return record
 
 
 def _compare(expected: Any, actual: Any, path: str = "payload") -> None:
@@ -550,11 +566,28 @@ def replay_study(record: dict, *, cancel: Callable[[], bool] | None = None) -> d
         raise ValueError(
             "Study implementation changed; use the recorded source revision for replay"
         )
+    # Structural checks already require finite numbers. A completed run must
+    # satisfy the writer's dense settling gate before any replay tolerance.
+    metrics = payload["metrics"]
+    acceptance = metrics["settle_acceptance"]
+    if acceptance["passed"] is not True:
+        raise ValueError("Saved settling acceptance requires passed=true")
+    for limit, maximum in (
+        ("force_relative_limit", "settle_max_vertical_force_relative_error"),
+        ("left_right_relative_limit", "settle_max_left_right_load_relative_difference"),
+        ("vertical_speed_limit_mps", "settle_max_vertical_speed_mps"),
+    ):
+        if acceptance[limit] != 0.01:
+            raise ValueError(f"Saved {limit} must equal 0.01")
+        if not 0.0 <= metrics[maximum] <= 0.01:
+            raise ValueError(f"Saved {maximum} must be in [0, 0.01]")
     actual = run_study(scenario, cancel=cancel)
     # A documentation-only commit may change the repository SHA, but the exact
     # three implementation hashes must match. Never compare runtime wall times.
     for key in PAYLOAD_KEYS - {"source"}:
         _compare(payload[key], actual["payload"][key], key)
+    if cancel and cancel():
+        raise StudyCancelled("Study cancelled before replay completion")
     return actual
 
 
@@ -933,8 +966,27 @@ def main(argv: list[str] | None = None) -> int:
                 cancel=cancel,
                 progress=report_progress,
             )
-        if args.output:
-            write_text_atomic(args.output, _canonical_json(record) + "\n")
+        serialized = _serialized_output(record) if args.output else None
+        if cancel and cancel():
+            raise StudyCancelled("Study cancelled before export")
+        if serialized is not None:
+            output_text, output_size = serialized
+            _check_output_size(output_size)
+            if cancel is None:
+                write_text_atomic(args.output, output_text, newline="")
+            else:
+
+                def check_before_replace() -> None:
+                    # Last cooperative check. A later Stop cannot recall replacement.
+                    if cancel():
+                        raise StudyCancelled("Study cancelled before replacement")
+
+                write_text_atomic(
+                    args.output,
+                    output_text,
+                    newline="",
+                    before_replace=check_before_replace,
+                )
         print(
             json.dumps(
                 {

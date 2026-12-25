@@ -147,6 +147,7 @@ def test_ai_details_show_full_primary_and_linked_records_then_invalidate(tmp_pat
         with (
             patch("lapsim.ui.app.default_run_directory", return_value=tmp_path),
             patch("lapsim.ui.app.RunRecord.load", side_effect=lambda path: SimpleNamespace(
+                run_id=records[path.stem]["run_id"],
                 to_dict=lambda: records[path.stem],
             )),
         ):
@@ -193,6 +194,7 @@ def test_comparison_result_exposes_both_files(tmp_path: Path) -> None:
         with (
             patch("lapsim.ui.app.default_run_directory", return_value=tmp_path),
             patch("lapsim.ui.app.RunRecord.load", side_effect=lambda path: SimpleNamespace(
+                run_id=records[path.stem]["run_id"],
                 to_dict=lambda: records[path.stem],
             )),
         ):

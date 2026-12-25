@@ -194,6 +194,7 @@ class NativeRecordViewer:
         self.active_job = None
         self.results = Queue(maxsize=1)
         self.worker = None
+        self._primary_details = set()
         self.comparison_window = self.comparison_report = None
         self.comparison_details_window = None
         self.comparison_json = None
@@ -406,6 +407,7 @@ class NativeRecordViewer:
         self.active_job = generation
         self.busy = True
         self.record = self.summary = self.selected_sample = None
+        self._clear_primary_details()
         self.path = Path(path)
         self.open_button.configure(state="disabled")
         self.compare_button.configure(state="disabled")
@@ -425,10 +427,38 @@ class NativeRecordViewer:
         self.sample_label.set("No sample")
         self.status.set("Opening saved telemetry; no physics or replay is running")
         self._empty_plot()
-        self.worker = threading.Thread(
-            target=self._load, args=(self.path, generation), daemon=True
-        )
-        self.worker.start()
+        return self._start_reader(generation, "record", self._load, self.path)
+
+    def _start_reader(self, generation, kind, target, *args):
+        # A delayed bootstrap and startup failure must not both claim this job.
+        pending = True
+
+        def run():
+            nonlocal pending
+            with self.load_lock:
+                if not pending or self.stopped.is_set():
+                    return
+                pending = False
+            target(*args, generation)
+
+        worker = None
+        try:
+            worker = threading.Thread(target=run, daemon=True)
+            self.worker = worker
+            worker.start()
+        except Exception:
+            with self.load_lock:
+                # start() can raise after dispatch, even after publication.
+                # Keep that reader as owner until the normal poll completes.
+                if not pending or getattr(worker, "ident", None) is not None:
+                    return True
+                pending = False  # A later bootstrap cannot read or publish.
+            if self.active_job == generation:
+                self.worker = None
+                action = "create" if worker is None else "start"
+                message = f"Could not {action} the file reader. Try again."
+                self._accept_result(generation, kind, None, message)
+            return False
         return True
 
     def _load(self, path, generation):
@@ -725,13 +755,14 @@ class NativeRecordViewer:
             "Checking the second record and comparing saved observations…\nNo physics or replay is running."
         )
         self._sync_comparison_controls()
-        self.worker = threading.Thread(
-            target=self._load_comparison,
-            args=(self.record, path, self.comparison_kind.get(), generation),
-            daemon=True,
+        return self._start_reader(
+            generation,
+            "comparison",
+            self._load_comparison,
+            self.record,
+            path,
+            self.comparison_kind.get(),
         )
-        self.worker.start()
-        return True
 
     def _load_comparison(self, left, path, kind, generation):
         try:
@@ -1028,10 +1059,23 @@ class NativeRecordViewer:
         self.select(index)
         return "break"
 
+    def _clear_primary_details(self):
+        while self._primary_details:
+            window = self._primary_details.pop()
+            with suppress(tk.TclError):
+                window.destroy()
+
     def inspect(self):
         if self.closed or self.record is None or self.path is None:
             return None
         window = tk.Toplevel(self.window)
+        self._primary_details.add(window)
+        # Child widgets also send Destroy events through this toplevel.
+        window.bind(
+            "<Destroy>",
+            lambda event: self._primary_details.discard(event.widget),
+            add="+",
+        )
         window.title(
             f"Saved native details · {self.path.name} · {self.record['content_id'][:12]}"
         )
@@ -1074,6 +1118,7 @@ class NativeRecordViewer:
         if self.closed:
             return
         self.closed = True
+        self._clear_primary_details()
         self.close_comparison()
         with self.load_lock:
             self.stopped.set()

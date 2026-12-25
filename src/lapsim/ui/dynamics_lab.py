@@ -135,10 +135,50 @@ def run_maneuver_pair(settings: ManeuverSettings) -> tuple[PlanarRun, PlanarRun]
     return runs[0], runs[1]
 
 
+class _ComparisonJob:
+    """One worker ticket and its private terminal slot, scoped to one Compare."""
+
+    def __init__(self, settings: ManeuverSettings, previous_status: str) -> None:
+        self.settings = settings
+        self.previous_status = previous_status
+        self.worker: threading.Thread | None = None
+        self.starting = True
+        self.start_error: Exception | None = None
+        self._token = object()
+        self._terminal = None
+        self._lock = threading.Lock()
+        self._pending = True
+
+    @property
+    def result(self):
+        packet = self._terminal
+        if packet is not None and packet[0] is self._token:
+            return packet[1]
+        return None
+
+    def claim(self) -> bool:
+        # Either the worker enters or startup failure revokes its ticket.
+        with self._lock:
+            if not self._pending:
+                return False
+            self._pending = False
+            return True
+
+    def run(self) -> None:
+        if not self.claim():
+            return
+        try:
+            self._terminal = (self._token, DynamicsLab._compare_and_save(self.settings))
+        except BaseException as error:
+            # Keep even an interrupted worker's failure tied to this job.
+            self._terminal = (self._token, (None, None, None, error))
+            raise
+
+
 class DynamicsLab:
     """A small desktop workspace for inspectable four-wheel dynamics studies."""
 
-    def __init__(self, parent: tk.Tk, *, dark: bool = False) -> None:
+    def __init__(self, parent: tk.Tk, *, dark: bool = False, study_host=None) -> None:
         self.window = tk.Toplevel(parent)
         self.window.title("LapSim · Four-wheel dynamics lab")
         self.window.geometry("1380x870")
@@ -186,10 +226,13 @@ class DynamicsLab:
                 BaseException | None,
             ]
         ] = queue.Queue()
+        self._comparison: _ComparisonJob | None = None
+        self._close_requested = False
         self.settings: ManeuverSettings | None = None
         self.runs: tuple[PlanarRun, PlanarRun] | None = None
         self.figure: Figure | None = None
         self.canvas: FigureCanvasTkAgg | None = None
+        self._study_host = study_host
         self._build_window()
         self._apply_theme()
         self._closed = False
@@ -232,6 +275,12 @@ class DynamicsLab:
         )
         self.native_record_button.pack(side="left")
         tk.Label(saved_actions, text="Saved suspension telemetry · passive inspection", font=FONT).pack(side="left", padx=10)
+
+        if self._study_host is not None:
+            from .full_study_client import FullStudyClient
+
+            self.full_study = FullStudyClient(self.window, self._study_host, self.is_dark)
+            self.full_study.pack(fill="x")
 
         body = tk.Frame(self.window, padx=10, pady=4)
         body.pack(fill="both", expand=True)
@@ -367,10 +416,17 @@ class DynamicsLab:
     def _on_destroy(self, event):
         if event.widget is self.window:
             self._closed = True
-            self.window.after_cancel(self._poll_id)
+            if self._poll_id is not None:
+                self.window.after_cancel(self._poll_id)
+                self._poll_id = None
 
     def close(self):
         if self._closed:
+            return
+        if self._comparison is not None:
+            if not self._close_requested:
+                self._close_requested = True
+                self.status.set("Waiting for the comparison and save to finish before closing…")
             return
         self._cancel_canvas_callbacks()
         self.window.destroy()
@@ -563,16 +619,35 @@ class DynamicsLab:
         )
 
     def _start_run(self) -> None:
+        if self._closed or self._comparison is not None or self._close_requested:
+            return
         try:
             settings = self._read_settings()
         except ValueError as error:
             messagebox.showerror("Check dynamics inputs", str(error), parent=self.window)
             return
+        job = _ComparisonJob(settings, self.status.get())
+        self._comparison = job
         self.run_button.configure(state="disabled")
         self.status.set("Calculating two four-wheel maneuvers…")
-        threading.Thread(target=self._calculate, args=(settings,), daemon=True).start()
+        try:
+            job.worker = threading.Thread(target=job.run, daemon=True)
+            job.worker.start()
+        except Exception as error:
+            # start() may raise after the target has claimed or even saved.
+            if job.claim():
+                job.start_error = error
+        finally:
+            job.starting = False
 
     def _calculate(self, settings: ManeuverSettings) -> None:
+        # Existing direct-call API. Managed jobs never consume this queue.
+        if getattr(self, "_comparison", None) is not None:
+            raise RuntimeError("Comparison already in progress")
+        self.result_queue.put(self._compare_and_save(settings))
+
+    @staticmethod
+    def _compare_and_save(settings: ManeuverSettings):
         try:
             runs = run_maneuver_pair(settings)
             record = capture_dynamics_comparison(
@@ -587,28 +662,86 @@ class DynamicsLab:
                 equal_total_required=settings.equal_total_required,
             )
             record.save(default_dynamics_run_directory() / f"{record.run_id}.json")
-            self.result_queue.put((settings, runs, record.run_id, None))
+            return settings, runs, record.run_id, None
         except Exception as error:
-            self.result_queue.put((None, None, None, error))
+            return None, None, None, error
 
     def _poll_result(self) -> None:
-        if not self.window.winfo_exists():
+        if self._closed or self._poll_id is None:
             return
+        self._poll_id = None
         try:
-            settings, runs, record_id, error = self.result_queue.get_nowait()
-        except queue.Empty:
-            self._poll_id = self.window.after(100, self._poll_result)
+            job = self._comparison
+            if job is None or job.starting:
+                return
+            if job.worker is not None and job.worker.is_alive():
+                return
+            if job.start_error is None and (
+                job.result is None
+                or (job.result[3] is None and job.result[0] is not job.settings)
+            ):
+                self.status.set("Worker exited without a matching result · save outcome unknown")
+                return
+            # Keep the owner through any nested Tk loop in a result dialog.
+            try:
+                self._present_comparison(job)
+            finally:
+                self._comparison = None
+                if not self._closed:
+                    if self._close_requested:
+                        self.close()
+                    else:
+                        self.run_button.configure(state="normal")
+        finally:
+            if not self._closed:
+                self._poll_id = self.window.after(100, self._poll_result)
+
+    def _present_comparison(self, job: _ComparisonJob) -> None:
+        if job.start_error is not None:
+            detail = f"Could not start comparison. Try again. {job.start_error}"
+            self.status.set(job.previous_status if self.runs is not None else detail)
+            messagebox.showerror("Comparison did not start", detail, parent=self.window)
             return
-        self.run_button.configure(state="normal")
+        result = job.result
+        if result is None:
+            self.status.set("Worker exited without a matching result · save outcome unknown")
+            return
+        settings, runs, record_id, error = result
         if error is not None:
-            self.status.set(f"Calculation failed: {error}")
+            self.status.set(
+                job.previous_status if self.runs is not None else f"Calculation failed: {error}"
+            )
             messagebox.showerror("Dynamics calculation failed", str(error), parent=self.window)
+        elif settings is None or runs is None or record_id is None:
+            self.status.set("Incomplete comparison result · save outcome unknown")
         else:
-            self.settings = settings
-            self.runs = runs
-            self.time_scale.configure(to=settings.step_count)
-            self.time_index.set(0)
-            self._draw_results()
+            previous = self.settings, self.runs, self.time_index.get(), self.time_scale.cget("to")
+            previous_metrics = {key: value.get() for key, value in self.metric_values.items()}
+            try:
+                self.settings = settings
+                self.runs = runs
+                self.time_scale.configure(to=settings.step_count)
+                self.time_index.set(0)
+                self._draw_results(immediate=True)
+            except Exception as failure:
+                # A display failure cannot undo a save or justify another one.
+                self.settings, self.runs, index, limit = previous
+                detail = f"Saved {record_id[:12]}, but the new view failed: {failure}"
+                if not all(run.road_valid for run in runs):
+                    detail += "\nINVALID ROAD DOMAIN · A/B ranking withheld"
+                try:
+                    self.time_scale.configure(to=limit)
+                    self.time_index.set(index)
+                    self.status.set(job.previous_status)
+                    # A first failed comparison can leave the empty view with new metrics.
+                    for key, text in previous_metrics.items():
+                        self.metric_values[key].set(text)
+                    self._draw_results(immediate=True)
+                except Exception as redraw_error:
+                    detail += f"\nCould not redraw the previous view: {redraw_error}"
+                if not self._closed:
+                    messagebox.showerror("Comparison saved", detail, parent=self.window)
+                return
             yaw_a = degrees(runs[0].states[-1].yaw_rate_rad_s)
             yaw_b = degrees(runs[1].states[-1].yaw_rate_rad_s)
             residual = max(
@@ -621,13 +754,14 @@ class DynamicsLab:
                     f"INVALID ROAD DOMAIN · {invalid_count} wheel-force queries outside "
                     f"the supported area · A/B ranking withheld · saved {record_id[:12]}"
                 )
+                if self._close_requested:
+                    messagebox.showwarning("Invalid road domain", self.status.get(), parent=self.window)
             else:
                 self.status.set(
                     f"A final yaw rate {yaw_a:.2f}°/s · B {yaw_b:.2f}°/s · "
                     f"B − A {yaw_b - yaw_a:+.2f}°/s · "
                     f"max equation residual {residual:.2e} W · saved {record_id[:12]}"
                 )
-        self._poll_id = self.window.after(100, self._poll_result)
 
     def _theme_colors(self) -> tuple[str, str]:
         return ("#000000", "#ffffff") if self.is_dark.get() else ("#ffffff", "#000000")
@@ -672,9 +806,17 @@ class DynamicsLab:
                 pass
         self._draw_results()
 
-    def _draw_results(self) -> None:
+    def _draw_results(self, *, immediate: bool = False) -> None:
         if self.figure is None or self.canvas is None:
+            if immediate:
+                raise RuntimeError("Comparison canvas is unavailable")
             return
+        if immediate:
+            # This draw supersedes an older TkAgg refresh. Keep the image and event loop.
+            pending = getattr(self.canvas, "_idle_draw_id", None)
+            if pending is not None:
+                self.canvas.get_tk_widget().after_cancel(pending)
+                self.canvas._idle_draw_id = None
         background, foreground = self._theme_colors()
         self.figure.set_facecolor(background)
         for axis in (self.ax_path, self.ax_yaw, self.ax_slip, self.ax_car):
@@ -778,7 +920,10 @@ class DynamicsLab:
         )
         self.ax_slip.set_xlabel("Time (s)", color=foreground)
         self.ax_slip.set_ylabel("Slip ratio (%)", color=foreground)
-        self.canvas.draw_idle()
+        if immediate:
+            self.canvas.draw()
+        else:
+            self.canvas.draw_idle()
 
     def _draw_car(
         self, evaluation: Any, time_s: float, background: str, foreground: str
