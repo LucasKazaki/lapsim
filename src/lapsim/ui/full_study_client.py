@@ -12,7 +12,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from lapsim.experiments.basic_dynamics import decode_json
-from lapsim.experiments.dynamics_record import _content_id
+from lapsim.experiments.dynamics_record import _canonical_json, _content_id
 from lapsim.experiments.suspension_study import (
     MAX_BYTES, SuspensionScenario, inspect_study_record,
 )
@@ -106,9 +106,13 @@ class StudyHost(Protocol):
         ...
 
 
+def _invalid_evidence() -> ValueError:
+    return ValueError("Full study evidence is missing or inconsistent")
+
+
 def _require(condition):
     if not condition:
-        raise ValueError("Full study evidence is missing or inconsistent")
+        raise _invalid_evidence()
 
 
 def _identifier(value):
@@ -152,7 +156,9 @@ def _checked_record(path, output, plan):
     _require(_content_id(source) == plan.source_id)
     _require(summary["checks"]["current_implementation_files"] == "match")
     caps, model = payload["capabilities"], payload["model"]
-    _require(_content_id([caps, model]) == plan.backend_id)
+    # The backend identity covers an ordered pair, not a record object.
+    backend_bytes = _canonical_json([caps, model]).encode("utf-8")
+    _require(sha256(backend_bytes).hexdigest() == plan.backend_id)
     _require(caps["backend_id"] == "chrono_vehicle_10_cpu_v1" and caps["device"] == "CPU")
     _require(caps["topology_id"] == "synthetic_rear_driveshaft_open_differential")
     _require(model["profile_id"] == "chrono10_synthetic_sedan_shafts_brakes_v1")
@@ -168,7 +174,7 @@ def _checked_record(path, output, plan):
 class _OutputViewer(NativeRecordViewer):
     """Only the first primary generation has a verified-operation expectation."""
 
-    def __init__(self, parent, dark, plan, output):
+    def __init__(self, parent, dark, plan, output: Published):
         super().__init__(parent, dark=dark)
         self.plan = plan
         self.output = output
@@ -274,7 +280,9 @@ class FullStudyClient(tk.Frame):
                 reason = response.reason if _identifier(response.reason) else "Host declined"
                 self._finish("Refused · " + reason)
                 return
-            _require(type(response) is Accepted and _identifier(response.operation_id))
+            if type(response) is not Accepted:
+                raise _invalid_evidence()
+            _require(_identifier(response.operation_id))
             _require(response.operation_id not in self.seen)
             self.seen.add(response.operation_id)
             self.accepted = response
@@ -307,6 +315,8 @@ class FullStudyClient(tk.Frame):
             if self.viewer is not None:
                 self._check_display()
             else:
+                if self.accepted is None:
+                    raise _invalid_evidence()
                 event = self.accepted.owner_handle.poll_nowait()
                 if self.closed:
                     return
@@ -319,9 +329,11 @@ class FullStudyClient(tk.Frame):
         if self.busy and not self.closed:
             self.pending = self.after(80, self._poll)
 
-    def _event(self, event):
+    def _event(self, event: Progress | ExitNotice):
         _require(type(event) in (Progress, ExitNotice))
         _require(_identifier(event.operation_id) and type(event.sequence) is int)
+        if self.accepted is None:
+            raise _invalid_evidence()
         if event.operation_id != self.accepted.operation_id:
             return
         if type(event) is Progress and event.sequence <= self.sequence:
@@ -335,11 +347,14 @@ class FullStudyClient(tk.Frame):
                 self.status.set(f"Progress {self.percent}% · awaiting exit and save")
             return
 
+        if type(event) is not ExitNotice:
+            raise _invalid_evidence()
         _require(_identifier(event.evidence_id))
         result = self.host.verified_exit(self.request, self.accepted, event)
         if self.closed:
             return
-        _require(type(result) is VerifiedExit and type(result.notice) is ExitNotice)
+        if type(result) is not VerifiedExit or type(result.notice) is not ExitNotice:
+            raise _invalid_evidence()
         _require(type(result.notice.sequence) is int and result.notice == event)
         _require(type(result.request) is StudyRequest and type(result.cause) is str)
         _require(_content_id(asdict(result.request)) == _content_id(asdict(self.request)))
@@ -358,7 +373,9 @@ class FullStudyClient(tk.Frame):
             return
 
         output = result.output
-        _require(result.cause == "completed" and result.replaced and type(output) is Published)
+        _require(result.cause == "completed" and result.replaced)
+        if type(output) is not Published:
+            raise _invalid_evidence()
         _require(type(output.path) is str and output.path == self.path)
         self.accepted = None
         self.status.set("Worker exited · verifying saved study")
@@ -368,6 +385,8 @@ class FullStudyClient(tk.Frame):
 
     def _check_display(self):
         view = self.viewer
+        if view is None:
+            raise _invalid_evidence()
         if view.closed or view.generation != view.expected_generation:
             self._finish("Worker exited · study display unconfirmed")
         elif not view.busy:

@@ -73,24 +73,42 @@ def test_selected_profile_ai_path_records_exact_vehicle_and_replays(
 
         run_dir = tmp_path / kind
         with patch("lapsim.ui.app.threading.Thread") as thread:
+            worker = thread.return_value
+            original_run = worker.run  # The desktop wraps this with its one-shot guard.
             app._start_run()
             assert app.run_in_progress
             assert thread.call_args.kwargs["target"].__name__ == "_calculate_ai_single"
+            target = thread.call_args.kwargs["target"]
             frozen_args = thread.call_args.kwargs["args"]
             assert frozen_args[0] == profile_id
             assert frozen_args[3] == 2.0
             assert frozen_args[5] == (3.0, 1.8, 0.2)
-        with patch("lapsim.ui.app.default_run_directory", return_value=run_dir):
-            app._calculate_ai_single(*frozen_args)
+        worker.start.assert_called_once_with()
+        job = app._lap_job
+        assert job is not None and job.worker is worker
+        original_run.side_effect = lambda: target(*frozen_args)
+        worker.ident = id(worker)
+        worker.is_alive.return_value = True
+        try:
+            with (
+                patch("lapsim.ui.app.default_run_directory", return_value=run_dir),
+                patch("lapsim.ui.app.current_thread", return_value=worker),
+            ):
+                worker.run()
+        finally:
+            worker.is_alive.return_value = False
+        original_run.assert_called_once_with()
 
-        kind_name, payload, error = app.result_queue.get_nowait()
+        # Leave the original terminal object in the queue for the ownership check.
+        assert job.terminal is not None and app.result_queue.qsize() == 1
+        kind_name, payload, error = job.terminal
         assert error is None, error
         assert kind_name == "ai_single"
         assert payload[1].completed
         assert payload[5].trials
         assert payload[2] is payload[5].selected_track
-        app.result_queue.put((kind_name, payload, error))
         app._poll_result()
+        assert app._lap_job is None and app.result_queue.empty()
         root.update_idletasks()
         assert app.driver_playback is not None
         assert app.driver_playback.track is payload[2]

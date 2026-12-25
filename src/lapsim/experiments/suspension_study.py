@@ -966,11 +966,11 @@ def main(argv: list[str] | None = None) -> int:
                 cancel=cancel,
                 progress=report_progress,
             )
-        if args.output:
-            output_text, output_size = _serialized_output(record)
+        serialized = _serialized_output(record) if args.output else None
         if cancel and cancel():
             raise StudyCancelled("Study cancelled before export")
-        if args.output:
+        if serialized is not None:
+            output_text, output_size = serialized
             _check_output_size(output_size)
             if cancel is None:
                 write_text_atomic(args.output, output_text, newline="")

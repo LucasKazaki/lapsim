@@ -126,7 +126,7 @@ def _open_grid_secondary_views(app: LapSimDesktop) -> tuple[tk.Toplevel, tk.Topl
     with (
         patch("lapsim.ui.app._saved_run_path", return_value=Path(f"{run_id}.json")),
         patch("lapsim.ui.app.RunRecord.load", return_value=SimpleNamespace(
-            to_dict=lambda: record,
+            run_id=record["run_id"], to_dict=lambda: record,
         )),
     ):
         app._open_saved_run_details()
