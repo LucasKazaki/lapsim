@@ -14,6 +14,26 @@ No AI account, sibling Studio checkout, compiler, emulator or hardware is needed
 The current local qualification uses Windows CPython 3.13.15; Linux CI runs the
 same source, installed-package and desktop checks with a virtual display.
 
+## First run on Windows
+
+Extract all files to a new writable folder and keep the folder in place.
+Run `setup_lapsim.cmd` once, then open `launch_lapsim.cmd` for each session.
+If setup stops, keep the error message. Do not copy a previous installation’s
+`.venv` into this folder. Both the preflight and the desktop check which
+project would be imported. An existing bootstrap marker must also match
+the project path, Python version and declared dependencies.
+
+Choose **Synthetic loop · AI demo**, **Built-in: 2026 Prius LE benchmark**
+and **Centerline (default)**. Set **Cell size (max)** to 1 m, torque request
+to 80% and road grip to 100%. Choose **Run one lap**. After it finishes,
+open **Saved run details** and **Save receipt…** to a new name on a local
+drive that supports hard links. Leave the original run in place. Close and
+reopen LapSim, then use **Verify saved lap…** to select the receipt. Expect
+392 samples and 17 metrics. Check any separate provenance warning.
+Both files contain local information and should stay private.
+
+## Repeat checks
+
 After setup, repeat checks without installation or environment changes:
 
 ```text
@@ -84,6 +104,11 @@ snapshot from an unrelated working directory:
 ```text
 python quality/run_package_runtime.py --output-dir work/package-check-1 --desktop
 ```
+
+With `--desktop`, the extracted project also runs a real Tk course and vehicle
+switching exercise. On Windows the check exercises the missing-environment
+refusal and repeats the desktop self-test through `setup_lapsim.cmd` after
+the Python setup. The detached `pythonw` launch still needs a visible check.
 
 Choose a new output directory to preserve earlier attempts. Full compiler/native
 reference checks are development qualification, separate from ordinary startup.

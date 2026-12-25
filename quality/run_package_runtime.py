@@ -788,6 +788,34 @@ def _desktop_grid_inputs(
         raise RuntimeError(f"Invalid {path.name}: {error}") from error
 
 
+def _windows_quickstart(source: Path, output: Path, *, installed: bool) -> None:
+    """Exercise the shipped command files in a clean extraction, without a console."""
+    # Only fixed command tokens enter cmd. The working directory carries the
+    # temporary path (including spaces and non-ASCII characters).
+    if installed:
+        args = ["setup_lapsim.cmd", "--launch", "--desktop-self-test", "quickstart.json"]
+        log = output / "windows-setup.log"
+    else:
+        args = ["launch_lapsim.cmd"]
+        log = output / "windows-before-setup.log"
+    cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+    result = subprocess.run(
+        [str(cmd), "/d", "/c", *args],
+        cwd=source,
+        input=b"\r\n",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=360 if installed else 30,
+        check=False,
+    )
+    log.write_bytes(result.stdout)
+    if not installed:
+        if result.returncode != 1 or b"Run setup_lapsim.cmd first." not in result.stdout:
+            raise RuntimeError("Expected a missing-environment refusal before setup")
+    elif result.returncode != 0:
+        raise RuntimeError(f"Desktop setup command failed. See {log.name}")
+
+
 def verify(output: Path, *, desktop: bool) -> dict:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -914,6 +942,8 @@ def verify(output: Path, *, desktop: bool) -> dict:
             # The editable bootstrap uses the extracted sdist's own capture.
             capture = source / ".lapsim-source-info.json"
             bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
+        if desktop and os.name == "nt":
+            _windows_quickstart(source, output, installed=False)
         launch = (
             ["--launch", "--desktop-self-test", str(output / "bootstrap-desktop.json")]
             if desktop
@@ -949,6 +979,42 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 raise RuntimeError(
                     "Source bootstrap and wheel fused-course declared inputs differ"
                 )
+            if os.name == "nt":
+                # Repeat through the end-user CMD rather than treating a
+                # successful Python bootstrap as proof of wrapper behavior.
+                fresh = source / "quickstart.json"
+                if fresh.exists():
+                    raise RuntimeError("Quickstart output already exists")
+                _windows_quickstart(source, output, installed=True)
+                cmd_report = output / "windows-cmd-desktop.json"
+                with cmd_report.open("xb") as stream:
+                    stream.write(fresh.read_bytes())
+                cmd_inputs, stamp = _desktop_grid_inputs(
+                    cmd_report, bootstrap_source, source_root=source
+                )
+                desktop_stamps[cmd_report] = stamp
+                if (
+                    cmd_inputs["recipient_grid_inputs"] != bootstrap_grid
+                    or cmd_inputs["catalog_grid_inputs"] != bootstrap_catalog
+                    or cmd_inputs["fused_grid_inputs"]["identity"] != bootstrap_fused["identity"]
+                ):
+                    raise RuntimeError("Windows setup and bootstrap inputs differ")
+
+            editable = source / ".venv" / (
+                "Scripts/python.exe" if os.name == "nt" else "bin/python"
+            )
+            run(
+                [str(editable), str(source / "scripts/check_desktop.py")],
+                outside,
+                output / "launcher-preflight.log",
+                timeout=60,
+            )
+            run(
+                [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py")],
+                outside,
+                output / "desktop-switch.log",
+                timeout=180,
+            )
         marker = source / ".venv/.lapsim-ready.json"
         previous = (marker.read_bytes(), marker.stat().st_mtime_ns)
         run(
@@ -972,6 +1038,8 @@ def verify(output: Path, *, desktop: bool) -> dict:
         "source_identity_preserved_through_sdist": True,
         "source_bootstrap_from_non_ascii_snapshot": True,
         "offline_readonly_repeat": True,
+        "windows_command_checks": True if desktop and os.name == "nt" else None,
+        "desktop_switch_checked": True if desktop else None,
         "recipient_grid_inputs_match": True if desktop else None,
         "catalog_grid_inputs_match": True if desktop else None,
         "fused_grid_declared_inputs_match": True if desktop else None,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
+import sys
 import traceback
 
 
@@ -25,6 +26,9 @@ def main() -> int:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     try:
+        from check_desktop import check_project
+
+        check_project(Path(sys.prefix) / ".lapsim-ready.json")
         from lapsim.ui._tk_runtime import configure_tk_libraries
 
         configure_tk_libraries()
