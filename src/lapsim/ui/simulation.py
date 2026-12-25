@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
+import json
 from math import isfinite
 from numbers import Real
 from pathlib import Path
@@ -19,6 +20,7 @@ from lapsim.events.endurance import (
     LapProgressSnapshot,
 )
 from lapsim.optimization.torque_profile import PeriodicPiecewiseLinearTorqueProfile
+from lapsim.profiles import snapshot_vehicle_config
 from lapsim.solvers.path_constraints import (
     PathConstraintProgressSnapshot,
     PathConstraintSolver,
@@ -90,11 +92,12 @@ class SpeedPeriodicPhaseSnapshot:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PreparedOneLapConstraints:
-    """Path limits bound to the vehicle used to calculate them."""
+    """Path limits bound to one vehicle and its effective configuration."""
 
     _vehicle: Vehicle
     _limits: PathSpeedConstraints
     _road_grip_multiplier: float
+    _vehicle_config_json: str
 
     @property
     def track(self) -> SpatialTrack:
@@ -133,26 +136,46 @@ def apply_uniform_road_grip(
     vehicle.validate()
 
 
+def _vehicle_config_json(vehicle: Vehicle) -> str:
+    return json.dumps(snapshot_vehicle_config(vehicle), sort_keys=True, allow_nan=False)
+
+
 def prepare_one_lap_constraints(
     vehicle: Vehicle, track: SpatialTrack,
     *, cell_road_grip_multiplier: tuple[float, ...] | None = None,
     constraint_progress_callback: Callable[[PathConstraintProgressSnapshot], None] | None = None,
 ) -> PreparedOneLapConstraints:
-    """Prepare the same path limits used by an ordinary desktop lap."""
+    """Bind reusable limits to the vehicle's constructor inputs."""
 
     vehicle.reset_state()
+    # A progress observer can reach the original vehicle between solver cells.
+    solve_vehicle = (
+        deepcopy(vehicle) if constraint_progress_callback is not None else vehicle
+    )
+    setup = _vehicle_config_json(solve_vehicle)
+    limits = _solve_one_lap_limits(
+        solve_vehicle, track, cell_road_grip_multiplier, constraint_progress_callback,
+    )
+    if _vehicle_config_json(vehicle) != setup:
+        raise ValueError("vehicle configuration changed while preparing path constraints")
+    return PreparedOneLapConstraints(
+        vehicle, limits, vehicle.tire.road_grip_multiplier, setup,
+    )
+
+
+def _solve_one_lap_limits(
+    vehicle: Vehicle,
+    track: SpatialTrack,
+    cell_road_grip_multiplier: tuple[float, ...] | None,
+    constraint_progress_callback: Callable[[PathConstraintProgressSnapshot], None] | None,
+) -> PathSpeedConstraints:
     solver = PathConstraintSolver(**path_solver_settings(vehicle))
     solve_kwargs: dict[str, object] = {}
     if cell_road_grip_multiplier is not None:
         solve_kwargs["cell_road_grip_multiplier"] = cell_road_grip_multiplier
     if constraint_progress_callback is not None:
         solve_kwargs["progress_callback"] = constraint_progress_callback
-    limits = solver.solve(track, vehicle, **solve_kwargs)
-    return PreparedOneLapConstraints(
-        vehicle,
-        limits,
-        vehicle.tire.road_grip_multiplier,
-    )
+    return solver.solve(track, vehicle, **solve_kwargs)
 
 
 def run_one_lap(
@@ -168,7 +191,7 @@ def run_one_lap(
 ) -> EnduranceRunResult:
     """Simulate one lap, optionally reusing path limits and an explicit start.
 
-    Supplied limits must have been prepared for this vehicle and track.
+    Supplied limits must match this vehicle, its configuration and the track.
     """
 
     knot_distance_m = (0.0, track.length_m * 0.5)
@@ -178,16 +201,10 @@ def run_one_lap(
         request_fraction_values=(torque_request_fraction,) * 2,
     )
     if constraints is None:
-        prepare_kwargs: dict[str, object] = {}
-        if cell_road_grip_multiplier is not None:
-            prepare_kwargs["cell_road_grip_multiplier"] = cell_road_grip_multiplier
-        if constraint_progress_callback is not None:
-            prepare_kwargs["constraint_progress_callback"] = (
-                constraint_progress_callback
-            )
-        selected_constraints = prepare_one_lap_constraints(
-            vehicle, track, **prepare_kwargs,
-        )._limits
+        vehicle.reset_state()
+        selected_constraints = _solve_one_lap_limits(
+            vehicle, track, cell_road_grip_multiplier, constraint_progress_callback,
+        )
     else:
         if not isinstance(constraints, PreparedOneLapConstraints):
             raise TypeError("constraints must be PreparedOneLapConstraints")
@@ -202,6 +219,10 @@ def run_one_lap(
             and cell_road_grip_multiplier != constraints._limits.cell_road_grip_multiplier
         ):
             raise ValueError("supplied path constraints use a different cell road grip")
+        if constraints._vehicle_config_json != _vehicle_config_json(vehicle):
+            raise ValueError(
+                "supplied path constraints use a different vehicle configuration"
+            )
         vehicle.reset_state()
         selected_constraints = constraints._limits
     return EnduranceSimulator().run(

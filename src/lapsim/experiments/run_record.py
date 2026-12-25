@@ -312,6 +312,16 @@ class LapRunSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class RunSaveReceipt:
+    """Original published file identity, independent of any later open."""
+
+    run_id: str
+    file_sha256: str
+    byte_count: int
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
 class RunRecord:
     """Immutable-by-value run payload with a content-derived identifier."""
 
@@ -326,6 +336,11 @@ class RunRecord:
     def save(self, path: str | Path) -> Path:
         """Atomically export a complete JSON record and return its path."""
 
+        return self.save_with_receipt(path).path
+
+    def save_with_receipt(self, path: str | Path) -> RunSaveReceipt:
+        """Return the identity of the exact byte stream committed by this save."""
+
         destination = Path(path).expanduser().resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = _io_path(
@@ -335,16 +350,18 @@ class RunRecord:
             content = json.dumps(
                 self.to_dict(), indent=2, ensure_ascii=False, allow_nan=False,
             ) + "\n"
-            encoded_size = len(content.encode("utf-8"))
             if os.linesep == "\r\n":
-                encoded_size += content.count("\n")  # Text I/O expands LF on Windows.
-            if encoded_size > _MAX_RUN_RECORD_BYTES:
+                content = content.replace("\n", "\r\n")
+            data = content.encode("utf-8")
+            if len(data) > _MAX_RUN_RECORD_BYTES:
                 raise ValueError("run record exceeds the 128 MiB file cap")
-            temporary.write_text(content, encoding="utf-8")
+            if temporary.write_bytes(data) != len(data):
+                raise OSError("short run record write")
+            digest = sha256(data).hexdigest()
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
-        return destination
+        return RunSaveReceipt(self.run_id, digest, len(data), destination)
 
     @classmethod
     def load(cls, path: str | Path) -> RunRecord:
@@ -352,6 +369,11 @@ class RunRecord:
 
         with Path(path).open("rb") as stream:
             content = stream.read(_MAX_RUN_RECORD_BYTES + 1)
+        return cls._from_bytes(content)
+
+    @classmethod
+    def _from_bytes(cls, content: bytes) -> RunRecord:
+        """Validate the same bounded snapshot used for a file digest."""
         if len(content) > _MAX_RUN_RECORD_BYTES:
             raise ValueError("run record exceeds the 128 MiB file cap")
         payload = json.loads(

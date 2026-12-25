@@ -34,6 +34,100 @@ VERIFICATION_SOURCE_SCOPE = (
     "packaged snapshot identity is separate."
 )
 
+# Plain --self-test does not supply --self-test-native-record. Its optional
+# native_saved_record_workflow cannot replace any of these checks.
+REQUIRED_PORTABLE_CHECKS = frozenset({
+    "tkagg_canvas",
+    "desktop_widgets",
+    "four_wheel_lab_widgets",
+    "native_record_viewer_widgets",
+    "basic_bicycle_default",
+    "basic_bicycle_ui_run",
+    "control_study_ui_run",
+    "component_study_ui_run",
+    "component_study_saved_replay",
+    "component_geometry_recomputes_mass_inertia",
+    "component_invalid_input_clears_result",
+    "imported_course_grid",
+    "catalog_course_grid",
+    "fused_course_grid",
+    "bundled_course",
+    "bundled_course_provenance",
+    "offline_map",
+    "offline_source_links",
+    "synthetic_lap",
+    "record_round_trip",
+    "recorded_control_replay",
+    "basic_bicycle_record_replay",
+    "control_study_record_replay",
+})
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _validate_portable_report(raw: bytes) -> None:
+    """Require the frozen self-test contract before issuing release evidence."""
+    report = json.loads(
+        raw.decode("utf-8"), object_pairs_hook=_unique_fields,
+        parse_constant=_invalid_constant,
+    )
+    if (
+        not isinstance(report, dict)
+        or report.get("status") != "passed"
+        or report.get("frozen") is not True
+        or "error" in report
+    ):
+        raise ValueError("expected a passed frozen report without an error")
+    checks = report.get("checks")
+    if not isinstance(checks, dict):
+        raise ValueError("expected a checks object")
+    missing = REQUIRED_PORTABLE_CHECKS.difference(checks)
+    failed = {name for name, value in checks.items() if value is not True}
+    if missing or failed:
+        raise ValueError(f"missing checks {sorted(missing)}, non-true checks {sorted(failed)}")
+
+    # Reject summaries that contradict their corresponding success flags.
+    course_cells = report.get("course_cells")
+    if type(course_cells) is not int or course_cells <= 0:
+        raise ValueError("course_cells must be a positive integer")
+    for key in ("recipient_grid", "recipient_catalog_grid", "recipient_fused_grid"):
+        if key in report:
+            grid = report[key]
+            if not isinstance(grid, dict) or grid.get("status") != "passed":
+                raise ValueError(f"inconsistent {key} result")
+    if "replay" in report:
+        replay = report["replay"]
+        if (
+            not isinstance(replay, dict)
+            or replay.get("model_agreement") is not True
+            or replay.get("replay_completed") is not True
+            or replay.get("mismatch_reasons") != []
+        ):
+            raise ValueError("inconsistent recorded control replay")
+    # This launcher passes no native record. Do not credit a supplied-record
+    # workflow from a different invocation, even if its flag is true.
+    if "native_saved_record_workflow" in checks:
+        raise ValueError("unexpected native record check for plain --self-test")
+    if "native_record_viewer" in report:
+        viewer = report["native_record_viewer"]
+        if (
+            not isinstance(viewer, dict)
+            or viewer.get("empty_viewer_widgets") is not True
+            or viewer.get("saved_record") != {"status": "not_requested"}
+        ):
+            raise ValueError("inconsistent native viewer result")
+
 
 def run(*args: str, **kwargs) -> None:
     subprocess.run(args, cwd=ROOT, check=True, **kwargs)
@@ -290,13 +384,28 @@ def main() -> int:
             [str(copied_exe), "--self-test", str(sandbox_report)],
             cwd=sandbox, env=environment, timeout=180, shell=False,
         )
-        if sandbox_report.is_file():
-            shutil.copy2(sandbox_report, report_path)
-        if result.returncode or not sandbox_report.is_file():
-            raise RuntimeError(f"Portable self-test failed; inspect {report_path}")
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        if report.get("status") != "passed" or not report.get("frozen"):
-            raise RuntimeError(f"Portable self-test did not pass: {report_path}")
+        # Only the new, isolated invocation can supply the report. Keep any
+        # failure report for diagnosis and never consult a previous output.
+        if (
+            not sandbox_report.is_file() or sandbox_report.is_symlink()
+            or sandbox_report.stat().st_nlink != 1
+        ):
+            raise RuntimeError("Portable self-test produced no fresh regular report")
+        if report_path.is_symlink() or (
+            report_path.exists()
+            and (not report_path.is_file() or report_path.stat().st_nlink != 1)
+        ):
+            raise RuntimeError(f"Portable self-test output is aliased: {report_path}")
+        portable_bytes = sandbox_report.read_bytes()
+        shutil.copy2(sandbox_report, report_path)
+        if result.returncode or report_path.read_bytes() != portable_bytes:
+            raise RuntimeError(f"Portable self-test failed. Inspect {report_path}")
+        try:
+            _validate_portable_report(portable_bytes)
+        except (ValueError, RecursionError) as error:
+            raise RuntimeError(
+                f"Portable self-test did not pass: {report_path} ({error})"
+            ) from error
     checksums = {"LapSim.exe": sha256(executable.read_bytes()).hexdigest()}
     (output / "checksums.json").write_text(json.dumps(checksums, indent=2) + "\n", encoding="utf-8")
     suite: dict[str, object] = {"status": "skipped", "command": None, "report": None}
@@ -338,8 +447,10 @@ def main() -> int:
     )
     archive = output / "LapSim-Windows-x64.zip"
     with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=6) as bundle:
-        for path in (executable, report_path, output / "checksums.json"):
-            bundle.write(path, path.name)
+        bundle.write(executable, executable.name)
+        # Package the exact bytes accepted above, even if the local copy changes.
+        bundle.writestr(report_path.name, portable_bytes)
+        bundle.write(output / "checksums.json", "checksums.json")
         for path in assets.rglob("*"):
             if path.is_file():
                 bundle.write(path, path.relative_to(assets).as_posix())

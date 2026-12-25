@@ -443,19 +443,258 @@ def test_failed_and_v1_records_are_not_command_replayable(
         replay_lap_record(legacy)
 
 
+_ACCEPTED_FIELDS = (
+    "accepted_time_s", "accepted_distance_m", "accepted_speed_mps",
+    "accepted_state_of_charge",
+)
+
+
+def _file_snapshot(path: Path) -> tuple[bytes, int]:
+    return path.read_bytes(), path.stat().st_mtime_ns
+
+
+def _reject_before_model(saved_laps, tmp_path, monkeypatch, mutate, message):
+    from lapsim.experiments import lap_replay
+
+    source = saved_laps["repository_baseline"]
+    original = _file_snapshot(source)
+    path = _mutated_record(source, tmp_path / "endpoint.json", mutate)
+    before = _file_snapshot(path)
+    # The archival hash and grid are valid. Replay must reject the contents.
+    assert RunRecord.load(path).run_id != RunRecord.load(source).run_id
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("inconsistent saved endpoint reached model work")
+
+    monkeypatch.setattr(lap_replay, "PathConstraintSolver", forbidden)
+    monkeypatch.setattr(lap_replay, "EnduranceSimulator", forbidden)
+    # Even deliberately loose replay tolerances cannot change capture bounds.
+    loose = lap_replay.LapReplayTolerances(
+        time_s=2.0, distance_m=2.0, speed_mps=2.0, state_of_charge=1.0,
+    )
+    with pytest.raises(ValueError, match=message):
+        replay_lap_record(path, tolerances=loose)
+    assert _file_snapshot(path) == before
+    assert _file_snapshot(source) == original
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"termination_reason": "vehicle stalled"}, "saved termination_reason must be 'completed'"),
+    ({"termination_reason": None}, "saved termination_reason must be 'completed'"),
+    ({
+        "failed_lap_index": 0, "failed_cell_index": 1, "failed_cell_update_completed": True,
+    }, "completed lap cannot contain failed_lap_index"),
+    ({"failed_lap_index": 0}, "completed lap cannot contain failed_lap_index"),
+    ({"failed_cell_index": 0}, "completed lap cannot contain failed_cell_index"),
+    ({"failed_cell_update_completed": False},
+     "completed lap cannot contain failed_cell_update_completed"),
+    ({"failed_cell_index": None}, "completed lap cannot contain failed_cell_index"),
+    ({"completed_laps": True}, "saved completed_laps must be the integer 1"),
+    ({"completed_laps": 1.0}, "saved completed_laps must be the integer 1"),
+    ({"completed_laps": 2}, "saved completed_laps must be the integer 1"),
+    ({
+        "status": "failed", "termination_reason": "vehicle stalled",
+        "completed_laps": 0, "lap_times_s": [],
+        "failed_lap_index": 0, "failed_cell_index": 1, "failed_cell_update_completed": True,
+    }, "only completed one-lap records"),
+], ids=(
+    "reason-only", "null-reason", "full-location", "lap-zero", "cell-zero",
+    "update-false", "cell-null", "bool-count", "float-count", "two-laps",
+    "failed-with-location",
+))
+def test_rehashed_lap_completion_evidence(
+    saved_laps, tmp_path, monkeypatch, changes, message,
+):
+    def mutate(payload):
+        result = payload["result"]
+        assert result["status"] == result["termination_reason"] == "completed"
+        assert type(result["completed_laps"]) is int and result["completed_laps"] == 1
+        assert all(name in result for name in _ACCEPTED_FIELDS)
+        result.update(changes)
+
+    _reject_before_model(saved_laps, tmp_path, monkeypatch, mutate, message)
+
+
+@pytest.mark.parametrize("legacy", (False, True), ids=("current", "legacy"))
+def test_rehashed_missing_termination_reason(saved_laps, tmp_path, monkeypatch, legacy):
+    def mutate(payload):
+        result = payload["result"]
+        del result["termination_reason"]
+        if legacy:
+            for name in _ACCEPTED_FIELDS:
+                del result[name]
+
+    _reject_before_model(
+        saved_laps, tmp_path, monkeypatch, mutate,
+        "saved termination_reason must be 'completed'",
+    )
+
+
+@pytest.mark.parametrize(("field", "delta", "reason"), [
+    ("accepted_time_s", -1e-4, "does not match driving_time_s"),
+    ("accepted_time_s", 5e-9, "cannot exceed driving_time_s"),
+    ("accepted_distance_m", 1.0, "does not match sample_distance_m"),
+    ("accepted_distance_m", 2e-8, "does not match sample_distance_m"),
+    ("accepted_speed_mps", 1e-4, "does not match ending_speed_mps"),
+    ("accepted_state_of_charge", 1e-6, "does not match final_state_of_charge"),
+], ids=("time", "time-ahead", "one-metre", "absolute-distance", "speed", "soc"))
+def test_rehashed_accepted_value_mismatch(
+    saved_laps, tmp_path, monkeypatch, field, delta, reason,
+):
+    def mutate(payload):
+        result = payload["result"]
+        down = field == "accepted_state_of_charge" and result[field] > 0.5
+        result[field] += -delta if down else delta
+
+    _reject_before_model(
+        saved_laps, tmp_path, monkeypatch, mutate, f"saved {field} {reason}",
+    )
+
+
+@pytest.mark.parametrize("field", _ACCEPTED_FIELDS)
+def test_rehashed_partial_accepted_group(saved_laps, tmp_path, monkeypatch, field):
+    _reject_before_model(
+        saved_laps, tmp_path, monkeypatch,
+        lambda payload: payload["result"].pop(field), f"missing {field}",
+    )
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("accepted_time_s", False),
+    ("accepted_distance_m", "157"),
+    ("accepted_speed_mps", None),
+    ("accepted_speed_mps", -1.0),
+    ("accepted_state_of_charge", -0.1),
+    ("accepted_state_of_charge", 1.01),
+    ("accepted_distance_m", 10**400),
+], ids=("bool", "text", "null", "negative", "low-soc", "high-soc", "huge-int"))
+def test_rehashed_malformed_accepted_value(
+    saved_laps, tmp_path, monkeypatch, field, value,
+):
+    _reject_before_model(
+        saved_laps, tmp_path, monkeypatch,
+        lambda payload: payload["result"].__setitem__(field, value), f"saved {field}",
+    )
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("all-null", "accepted_time_s must be a finite number"),
+    ("time-axis", "accepted_time_s does not match sample_time_s"),
+    ("speed-trace", "accepted_speed_mps does not match vehicle[.]speed_mps"),
+    ("no-speed", "complete vehicle[.]speed_mps channel"),
+    ("soc-trace", "accepted_state_of_charge does not match battery[.]state_of_charge"),
+    ("short-soc", "accepted_state_of_charge needs aligned"),
+    ("bad-soc", "accepted_state_of_charge needs aligned"),
+    ("bool-soc", "accepted_state_of_charge source .* must be a finite number"),
+    ("failed", "only completed one-lap records"),
+], ids=(
+    "all-null", "time-axis", "speed-trace", "no-speed", "soc-trace",
+    "short-soc", "bad-soc", "bool-soc", "failed",
+))
+def test_rehashed_endpoint_evidence(saved_laps, tmp_path, monkeypatch, case, message):
+    def mutate(payload):
+        result = payload["result"]
+        trace = payload["telemetry"]
+        channels = trace["channels"]
+        if case == "all-null":
+            result.update(dict.fromkeys(_ACCEPTED_FIELDS))
+        elif case == "time-axis":
+            trace["sample_time_s"][-1] += 1e-4
+            channels["vehicle.time_s"]["values"][-1] = trace["sample_time_s"][-1]
+        elif case == "speed-trace":
+            channels["vehicle.speed_mps"]["values"][-1] += 1e-4
+        elif case == "no-speed":
+            del channels["vehicle.speed_mps"]
+        elif case == "bad-soc":
+            channels["battery.state_of_charge"] = None
+        elif case == "failed":
+            result.update(
+                status="failed", termination_reason="post-update refusal",
+                completed_laps=0, lap_times_s=[],
+            )
+            result["driving_time_s"] += 0.1  # Attempt advanced beyond accepted prefix.
+        else:
+            channel = channels["battery.state_of_charge"]
+            values = channel["values"]
+            if case == "short-soc":
+                values.pop()
+            elif case == "bool-soc":
+                values[-1] = True
+            else:
+                # An earlier gap must not hide a known last observation.
+                values[0] = None
+                channel["validity"] = "missing_samples"
+                channel["valid_sample_count"] -= 1
+                values[-1] = 0.0 if values[-1] > 0.5 else 1.0
+
+    _reject_before_model(saved_laps, tmp_path, monkeypatch, mutate, message)
+
+
+@pytest.mark.parametrize("case", ("current", "legacy", "no-soc", "null-soc", "near"))
+def test_compatible_accepted_endpoint_replays(saved_laps, tmp_path, case):
+    def mutate(payload):
+        result = payload["result"]
+        assert all(name in result for name in _ACCEPTED_FIELDS)
+        channels = payload["telemetry"]["channels"]
+        if case == "legacy":
+            for name in _ACCEPTED_FIELDS:
+                del result[name]
+        elif case == "no-soc":
+            del channels["battery.state_of_charge"]
+        elif case == "null-soc":
+            channel = channels["battery.state_of_charge"]
+            channel["values"][-1] = None
+            channel["validity"] = "missing_samples"
+            channel["valid_sample_count"] -= 1
+        elif case == "near":
+            result["accepted_time_s"] += 5e-10
+            result["accepted_distance_m"] += 5e-9
+            result["accepted_speed_mps"] += 5e-9
+            soc = result["accepted_state_of_charge"]
+            result["accepted_state_of_charge"] += -5e-9 if soc > 0.5 else 5e-9
+
+    source = saved_laps["repository_baseline"]
+    original = _file_snapshot(source)
+    path = _mutated_record(source, tmp_path / "compatible.json", mutate)
+    before = _file_snapshot(path)
+    report = replay_lap_record(path)
+    assert report.run_id == RunRecord.load(path).run_id
+    assert report.model_agreement and report.replay_completed
+    assert _file_snapshot(path) == before and _file_snapshot(source) == original
+
+
 def test_numerical_disagreement_is_reported_separately_from_provenance(
     saved_laps: dict[str, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from lapsim.experiments import lap_replay
+
+    monkeypatch.setattr(lap_replay, "_code_identity", lambda: ("1" * 40, False))
+
     def mutate(payload: dict) -> None:
-        payload["result"]["driving_time_s"] += 0.1
+        # Coherent saved clocks can still disagree with the replayed model.
+        result = payload["result"]
+        final = result["driving_time_s"] + 0.1
+        result["driving_time_s"] = result["accepted_time_s"] = final
+        result["lap_times_s"][0] = final
+        trace = payload["telemetry"]
+        trace["sample_time_s"][-1] = final
+        trace["channels"]["vehicle.time_s"]["values"][-1] = final
         payload["configuration"]["base_profile_manifest"]["code_commit"] = "0" * 40
 
     path = _mutated_record(saved_laps["prius_2026_le"], tmp_path / "bad_result.json", mutate)
+    before = _file_snapshot(path)
     report = replay_lap_record(path)
     assert not report.model_agreement
     assert report.replay_completed
     assert any(metric.name == "driving_time_s" and not metric.passed for metric in report.metrics)
     assert any("commit differs" in warning for warning in report.provenance_warnings)
+    assert any(m.name == "sample_time_s" and not m.passed for m in report.metrics)
+    if hasattr(lap_replay, "_compare_traces"):
+        last = report.recorded_sample_count - 1
+        prefix = f"Replay sample {last} (sample_time_s):"
+        assert any(reason.startswith(prefix) for reason in report.mismatch_reasons)
+    assert _file_snapshot(path) == before
 
 
 def test_changed_recorded_commands_fail_numerical_agreement(

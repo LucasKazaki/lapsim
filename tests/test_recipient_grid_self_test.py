@@ -351,6 +351,375 @@ def test_recipient_catalog_demo_selects_saves_loads_and_replays(
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
+def _catalog_consumer():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "quality/run_package_runtime.py"
+    spec = importlib.util.spec_from_file_location("catalog_package_consumer", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._catalog_grid_identity
+
+
+def _catalog_digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _seal_catalog_inputs(row):
+    digest = _catalog_digest(row["expected_inputs"])
+    row["expected_inputs_sha256"] = row["recorded_inputs_sha256"] = digest
+
+
+def _catalog_report(context="wheel"):
+    """Synthetic decoded report. No files, GUI, saved run or replay are required."""
+    course = "synthetic_rounded_rectangle_v1"
+    geometry = _catalog_demo_expected_geometry()
+    pin = _catalog_digest(geometry)
+    source = {
+        "metadata_version": 1,
+        "selected_course_id": course,
+        "source_geometry_sha256": pin,
+        "source_geometry_hash_scope": (
+            "canonical loaded closed/distance_m/x_m/y_m/curvature_per_m"
+        ),
+        "source_kind": "synthetic",
+        "revision": "generator_v1",
+        "source_generator": "lapsim.ui.course_catalog._synthetic_demo_track",
+        "boundary_status": "absent",
+        "coordinate_frame": "analytic_local_cartesian_xy_m",
+        "bundle_id": None,
+        "bundle_sha256": None,
+        "bundle_hash_scope": None,
+    }
+    settings = {
+        "track": {
+            "id": course,
+            "closed": True,
+            "cell_count": 392,
+            "length_m": geometry["distance_m"][-1],
+            "source_course": source,
+            "geometry": geometry,
+            "geometry_sha256": pin,
+        },
+        "solver": {
+            "requested_maximum_cell_length_m": 5.0,
+            "path_constraint_settings": {"example": 1},
+        },
+        "profile_id": "repository_baseline",
+        "profile_label": "Recipient grid self-test",
+        "driver": {"torque_request_fraction": 0.8},
+        "conditions": {
+            "road_grip_multiplier": 1.0,
+            "source": "assumed_uniform_surface_sensitivity",
+        },
+        "endurance_config": {"starting_speed_mps": None, "laps": 1},
+    }
+    vehicle = {
+        "fields": {
+            "mass_kg": 300.0,
+            "tire": {"fields": {"road_grip_multiplier": 1.0}},
+        }
+    }
+    run_id = _catalog_digest(["run", context])
+    row = {
+        "requested_maximum_cell_length_m": 5.0,
+        "cell_count": 392,
+        "geometry": geometry,
+        "geometry_sha256": pin,
+        "expected_inputs": {
+            "settings": settings,
+            "selected_profile_id": "repository_baseline",
+            "effective_vehicle_config": vehicle,
+            "base_vehicle_config": vehicle,
+        },
+        "starting_speed": {"configured_override_mps": None, "resolved_mps": 3.0},
+        "record_run_id": run_id,
+        "record_sha256": _catalog_digest(["file", context]),
+        "record_bytes": 1024,
+        "record_unchanged": True,
+        "replay": {
+            "run_id": run_id,
+            "model_agreement": True,
+            "replay_completed": True,
+            "recorded_sample_count": 392,
+            "replayed_sample_count": 392,
+            "mismatch_reasons": [],
+            "provenance_warnings": ["Synthetic fixture only"],
+        },
+    }
+    _seal_catalog_inputs(row)
+    report = {
+        "status": "passed",
+        "checks": {"catalog_course_grid": True},
+        "recipient_catalog_grid": {
+            "status": "passed",
+            "course_id": course,
+            "source": source,
+            "source_geometry": geometry,
+            "cases": [row],
+        },
+    }
+    # The package reader sees independent objects after JSON decoding.
+    return json.loads(json.dumps(report))
+
+
+def _read_catalog(report):
+    before = json.dumps(report, allow_nan=False)
+    consume = _catalog_consumer()
+    try:
+        return consume(report)
+    finally:
+        assert json.dumps(report, allow_nan=False) == before
+
+
+def _reject_catalog(report):
+    with pytest.raises(RuntimeError, match="Recipient catalog-grid report is invalid"):
+        _read_catalog(report)
+
+
+def test_catalog_consumer_rejects_rehashed_inner_one_metre() -> None:
+    report = _catalog_report()
+    grid = report["recipient_catalog_grid"]
+    row = grid["cases"][0]
+    settings = row["expected_inputs"]["settings"]
+    settings["solver"]["requested_maximum_cell_length_m"] = 1.0
+    _seal_catalog_inputs(row)
+    assert row["requested_maximum_cell_length_m"] == 5.0
+    assert row["cell_count"] == settings["track"]["cell_count"] == 392
+    assert row["geometry"] == settings["track"]["geometry"] == grid["source_geometry"]
+    _reject_catalog(report)
+
+
+@pytest.mark.parametrize(
+    "section, field, value",
+    [
+        pytest.param("solver", "requested_maximum_cell_length_m", 1.0, id="step"),
+        pytest.param("driver", "torque_request_fraction", 0.7, id="request"),
+    ],
+)
+def test_catalog_consumer_rejects_identical_wrong_inputs_in_all_packages(
+    section, field, value
+) -> None:
+    reports = [_catalog_report(k) for k in ("wheel", "sdist", "bootstrap")]
+    pins = set()
+    for report in reports:
+        row = report["recipient_catalog_grid"]["cases"][0]
+        row["expected_inputs"]["settings"][section][field] = value
+        _seal_catalog_inputs(row)
+        pins.add(row["recorded_inputs_sha256"])
+    assert len(pins) == 1
+    for report in reports:
+        _reject_catalog(report)
+
+
+def test_catalog_consumer_rejects_rehashed_mass_in_all_packages() -> None:
+    reports = [_catalog_report(k) for k in ("wheel", "sdist", "bootstrap")]
+    pins = set()
+    for report in reports:
+        row = report["recipient_catalog_grid"]["cases"][0]
+        inputs = row["expected_inputs"]
+        base = inputs["base_vehicle_config"]["fields"]
+        effective = inputs["effective_vehicle_config"]["fields"]
+        assert base["mass_kg"] == effective["mass_kg"] == 300.0
+        effective["mass_kg"] += 1.0
+        assert base["mass_kg"] == 300.0 and effective["mass_kg"] == 301.0
+        _seal_catalog_inputs(row)
+        pin = _catalog_digest(inputs)
+        assert row["expected_inputs_sha256"] == row["recorded_inputs_sha256"] == pin
+        pins.add(pin)
+    assert len(pins) == 1
+    for report in reports:
+        with pytest.raises(RuntimeError, match="effective vehicle differs from base"):
+            _read_catalog(report)
+
+
+def test_catalog_consumer_compares_canonical_vehicle_values() -> None:
+    report = _catalog_report()
+    row = report["recipient_catalog_grid"]["cases"][0]
+    inputs = row["expected_inputs"]
+    # Python equality hides the difference between 300 and 300.0.
+    inputs["effective_vehicle_config"]["fields"]["mass_kg"] = 300
+    assert inputs["effective_vehicle_config"] == inputs["base_vehicle_config"]
+    _seal_catalog_inputs(row)
+    with pytest.raises(RuntimeError, match="effective vehicle differs from base"):
+        _read_catalog(report)
+
+
+def test_catalog_consumer_permits_grip_only_without_changing_inputs() -> None:
+    report = _catalog_report()
+    original = _read_catalog(report)
+    row = report["recipient_catalog_grid"]["cases"][0]
+    inputs = row["expected_inputs"]
+    base = inputs["base_vehicle_config"]["fields"]
+    base["tire"]["fields"]["road_grip_multiplier"] = 0.9
+    _seal_catalog_inputs(row)
+    # The local comparison must leave the full declared input identity intact.
+    observed = _read_catalog(report)
+    assert observed["cases"][0]["inputs_sha256"] == _catalog_digest(inputs)
+    assert observed != original
+
+
+def test_catalog_consumer_rejects_replay_from_another_saved_run() -> None:
+    report = _catalog_report("wheel")
+    row = report["recipient_catalog_grid"]["cases"][0]
+    other = _catalog_report("sdist")["recipient_catalog_grid"]["cases"][0]
+    assert other["record_run_id"] != row["record_run_id"]
+    row["replay"] = other["replay"]
+    _reject_catalog(report)
+
+
+def test_catalog_consumer_keeps_record_identity_local() -> None:
+    reports = [_catalog_report(k) for k in ("wheel", "sdist", "bootstrap")]
+    rows = [r["recipient_catalog_grid"]["cases"][0] for r in reports]
+    for name in ("record_run_id", "record_sha256"):
+        assert len({row[name] for row in rows}) == 3
+    grid = reports[0]["recipient_catalog_grid"]
+    expected = {
+        "course_id": grid["course_id"],
+        "source": grid["source"],
+        "source_geometry_sha256": rows[0]["geometry_sha256"],
+        "cases": [
+            {
+                "requested_maximum_cell_length_m": 5.0,
+                "cell_count": 392,
+                "geometry_sha256": rows[0]["geometry_sha256"],
+                "inputs_sha256": rows[0]["expected_inputs_sha256"],
+            }
+        ],
+    }
+    for report in reports:
+        assert _read_catalog(report) == expected
+
+
+def test_catalog_consumer_still_compares_unrecognized_inputs() -> None:
+    report = _catalog_report()
+    original = _read_catalog(report)
+    row = report["recipient_catalog_grid"]["cases"][0]
+    row["expected_inputs"]["settings"]["solver"]["future_parameter"] = 7
+    _seal_catalog_inputs(row)
+    assert _read_catalog(report) != original
+
+
+def _change_catalog_field(target, path, value):
+    *parents, key = path.split(".")
+    for name in parents:
+        target = target[name]
+    target[key] = value
+
+
+@pytest.mark.parametrize(
+    "path, value",
+    [
+        pytest.param("track.id", "another_course", id="track-id"),
+        pytest.param("track.cell_count", 391, id="track-count"),
+        pytest.param("track.cell_count", 392.0, id="track-float-count"),
+        pytest.param("track.length_m", 392, id="track-length"),
+        pytest.param("track.closed", 1, id="track-closed"),
+        pytest.param("track.geometry_sha256", "a" * 64, id="track-hash"),
+        pytest.param(
+            "track.source_course.revision",
+            "another_revision",
+            id="track-source",
+        ),
+        pytest.param("track.geometry.closed", 1, id="track-shape"),
+        pytest.param("profile_id", "prius_2026_le", id="wrong-profile"),
+        pytest.param("conditions.road_grip_multiplier", 0.8, id="wrong-grip"),
+        pytest.param("conditions.road_grip_multiplier", True, id="boolean-grip"),
+        pytest.param(
+            "conditions.source",
+            "assumed_cellwise_surface_sensitivity",
+            id="wrong-source",
+        ),
+        pytest.param(
+            "conditions.cell_road_grip_multiplier",
+            [1.0] * 392,
+            id="grip-vector",
+        ),
+        pytest.param("endurance_config.starting_speed_mps", 0, id="explicit-start"),
+        pytest.param("endurance_config.laps", 2, id="wrong-laps"),
+    ],
+)
+def test_catalog_consumer_rejects_wrong_setting(path, value) -> None:
+    report = _catalog_report()
+    row = report["recipient_catalog_grid"]["cases"][0]
+    _change_catalog_field(row["expected_inputs"]["settings"], path, value)
+    _seal_catalog_inputs(row)
+    _reject_catalog(report)
+
+
+@pytest.mark.parametrize(
+    "path, value",
+    [
+        pytest.param("starting_speed.configured_override_mps", 0, id="override"),
+        pytest.param("starting_speed.resolved_mps", -1, id="bad-resolved"),
+        pytest.param(
+            "expected_inputs.selected_profile_id",
+            "prius_2026_le",
+            id="selected-profile",
+        ),
+        pytest.param("requested_maximum_cell_length_m", 1, id="outer-step"),
+        pytest.param("cell_count", 391, id="outer-count"),
+        pytest.param("geometry.closed", 1, id="outer-shape"),
+        pytest.param("expected_inputs_sha256", "a" * 64, id="stale-expected"),
+        pytest.param("recorded_inputs_sha256", "b" * 64, id="stale-recorded"),
+        pytest.param("record_sha256", "bad", id="bad-record-hash"),
+        pytest.param("record_bytes", 0, id="empty-file"),
+        pytest.param("record_unchanged", False, id="changed-record"),
+        pytest.param("replay.recorded_sample_count", 391, id="recorded-count"),
+        pytest.param("replay.replayed_sample_count", 393, id="replayed-count"),
+        pytest.param("replay.replayed_sample_count", 392.0, id="float-count"),
+        pytest.param("replay.mismatch_reasons", ["mismatch"], id="reasons"),
+        pytest.param("replay.mismatch_reasons", None, id="null-reasons"),
+        pytest.param("replay.replay_completed", False, id="incomplete"),
+        pytest.param("replay.model_agreement", False, id="disagreement"),
+    ],
+)
+def test_catalog_consumer_rejects_wrong_receipt(path, value) -> None:
+    report = _catalog_report()
+    row = report["recipient_catalog_grid"]["cases"][0]
+    _change_catalog_field(row, path, value)
+    if path == "expected_inputs.selected_profile_id":
+        _seal_catalog_inputs(row)
+        with pytest.raises(RuntimeError, match="catalog vehicle, driver, grip"):
+            _read_catalog(report)
+    else:
+        _reject_catalog(report)
+
+
+@pytest.mark.parametrize("channel", ["distance_m", "x_m", "y_m", "curvature_per_m"])
+def test_catalog_consumer_rejects_resealed_demo_geometry(channel: str) -> None:
+    report = _catalog_report()
+    grid = report["recipient_catalog_grid"]
+    row = grid["cases"][0]
+    track = row["expected_inputs"]["settings"]["track"]
+    for geometry in (grid["source_geometry"], row["geometry"], track["geometry"]):
+        geometry[channel][12] += 0.01
+    pin = _catalog_digest(grid["source_geometry"])
+    grid["source"]["source_geometry_sha256"] = pin
+    track["source_course"]["source_geometry_sha256"] = pin
+    track["geometry_sha256"] = row["geometry_sha256"] = pin
+    _seal_catalog_inputs(row)
+    _reject_catalog(report)
+
+
+def test_catalog_consumer_rejects_matching_invalid_run_ids() -> None:
+    report = _catalog_report()
+    row = report["recipient_catalog_grid"]["cases"][0]
+    row["record_run_id"] = row["replay"]["run_id"] = "z" * 64
+    _reject_catalog(report)
+
+
+def test_catalog_consumer_rejects_effective_tire_mismatch() -> None:
+    report = _catalog_report()
+    row = report["recipient_catalog_grid"]["cases"][0]
+    fields = row["expected_inputs"]["effective_vehicle_config"]["fields"]
+    fields["tire"]["fields"]["road_grip_multiplier"] = 0.9
+    _seal_catalog_inputs(row)
+    _reject_catalog(report)
+
+
 def test_recipient_catalog_rejects_catalog_only_generic_grid(
     app: LapSimDesktop,
     tmp_path: Path,

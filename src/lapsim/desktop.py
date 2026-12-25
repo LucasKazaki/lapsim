@@ -1005,10 +1005,200 @@ def self_test(report_path: Path, *, native_record_path: Path | None = None) -> d
     return report
 
 
+_RETAINED_MODE = "--replay-retained-lap"
+
+
+def _lap_file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _retained_bytes(path: Path, cap: int):
+    """Bind a regular file to the opened handle and a bounded byte snapshot."""
+    import stat
+
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_size > cap:
+        raise ValueError("expected a regular lap file within the record cap")
+    stamp = _lap_file_stamp(before)
+    with path.open("rb") as stream:
+        if _lap_file_stamp(os.fstat(stream.fileno())) != stamp:
+            raise ValueError("lap changed while opening")
+        data = stream.read(cap + 1)
+        if (
+            len(data) > cap or len(data) != before.st_size
+            or _lap_file_stamp(os.fstat(stream.fileno())) != stamp
+            or _lap_file_stamp(path.lstat()) != stamp
+        ):
+            raise ValueError("lap changed while reading")
+    return data, stamp
+
+
+def _invalid_retained_name(path: Path) -> bool:
+    from pathlib import PureWindowsPath
+
+    return isinstance(path, PureWindowsPath) and (
+        any(":" in part for part in path.parts if part != path.anchor)
+        or path.is_reserved()
+        or path.name.endswith((" ", "."))
+    )
+
+
+def _retained_destination(target: Path) -> Path:
+    # Check the directory entry itself, including dangling links. Never resolve
+    # a link at the leaf into a different output path.
+    if not target.name or target.name in (".", "..") or _invalid_retained_name(target):
+        raise ValueError("invalid report filename")
+    dest = target.parent.resolve(strict=True) / target.name
+    try:
+        dest.lstat()
+    except FileNotFoundError:
+        return dest
+    raise FileExistsError("the report must use a new path distinct from the lap")
+
+
+def _publish_lap_report(dest: Path, report: dict) -> None:
+    """Publish complete UTF-8 JSON only if the final name is still unused."""
+    from tempfile import TemporaryDirectory
+
+    data = (json.dumps(report, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    with TemporaryDirectory(dir=dest.parent, prefix=".lapsim-report-") as folder:
+        stage = Path(folder) / "report.json"
+        with stage.open("xb") as stream:
+            if stream.write(data) != len(data):
+                raise OSError("short report write")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if stage.read_bytes() != data:
+            raise OSError("report verification failed")
+        # Same-volume hard link is atomic and fails on a racing destination.
+        # A filesystem without hard links must fail closed.
+        os.link(stage, dest)
+
+
+def _empty_lap_report(run_id: str, file_hash: str) -> dict:
+    return {
+        "format": "lapsim.retained-lap.v1",
+        "status": "failed",
+        "expected_run_id": run_id,
+        "expected_file_sha256": file_hash,
+        "record_unchanged": None,
+        "replay": None,
+        "source_runtime_match": None,
+    }
+
+
+def _retained_lap_report(source: Path, run_id: str, file_hash: str) -> dict:
+    from hashlib import sha256
+
+    report = _empty_lap_report(run_id, file_hash)
+    stage = "read"
+    try:
+        from .experiments.run_record import RunRecord, _MAX_RUN_RECORD_BYTES
+
+        data, stamp = _retained_bytes(source, _MAX_RUN_RECORD_BYTES)
+        report["record_bytes"] = len(data)
+        report["file_sha256"] = sha256(data).hexdigest()
+        if report["file_sha256"] != file_hash:
+            report["failure"] = "file_sha256"
+            return report
+
+        stage = "decode"
+        record = RunRecord._from_bytes(data)
+        report["run_id"] = record.run_id
+        if record.run_id != run_id:
+            report["failure"] = "run_id"
+            return report
+
+        from .experiments.lap_replay import _replay_loaded_lap
+
+        stage = "input_changed"
+        if _lap_file_stamp(source.lstat()) != stamp:
+            report["record_unchanged"] = False
+            report["failure"] = stage
+            return report
+
+        # Never pass a mutable pathname back to the replay reader.
+        stage = "replay"
+        result = _replay_loaded_lap(record)
+        report["replay"] = result.to_dict()
+        report["source_runtime_match"] = result.source_runtime_match
+        stage = "input_changed"
+        report["record_unchanged"] = False
+        if _retained_bytes(source, _MAX_RUN_RECORD_BYTES) != (data, stamp):
+            report["failure"] = stage
+            return report
+        report["record_unchanged"] = True
+        if result.run_id != run_id:
+            report["failure"] = "replay_identity"
+        elif result.replay_completed is not True:
+            report["failure"] = "incomplete"
+        elif (
+            result.model_agreement is not True
+            or result.mismatch_reasons
+            or result.recorded_sample_count <= 0
+            or result.recorded_sample_count != result.replayed_sample_count
+            or not result.metrics
+            or not all(metric.passed is True for metric in result.metrics)
+        ):
+            report["failure"] = "disagreement"
+        else:
+            report["status"] = "passed"
+    except Exception as error:
+        # No tracebacks or source payloads in the operator's JSON.
+        report["failure"] = stage
+        report["error_type"] = type(error).__name__
+    return report
+
+
+def _retained_lap_main(argv: list[str]) -> int:
+    import re
+
+    if (
+        len(argv) != 5 or argv[0] != _RETAINED_MODE
+        or any(not token or token.startswith("-") for token in argv[1:])
+        or not all(re.fullmatch("[0-9a-f]{64}", pin) for pin in argv[2:4])
+    ):
+        return 2
+    source, run_id, file_hash, target = argv[1:]
+    try:
+        dest = _retained_destination(Path(target))
+        lap = Path(source)
+        if _invalid_retained_name(lap):
+            # Never resolve or open a rejected input. Also protect the backing
+            # filename of an alternate stream or a trailing-dot/space alias.
+            leaf = lap.name.partition(":")[0].rstrip(" .")
+            if leaf.casefold() == dest.name.casefold():
+                # Different spellings can identify the same directory. Neither
+                # leaf needs to exist. Lookup errors take the exit 3 path below.
+                parent = lap.parent
+                if not parent.is_dir() or parent.samefile(dest.parent) is not False:
+                    return 3
+            report = _empty_lap_report(run_id, file_hash)
+            report["failure"] = "input_name"
+        else:
+            if lap.resolve(strict=False) == dest:
+                return 3
+            report = _retained_lap_report(lap, run_id, file_hash)
+        _publish_lap_report(dest, report)
+    except Exception:
+        # Never fall through to desktop logging, dialog or self-test writers.
+        return 3
+    return 0 if report["status"] == "passed" else 1
+
+
 def main() -> int:
     for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[variable] = "1"
-    parser = argparse.ArgumentParser(description="LapSim portable desktop simulator")
+    argv = sys.argv[1:]
+    if any(token.partition("=")[0] == _RETAINED_MODE for token in argv):
+        return _retained_lap_main(argv)
+    parser = argparse.ArgumentParser(
+        description="LapSim portable desktop simulator",
+        epilog=(
+            "Separate numerical mode: --replay-retained-lap LAP.json RUN_ID "
+            "FILE_SHA256 NEW_REPORT.json (two full lowercase hexadecimal IDs)"
+        ),
+    )
     parser.add_argument("--flow-map", action="store_true", help="Open the offline simulator map")
     parser.add_argument("--self-test", type=Path, metavar="REPORT.json", help="Check GUI, assets, simulation, save and replay")
     parser.add_argument("--self-test-native-record", type=Path, metavar="RECORD.json", help="With --self-test, also check a supplied saved native record without physics")

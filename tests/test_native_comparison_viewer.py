@@ -91,6 +91,361 @@ def open_pair(root, viewer, path, kind):
     assert viewer.comparison_report is not None
 
 
+def _replace_reader_thread(patch, factory):
+    from types import SimpleNamespace
+
+    from lapsim.ui import native_record_viewer as module
+
+    # Limit injection to this viewer module, after its locks are constructed.
+    patch.setattr(module, "threading", SimpleNamespace(Thread=factory))
+
+
+def _primary_sample(window):
+    text = next(w for w in window.winfo_children() if isinstance(w, tk.Text))
+    assert text.cget("state") == "disabled"
+    return json.loads(text.get("1.0", "end"))["selected_sample"]
+
+
+@pytest.mark.parametrize(
+    "operation,failure",
+    [
+        pytest.param("primary", "construct", id="primary-construct"),
+        pytest.param("primary", "start", id="primary-start"),
+        pytest.param("comparison", "construct", id="comparison-construct"),
+        pytest.param("comparison", "start", id="comparison-start"),
+    ],
+)
+def test_reader_startup_recovers(root, saved, monkeypatch, operation, failure):
+    from lapsim.ui import native_record_viewer as module
+
+    def inputs():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in saved.values()}
+
+    attempts = []
+    windows_at_creation = []
+    reads = []
+    reader = module.read_study_record
+
+    def observe_read(path):
+        reads.append(path)
+        return reader(path)
+
+    class BrokenThread(threading.Thread):
+        def __init__(self, **kwargs):
+            attempts.append("construct")
+            exists = tuple(bool(w.winfo_exists()) for w in snapshots)
+            windows_at_creation.append((threading.get_ident(), exists))
+            if failure == "construct":
+                raise RuntimeError("private detail\n" + "x" * 1000)
+            super().__init__(**kwargs)
+
+        def start(self):
+            attempts.append("start")
+            raise RuntimeError("private detail\n" + "x" * 1000)
+
+    before = inputs()
+    viewer = viewer_with_left(root, saved)
+    try:
+        open_pair(root, viewer, saved["plant"], "plant-step")
+        viewer.select(0)
+        first = viewer.inspect()
+        manual = viewer.inspect()
+        viewer.select(2)
+        left, summary, selected = viewer.record, viewer.summary, viewer.selected_sample
+        snapshots = (first, viewer.inspect())
+        samples = (left["payload"]["samples"][0], selected)
+        assert tuple(map(_primary_sample, snapshots)) == samples
+        assert viewer._primary_details == {*snapshots, manual}
+        root.update_idletasks()
+        manual.destroy()
+        assert not manual.winfo_exists() and viewer._primary_details == set(snapshots)
+        details = viewer.inspect_comparison()
+        caller = threading.get_ident()
+        notifications = []
+        accept = viewer._accept_result
+
+        def track_result(*args):
+            notifications.append(threading.get_ident())
+            accept(*args)
+
+        monkeypatch.setattr(viewer, "_accept_result", track_result)
+        primary = operation == "primary"
+        request = viewer.load_path if primary else viewer.compare_path
+        path = saved["logging" if primary else "plant"]
+        monkeypatch.setattr(module, "read_study_record", observe_read)
+        with monkeypatch.context() as fault:
+            _replace_reader_thread(fault, BrokenThread)
+            assert request(path) is False
+
+        # The caller must recover immediately, without a worker or a poll.
+        assert not viewer.busy and viewer.active_job is viewer.worker is None
+        assert viewer.results.empty() and not reads
+        expected = ["construct"] if failure == "construct" else ["construct", "start"]
+        assert attempts == expected and notifications == [caller]
+        assert windows_at_creation == [(caller, (not primary, not primary))]
+        assert viewer.open_button.cget("state") == "normal"
+        assert viewer.comparison_report is viewer.comparison_json is None
+        assert viewer.comparison_details_window is None and not details.winfo_exists()
+        if primary:
+            assert not viewer._primary_details
+            assert not any(w.winfo_exists() for w in snapshots)
+            error = viewer.status.get()
+            assert error.startswith("Open failed: ")
+            assert viewer.record is viewer.summary is viewer.selected_sample is None
+            assert viewer.comparison_window is None and viewer.index.get() == 0
+            assert viewer.sample_label.get() == "No sample"
+            assert viewer.clocks.get() == viewer.values.get() == ""
+            assert viewer.wheel_values.get() == ""
+            assert left["content_id"][:12] not in viewer.identity.get()
+            for axis in (
+                viewer.path_axes,
+                viewer.height_axes,
+                viewer.spring_axes,
+                viewer.force_axes,
+            ):
+                assert not axis.lines
+            for widget in (
+                viewer.details_button,
+                viewer.compare_button,
+                viewer.previous_button,
+                viewer.next_button,
+                viewer.slider,
+            ):
+                assert widget.cget("state") == "disabled"
+            retry = viewer.open_button
+        else:
+            assert viewer._primary_details == set(snapshots)
+            assert tuple(map(_primary_sample, snapshots)) == samples
+            error = viewer.comparison_text.get("1.0", "end")
+            assert error.startswith("Comparison failed: ")
+            assert viewer.record is left and viewer.summary is summary
+            assert viewer.selected_sample is selected and viewer.index.get() == 2
+            assert viewer.comparison_right.get() == "Right: record was not opened"
+            assert viewer.comparison_details_button.cget("state") == "disabled"
+            assert viewer.compare_button.cget("state") == "normal"
+            retry = viewer.comparison_choose_button
+        action = "create" if failure == "construct" else "start"
+        assert f"Could not {action} the file reader" in error
+        assert len(error) < 180 and "private detail" not in error
+        assert retry.cget("state") == "normal"
+        root.update()
+        assert not reads and viewer.active_job is None
+        monkeypatch.setattr(
+            "tkinter.filedialog.askopenfilename", lambda **kw: str(path)
+        )
+        retry.invoke()
+        assert viewer.busy
+        wait(root, lambda: not viewer.busy)
+        assert reads == [path] and viewer.active_job is None
+        if primary:
+            assert viewer.record == json.loads(path.read_bytes())
+            assert viewer.record["content_id"] != left["content_id"]
+            assert viewer.selected_sample is viewer.record["payload"]["samples"][0]
+            viewer.select(2)
+            replacement = viewer.inspect()
+            assert viewer._primary_details == {replacement}
+            assert viewer.record["content_id"][:12] in replacement.title()
+            assert _primary_sample(replacement) == viewer.selected_sample != selected
+            assert viewer.slider.cget("state") == "normal"
+            assert viewer.compare_button.cget("state") == "normal"
+        else:
+            assert viewer.record is left and viewer.selected_sample is selected
+            assert viewer._primary_details == set(snapshots)
+            assert tuple(map(_primary_sample, snapshots)) == samples
+            assert viewer.comparison_report["status"] == "compared"
+            assert viewer.comparison_report["comparison_kind"] == "plant-step"
+            assert viewer.comparison_details_button.cget("state") == "normal"
+        assert notifications == [caller, caller] and inputs() == before
+    finally:
+        viewer.close()
+
+
+def test_cancelled_reader_cannot_publish_during_retry(root, saved, monkeypatch):
+    from lapsim.ui import native_record_viewer as module
+
+    delayed, reads = [], []
+    reader = module.read_study_record
+
+    def observe_read(path):
+        reads.append(path)
+        return reader(path)
+
+    class DelayedThread(threading.Thread):
+        def start(self):
+            delayed.append(self.run)
+            raise RuntimeError("no confirmed launch")
+
+    viewer = NativeRecordViewer(root)
+    try:
+        monkeypatch.setattr(module, "read_study_record", observe_read)
+        with monkeypatch.context() as fault:
+            _replace_reader_thread(fault, DelayedThread)
+            assert viewer.load_path(saved["plant"]) is False
+        stale = viewer.generation
+        assert viewer.load_path(saved["left"])
+        owner = viewer.active_job
+        delayed.pop()()
+        viewer._accept_result(stale, "record", None, "late result")
+        assert viewer.busy and viewer.active_job == owner != stale
+        assert viewer.load_path(saved["plant"]) is False
+        wait(root, lambda: not viewer.busy)
+        assert reads == [saved["left"]] and viewer.results.empty()
+        assert viewer.record == json.loads(saved["left"].read_bytes())
+    finally:
+        viewer.close()
+
+
+def test_dispatched_comparison_keeps_owner_on_start_error(root, saved, monkeypatch):
+    release = threading.Event()
+
+    class DispatchedThread(threading.Thread):
+        def run(self):
+            if release.wait(3):
+                super().run()
+
+        def start(self):
+            super().start()
+            raise RuntimeError("already dispatched")
+
+    viewer = viewer_with_left(root, saved)
+    try:
+        choose_kind(viewer, "plant-step")
+        with monkeypatch.context() as fault:
+            _replace_reader_thread(fault, DispatchedThread)
+            assert viewer.compare_path(saved["plant"]) is True
+        owner = viewer.active_job
+        assert viewer.busy and owner is not None and viewer.worker.is_alive()
+        assert viewer.load_path(saved["left"]) is False
+        assert viewer.compare_path(saved["logging"]) is False
+        assert viewer.active_job == owner
+        release.set()
+        wait(root, lambda: not viewer.busy)
+        assert viewer.active_job is None and viewer.results.empty()
+        assert viewer.comparison_report["comparison_kind"] == "plant-step"
+        assert viewer.comparison_choose_button.cget("state") == "normal"
+    finally:
+        release.set()
+        viewer.close()
+
+
+@pytest.mark.parametrize("replacement", ("missing", "valid"))
+def test_primary_details_retire_before_async_result(root, saved, tmp_path, replacement):
+    viewer = viewer_with_left(root, saved)
+    try:
+        old = viewer.inspect()
+        missing = tmp_path / "missing.json"
+        path = missing if replacement == "missing" else saved["logging"]
+        assert viewer.load_path(path)
+        assert viewer.busy and viewer.record is None
+        assert not old.winfo_exists() and not viewer._primary_details
+        wait(root, lambda: not viewer.busy)
+        assert viewer.active_job is None and viewer.results.empty()
+        assert not old.winfo_exists() and not viewer._primary_details
+        if replacement == "missing":
+            assert viewer.status.get().startswith("Open failed: ")
+            assert viewer.record is None and viewer.inspect() is None
+        else:
+            expected = json.loads(path.read_bytes())
+            assert viewer.record == expected
+            sample = expected["payload"]["samples"][0]
+            assert _primary_sample(viewer.inspect()) == sample
+    finally:
+        viewer.close()
+
+
+def test_primary_details_survive_cancel_until_disposal(root, saved, monkeypatch):
+    viewer = viewer_with_left(root, saved)
+    try:
+        viewer.close_comparison()
+        old = viewer.inspect()
+        # A descendant's Destroy event also reaches the toplevel binding.
+        child = tk.Label(old)
+        child.pack()
+        root.update_idletasks()
+        child.destroy()
+        assert viewer._primary_details == {old}
+        generation = viewer.generation
+        picked = []
+
+        def cancel(**kwargs):
+            picked.append(kwargs["parent"])
+            return ""
+
+        monkeypatch.setattr("tkinter.filedialog.askopenfilename", cancel)
+        viewer.open_button.invoke()
+        assert picked == [viewer.window] and viewer.generation == generation
+        assert viewer._primary_details == {old} and old.winfo_exists()
+        assert _primary_sample(old) == viewer.selected_sample
+        viewer.close()
+        assert viewer.closed and not viewer._primary_details and not old.winfo_exists()
+    finally:
+        viewer.close()
+
+
+def test_published_comparison_keeps_owner_until_poll(root, saved, monkeypatch):
+    from lapsim.ui import native_record_viewer as module
+
+    reads, publications, completions, before_raise = [], [], [], []
+    reader = module.read_study_record
+
+    class PublishedThread(threading.Thread):
+        def start(self):
+            # Synchronous target, no thread identifier, no intervening Tk poll.
+            self.run()
+            before_raise.append((self.ident, viewer.results.qsize(), len(completions)))
+            raise RuntimeError("raised after publication")
+
+    viewer = viewer_with_left(root, saved)
+    try:
+        choose_kind(viewer, "plant-step")
+        old = viewer.inspect()
+        publish, accept = viewer._publish, viewer._accept_result
+
+        def observe_read(path):
+            reads.append(path)
+            return reader(path)
+
+        def observe_publish(*result):
+            publications.append(result)
+            publish(*result)
+
+        def observe_accept(*result):
+            owner = viewer.active_job
+            accept(*result)
+            completions.append((owner, result, viewer.active_job))
+
+        monkeypatch.setattr(module, "read_study_record", observe_read)
+        monkeypatch.setattr(viewer, "_publish", observe_publish)
+        monkeypatch.setattr(viewer, "_accept_result", observe_accept)
+        with monkeypatch.context() as fault:
+            _replace_reader_thread(fault, PublishedThread)
+            assert viewer.compare_path(saved["plant"]) is True
+
+        owner = viewer.active_job
+        assert before_raise == [(None, 1, 0)] and reads == [saved["plant"]]
+        assert isinstance(viewer.worker, PublishedThread)
+        assert viewer.worker.ident is None
+        assert viewer.busy and owner is not None and owner == viewer.generation
+        assert len(publications) == 1 and not completions
+        generation, kind, value, error = publications[0]
+        assert (generation, kind, error) == (owner, "comparison", None)
+        assert value[0]["status"] == "compared" and viewer.comparison_report is None
+        assert viewer.load_path(saved["logging"]) is False
+        assert viewer.compare_path(saved["plant"]) is False
+        assert viewer.active_job == owner and viewer.busy
+        assert viewer.results.qsize() == 1
+        assert viewer._primary_details == {old} and old.winfo_exists()
+        wait(root, lambda: not viewer.busy)
+        assert reads == [saved["plant"]] and len(publications) == 1
+        assert completions == [(owner, publications[0], None)]
+        assert viewer.active_job is None and viewer.results.empty()
+        assert viewer.comparison_report is value[0]
+        assert viewer.comparison_choose_button.cget("state") == "normal"
+        assert _primary_sample(old) == viewer.selected_sample
+    finally:
+        viewer.close()
+
+
 def test_explicit_kind_required_and_second_picker_cancel_is_unchanged(
     root, saved, monkeypatch
 ):

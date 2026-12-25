@@ -88,6 +88,55 @@ def test_snapshot_rejects_changed_or_missing_reviewed_replay(tmp_path, monkeypat
         builder.stage_assets()
 
 
+# Independent oracle for desktop.self_test with no native record supplied.
+PORTABLE_CHECKS = (
+    "tkagg_canvas",
+    "desktop_widgets",
+    "four_wheel_lab_widgets",
+    "native_record_viewer_widgets",
+    "basic_bicycle_default",
+    "basic_bicycle_ui_run",
+    "control_study_ui_run",
+    "component_study_ui_run",
+    "component_study_saved_replay",
+    "component_geometry_recomputes_mass_inertia",
+    "component_invalid_input_clears_result",
+    "imported_course_grid",
+    "catalog_course_grid",
+    "fused_course_grid",
+    "bundled_course",
+    "bundled_course_provenance",
+    "offline_map",
+    "offline_source_links",
+    "synthetic_lap",
+    "record_round_trip",
+    "recorded_control_replay",
+    "basic_bicycle_record_replay",
+    "control_study_record_replay",
+)
+
+
+def _passing_portable_report():
+    return {
+        "status": "passed",
+        "frozen": True,
+        "checks": dict.fromkeys(PORTABLE_CHECKS, True),
+        "course_cells": 1978,  # The bundled course has 1,979 points, including the endpoint.
+        "native_record_viewer": {
+            "empty_viewer_widgets": True,
+            "saved_record": {"status": "not_requested"},
+        },
+        "recipient_grid": {"status": "passed"},
+        "recipient_catalog_grid": {"status": "passed"},
+        "recipient_fused_grid": {"status": "passed"},
+        "replay": {"model_agreement": True, "replay_completed": True, "mismatch_reasons": []},
+    }
+
+
+def _report_bytes(report):
+    return (json.dumps(report, indent=2) + "\n").encode("utf-8")
+
+
 @pytest.fixture
 def archive_build(tmp_path, monkeypatch):
     """Run real archive assembly; no PyInstaller, pytest child or EXE is launched."""
@@ -141,6 +190,8 @@ def archive_build(tmp_path, monkeypatch):
         report_paths=[],
         fresh_reports=[],
         portable_commands=[],
+        portable_bytes=_report_bytes(_passing_portable_report()),
+        portable_exit=0,
     )
 
     def stage_assets(*args, **kwargs):
@@ -197,10 +248,19 @@ def archive_build(tmp_path, monkeypatch):
         state.portable_commands.append([str(arg) for arg in argv])
         assert len(argv) == 3 and argv[1] == "--self-test"
         assert Path(argv[0]).read_bytes() == b"stub executable; never executed"
-        Path(argv[2]).write_text(
-            json.dumps({"status": "passed", "frozen": True}), encoding="utf-8"
-        )
-        return SimpleNamespace(returncode=0)
+        sandbox = kwargs["cwd"]
+        assert Path(argv[0]) == sandbox / "LapSim.exe"
+        assert Path(argv[2]) == sandbox / "portable-self-test.json"
+        assert not Path(argv[2]).exists()
+        assert kwargs["shell"] is False and kwargs["timeout"] == 180
+        system = Path(kwargs["env"].get("SystemRoot", "C:/Windows"))
+        assert kwargs["env"]["PATH"] == str(system / "System32")
+        assert kwargs["env"]["LOCALAPPDATA"] == str(sandbox / "user-data")
+        assert kwargs["env"]["LAPSIM_DATA_BUNDLE"] == str(sandbox / "no-external-evidence")
+        assert not {"PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY"}.intersection(kwargs["env"])
+        if state.portable_bytes is not None:
+            Path(argv[2]).write_bytes(state.portable_bytes)
+        return SimpleNamespace(returncode=state.portable_exit)
 
     monkeypatch.setattr(builder, "ROOT", root)
     monkeypatch.setattr(builder, "stage_assets", stage_assets)
@@ -247,10 +307,8 @@ def read_build_verification(build, *, status):
         )
         assert receipt["packaged_source"] == build.identity
         assert json.loads(archive.read("build-info.json")) == build.identity
-        assert json.loads(archive.read("portable-self-test.json")) == {
-            "status": "passed",
-            "frozen": True,
-        }
+        assert archive.read("portable-self-test.json") == build.portable_bytes
+        assert json.loads(build.portable_bytes) == _passing_portable_report()
         checksums = json.loads(archive.read("checksums.json"))
         assert checksums["LapSim.exe"] == sha256(archive.read("LapSim.exe")).hexdigest()
         expected = {"verification/build-verification.json"}
@@ -292,6 +350,221 @@ def read_build_verification(build, *, status):
             name for name in archive.namelist() if name.startswith("verification/")
         } == expected
     return receipt
+
+
+def _reject_portable(build, *, skip):
+    with pytest.raises(RuntimeError, match="Portable self-test") as caught:
+        build.invoke(skip=skip)
+    expected = [] if skip else ["full tests"]
+    assert build.calls == [*expected, "inventory generation", "stage assets", "PyInstaller"]
+    assert len(build.portable_commands) == 1
+    assert (build.output / "portable-self-test.json").read_bytes() == build.portable_bytes
+    assert not (build.output / "checksums.json").exists()
+    assert not (build.output / "LapSim-Windows-x64.zip").exists()
+    invocation, = build.output.glob("verification-*/full-suite-invocation.json")
+    local = json.loads(invocation.read_bytes())
+    assert local["status"] == ("skipped" if skip else "passed")
+    assert not (invocation.parent / "build-verification.json").exists()
+    if skip:
+        assert not build.test_commands and local["report_sha256"] is None
+    else:
+        assert build.report_paths == [invocation.parent / "test-results.xml"]
+        assert build.report_paths[0].read_bytes() == build.fresh_reports[0]
+        assert local["report_sha256"] == sha256(build.fresh_reports[0]).hexdigest()
+    assert_build_inputs_preserved(build)
+    return caught.value
+
+
+@pytest.mark.parametrize("name", PORTABLE_CHECKS)
+def test_portable_rejects_substituted_check(archive_build, name):
+    report = _passing_portable_report()
+    assert len(report["checks"]) == 23
+    del report["checks"][name]
+    report["checks"]["replacement"] = True
+    archive_build.portable_bytes = _report_bytes(report)
+    _reject_portable(archive_build, skip=True)
+
+
+_OMIT = object()
+
+
+@pytest.mark.parametrize("skip", [False, True], ids=["full", "skip"])
+@pytest.mark.parametrize(
+    "cells",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(_OMIT, id="missing"),
+        pytest.param(-1, id="negative"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+        pytest.param(1.0, id="float"),
+        pytest.param("1978", id="string"),
+        pytest.param(None, id="null"),
+        pytest.param([], id="list"),
+        pytest.param({}, id="object"),
+    ],
+)
+def test_portable_rejects_invalid_course_cells(archive_build, cells, skip):
+    build = archive_build
+    original = build.portable_bytes
+    build.builder._validate_portable_report(original)
+    report = json.loads(original)
+    assert report["checks"]["bundled_course"] is True
+    if cells is _OMIT:
+        del report["course_cells"]
+    else:
+        report["course_cells"] = cells
+    build.portable_bytes = _report_bytes(report)
+    if type(cells) is int and cells == 0:
+        # Only the count changes. Keep the pass flag and the other checks intact.
+        field = b'"course_cells": 1978'
+        assert original.count(field) == 1
+        assert build.portable_bytes == original.replace(field, b'"course_cells": 0')
+
+    error = _reject_portable(build, skip=skip)
+    assert isinstance(error.__cause__, ValueError)
+    assert str(error.__cause__) == "course_cells must be a positive integer"
+
+
+def test_portable_accepts_one_course_cell(archive_build):
+    report = _passing_portable_report()
+    report["course_cells"] = 1
+    archive_build.builder._validate_portable_report(_report_bytes(report))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        pytest.param("status", _OMIT, id="missing-status"),
+        pytest.param("status", "failed", id="failed-status"),
+        pytest.param("error", "worker failed", id="error-with-pass"),
+        pytest.param("frozen", _OMIT, id="no-frozen"),
+        pytest.param("frozen", False, id="false-frozen"),
+        pytest.param("frozen", "false", id="string-frozen"),
+        pytest.param("frozen", 1, id="numeric-frozen"),
+        pytest.param("checks", _OMIT, id="no-checks"),
+        pytest.param("checks", {}, id="empty-checks"),
+        pytest.param("checks", list(PORTABLE_CHECKS), id="list-checks"),
+        pytest.param("checks.recorded_control_replay", False, id="false-check"),
+        pytest.param("checks.desktop_widgets", 1, id="number-check"),
+        pytest.param("checks.synthetic_lap", "true", id="string-check"),
+        pytest.param("checks.record_round_trip", None, id="null-check"),
+        pytest.param("checks.future_check", False, id="extra-failed"),
+        pytest.param("checks.future_check", "true", id="extra-mistyped"),
+        pytest.param("checks.native_saved_record_workflow", False, id="native-failed"),
+        pytest.param("checks.native_saved_record_workflow", True, id="unrequested-native"),
+        pytest.param("native_record_viewer.saved_record.status", "passed", id="native-summary"),
+        pytest.param("replay.model_agreement", False, id="replay-summary"),
+        pytest.param("recipient_catalog_grid.status", "failed", id="grid-summary"),
+    ],
+)
+def test_portable_rejects_invalid_evidence(archive_build, field, value):
+    report = _passing_portable_report()
+    parent = report
+    *parts, key = field.split(".")
+    for part in parts:
+        parent = parent[part]
+    if value is _OMIT:
+        del parent[key]
+    else:
+        parent[key] = value
+    archive_build.portable_bytes = _report_bytes(report)
+    _reject_portable(archive_build, skip=False)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["minimal", "array", "malformed", "utf8", "duplicate", "duplicate-check", "nan", "exit"],
+)
+def test_portable_rejects_raw_or_failed_report(archive_build, case):
+    b = archive_build
+    good = b.portable_bytes
+    cases = {
+        "minimal": b'{"status":"passed","frozen":true}',
+        "array": b"[]",
+        "malformed": good[:-2],
+        "utf8": b"\xff",
+        "duplicate": b'{"frozen":false,' + good[1:],
+        "duplicate-check": good.replace(
+            b'"synthetic_lap": true', b'"synthetic_lap": false, "synthetic_lap": true'
+        ),
+        "nan": b'{"unused":NaN,' + good[1:],
+        "exit": good,
+    }
+    b.portable_bytes = cases[case]
+    b.portable_exit = 7 if case == "exit" else 0
+    _reject_portable(b, skip=True)
+
+
+@pytest.mark.parametrize("skip", [False, True], ids=["full", "skip"])
+def test_missing_portable_report_cannot_reuse_output(archive_build, skip):
+    b = archive_build
+    assert b.invoke(skip=False) == 0
+    protected = [
+        b.output / "portable-self-test.json", b.output / "checksums.json",
+        b.output / "LapSim-Windows-x64.zip", b.report_paths[0],
+        b.report_paths[0].parent / "build-verification.json",
+    ]
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in protected}
+    b.portable_bytes = None
+    with pytest.raises(RuntimeError, match="Portable self-test"):
+        b.invoke(skip=skip)
+    assert len(b.portable_commands) == 2
+    assert b.portable_commands[0][2] != b.portable_commands[1][2]
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in protected} == before
+    assert_build_inputs_preserved(b)
+
+
+def test_portable_rejects_substituted_diagnostic(archive_build, monkeypatch):
+    build = archive_build
+    diagnostic = build.output / "portable-self-test.json"
+
+    def replace_report(source, destination):
+        if destination == diagnostic:
+            # Even a different passing document cannot attest to this launch.
+            destination.write_bytes(build.portable_bytes + b"\n")
+            return destination
+        return shutil.copy2(source, destination)
+
+    monkeypatch.setattr(build.builder, "shutil", SimpleNamespace(copy2=replace_report))
+    with pytest.raises(RuntimeError, match="Portable self-test"):
+        build.invoke(skip=False)
+    assert diagnostic.read_bytes() == build.portable_bytes + b"\n"
+    assert not (build.output / "checksums.json").exists()
+    assert not (build.output / "LapSim-Windows-x64.zip").exists()
+    assert_build_inputs_preserved(build)
+
+
+def test_portable_output_cannot_overwrite_linked_evidence(archive_build):
+    build = archive_build
+    diagnostic = build.output / "portable-self-test.json"
+    prior = build.root / "work/test-results.xml"
+    try:
+        os.link(prior, diagnostic)
+    except OSError as exc:
+        pytest.skip(f"Hard links unavailable on the test volume: {exc}")
+    with pytest.raises(RuntimeError, match="Portable self-test"):
+        build.invoke(skip=True)
+    assert diagnostic.read_bytes() == build.originals[prior][0]
+    assert not (build.output / "checksums.json").exists()
+    assert not (build.output / "LapSim-Windows-x64.zip").exists()
+    assert_build_inputs_preserved(build)
+
+
+def test_portable_zip_uses_verified_bytes(archive_build, monkeypatch):
+    b = archive_build
+    diagnostic = b.output / "portable-self-test.json"
+
+    def switch_local_copy(*args, **kwargs):
+        assert diagnostic.read_bytes() == b.portable_bytes
+        diagnostic.write_bytes(b'{"status":"failed"}')
+        return ZipFile(*args, **kwargs)
+
+    monkeypatch.setattr(b.builder, "ZipFile", switch_local_copy)
+    assert b.invoke(skip=False) == 0
+    read_build_verification(b, status="passed")
+    assert diagnostic.read_bytes() != b.portable_bytes
+    assert_build_inputs_preserved(b)
 
 
 def test_skip_tests_zip_excludes_ambient_and_prior_output_evidence(archive_build):

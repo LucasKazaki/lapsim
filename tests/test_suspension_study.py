@@ -188,6 +188,67 @@ def test_integer_clock_and_prior_interval_command_are_recorded():
     assert result["execution"]["controller_calls"] == 110
 
 
+@pytest.mark.parametrize("scenario_id", ("drive", "steer", "settle"))
+@pytest.mark.parametrize(
+    "step_s,onset_tick,period_ticks,steps",
+    [(0.0006, 10_000, 20, 10_200), (0.001, 6_000, 12, 6_120)],
+    ids=("600us", "1000us"),
+)
+def test_coincident_settling_command(scenario_id, step_s, onset_tick, period_ticks, steps):
+    plant = ClockPlant()
+    scenario = SuspensionScenario(
+        scenario_id=scenario_id, settle_s=6.0, maneuver_s=0.120, plant_step_s=step_s,
+        controller_period_s=0.012, logging_period_s=0.012, settle_braking=0.2,
+    )
+    result = run_study(scenario, plant_factory=lambda: plant)
+    events, samples = result["payload"]["commands"], result["payload"]["samples"]
+    execution = result["execution"]
+    assert plant.closed and plant.steps == execution["plant_steps"] == steps
+    assert len(events) == len(plant.commands) == execution["controller_calls"] == 510
+    assert len(samples) == execution["logging_samples"] == 511
+    assert plant.observations.count(onset_tick) == 1
+
+    brake = AxleCommand(braking=0.2)
+    onset = brake if scenario_id == "settle" else AxleCommand()
+    assert events[499]["request"] == samples[500]["command"] == asdict(brake)
+    assert samples[500]["time_s"] == pytest.approx(6.0, rel=0, abs=1e-9)
+    assert events[500]["time_s"] == onset_tick * step_s
+    assert plant.commands[500] == (samples[500]["time_s"], onset)
+    assert events[500]["request"] == samples[501]["command"] == asdict(onset)
+    assert samples[501]["time_s"] == pytest.approx(6.012, rel=0, abs=1e-9)
+    assert events[501]["time_s"] == (onset_tick + period_ticks) * step_s
+    if scenario_id == "settle":
+        assert all(event["request"] == asdict(brake) for event in events)
+    else:
+        ramp = (events[501]["time_s"] - 6.0) / 0.5
+        assert events[501]["request"] == asdict(AxleCommand(
+            driveshaft_torque_nm=40.0 * ramp,
+            steering=0.06 * ramp if scenario_id == "steer" else 0.0,
+        ))
+
+
+def test_noncoincident_settling_tick_preserves_held_brake_and_ramp():
+    plant = ClockPlant()
+    scenario = SuspensionScenario(
+        scenario_id="drive", settle_s=6.003, maneuver_s=0.101, plant_step_s=0.0005,
+        controller_period_s=0.010, logging_period_s=0.025,
+    )
+    result = run_study(scenario, plant_factory=lambda: plant)
+    events, samples = result["payload"]["commands"], result["payload"]["samples"]
+    assert plant.closed and plant.steps == 12_208
+    assert len(events) == len(plant.commands) == 611 and len(samples) == 247
+    assert samples[241]["time_s"] == pytest.approx(6.003, rel=0, abs=1e-9)
+    brake = asdict(AxleCommand(braking=0.2))
+    assert samples[241]["command"] == brake
+    assert all(event["request"] == brake for event in events[:601])
+    assert events[600]["time_s"] == 12_000 * 0.0005
+    assert events[601]["time_s"] == 12_020 * 0.0005
+    first = events[601]["request"]
+    assert first == asdict(plant.commands[601][1])
+    assert first["braking"] == first["steering"] == 0.0
+    assert first["driveshaft_torque_nm"] == pytest.approx(0.56, rel=0, abs=1e-12)
+
+
 def test_observation_rate_does_not_change_clock_or_command_calls():
     scenario = SuspensionScenario(settle_s=1.0, maneuver_s=0.1)
     plants = [ClockPlant(), ClockPlant()]
@@ -511,3 +572,206 @@ def test_wrong_scenario_type_does_not_initialize_backend():
 def test_replay_numeric_comparison_reports_huge_integer_cleanly():
     with pytest.raises(ValueError, match="Replay differs"):
         _compare(10**1000, 1.0)
+
+
+_SETTLING_CHANNELS = (
+    ("settle_max_vertical_force_relative_error", "force_relative_limit"),
+    ("settle_max_left_right_load_relative_difference", "left_right_relative_limit"),
+    ("settle_max_vertical_speed_mps", "vertical_speed_limit_mps"),
+)
+
+
+def _settling_control(speed=0.01, *, load_peaks=False):
+    class HiddenPeakClock(ClockPlant):
+        def observe(self):
+            sample = super().observe()
+            if self.steps == 751:
+                sample = replace(sample, velocity_mps=(1.0, 0.0, speed))
+            if not load_peaks:
+                return sample
+            # At tick 751, 0.75 / 75 total and 0.375 / 37.5 per axle both give 0.01.
+            left = 19.125 if self.steps == 751 else 18.75
+            loads = ((0.0, 0.0, left), (0.0, 0.0, 18.75)) * 2
+            return replace(
+                sample, mass_kg=75.0 / 9.81, wheel_force_world_n=loads,
+                applied_wheel_force_world_n=loads,
+            )
+
+    scenario = SuspensionScenario(
+        settle_s=1.0, maneuver_s=0.1, plant_step_s=0.001, logging_period_s=0.02,
+    )
+    record = run_study(scenario, plant_factory=HiddenPeakClock)
+    payload = record["payload"]
+    metrics = payload["metrics"]
+    assert metrics["settle_acceptance"]["passed"] is True
+    assert metrics["settle_samples"] == 501
+    assert metrics["settle_max_vertical_speed_mps"] == speed
+    assert all(s["velocity_mps"][2] == 0.0 for s in payload["samples"])
+    if load_peaks:
+        assert all(metrics[key] == 0.01 for key, _ in _SETTLING_CHANNELS)
+        baseline = ((0.0, 0.0, 18.75),) * 4
+        assert all(s["applied_wheel_force_world_n"] == baseline for s in payload["samples"])
+    return record, HiddenPeakClock
+
+
+def _refuse_settling_replay(record, reason, monkeypatch, tmp_path, capsys):
+    from lapsim.experiments import suspension_study as study
+
+    before = record["content_id"], record["receipt_id"]
+    _reseal(record)
+    assert record["content_id"] != before[0] and record["receipt_id"] != before[1]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid settling claim reached replay or export")
+
+    monkeypatch.setattr(study, "run_study", forbidden)
+    monkeypatch.setattr(study, "write_text_atomic", forbidden)
+    raw = study._canonical_json(record).encode("utf-8")
+    inspection = study.inspect_study_record(record)
+    assert inspection["checks"]["fresh_native_replay"] == "not run"
+    assert inspection["stored_metrics_claims"] == record["payload"]["metrics"]
+    with pytest.raises(ValueError) as error:
+        replay_study(record)
+    assert reason in str(error.value)
+    assert study._canonical_json(record).encode("utf-8") == raw
+
+    source = tmp_path / "saved.json"
+    output = tmp_path / "prior.json"
+    source.write_bytes(raw)
+    output.write_bytes(b"prior")
+    assert study.main(["--replay", str(source), "--output", str(output)]) == 1
+    captured = capsys.readouterr()
+    assert reason in captured.err and captured.out == ""
+    assert source.read_bytes() == raw and output.read_bytes() == b"prior"
+
+
+@pytest.mark.parametrize("maximum,limit", _SETTLING_CHANNELS, ids=("force", "balance", "speed"))
+@pytest.mark.parametrize("case", ("overshoot", "negative", "limit-up", "limit-down"))
+def test_resealed_settling_channel_refused_before_replay(
+    maximum, limit, case, monkeypatch, tmp_path, capsys,
+):
+    from math import inf, nextafter
+
+    if case == "overshoot":
+        record, _ = _settling_control(load_peaks=limit != "vertical_speed_limit_mps")
+    else:
+        record, _ = _settling_control(0.0 if case == "negative" else 0.0095)
+    metrics = record["payload"]["metrics"]
+    if case in ("limit-up", "limit-down"):
+        target, key = metrics["settle_acceptance"], limit
+        value = nextafter(0.01, inf if case == "limit-up" else 0.0)
+    else:
+        target, key = metrics, maximum
+        value = nextafter(0.01, inf) if case == "overshoot" else -1e-12
+    assert target[key] == (0.0 if case == "negative" else 0.01)
+    _compare(target[key], value)  # Ordinary replay tolerance alone admits this edit.
+    target[key] = value
+    _refuse_settling_replay(record, key, monkeypatch, tmp_path, capsys)
+
+
+def test_resealed_false_settling_pass_refused_before_replay(monkeypatch, tmp_path, capsys):
+    record, _ = _settling_control()
+    record["payload"]["metrics"]["settle_acceptance"]["passed"] = False
+    _refuse_settling_replay(record, "passed=true", monkeypatch, tmp_path, capsys)
+
+
+def test_settling_replay_keeps_integrity_and_source_precedence(monkeypatch):
+    from lapsim.experiments import suspension_study as study
+
+    record, _ = _settling_control()
+    monkeypatch.setattr(study, "run_study", lambda *a, **kw: pytest.fail("unexpected run"))
+    record["payload"]["metrics"]["settle_max_vertical_speed_mps"] = 0.010000000000000002
+    with pytest.raises(ValueError, match="receipt hash"):
+        replay_study(record)
+    record["payload"]["source"]["files_sha256"]["suspension_study.py"] = "0" * 64
+    _reseal(record)
+    with pytest.raises(ValueError, match="Study implementation changed"):
+        replay_study(record)
+
+
+@pytest.mark.parametrize(
+    "speed,load_peaks", [(0.01, True), (0.01, False), (0.0095, False)],
+    ids=("all-limits", "speed-limit", "hidden-speed"),
+)
+def test_valid_settling_claim_reaches_fresh_clock_replay(speed, load_peaks, monkeypatch):
+    from lapsim.experiments import suspension_study as study
+
+    record, factory = _settling_control(speed, load_peaks=load_peaks)
+    plants = []
+
+    def fresh_clock():
+        plant = factory()
+        plants.append(plant)
+        return plant
+
+    def replay_on_clock(scenario, *, cancel):
+        return run_study(scenario, plant_factory=fresh_clock, cancel=cancel)
+
+    monkeypatch.setattr(study, "run_study", replay_on_clock)
+    with pytest.raises(StudyCancelled, match="before initialization"):
+        replay_study(record, cancel=lambda: True)
+    assert plants == []
+    fresh = replay_study(record)
+    assert len(plants) == 1 and plants[0].closed and plants[0].steps == 1100
+    assert fresh is not record and fresh["payload"]["metrics"] == record["payload"]["metrics"]
+
+
+def test_cancel_at_final_progress_closes_plant_and_returns_no_record():
+    plant = ClockPlant()
+    cancelled = False
+
+    def progress(fraction):
+        nonlocal cancelled
+        if fraction == 1.0:
+            cancelled = True
+
+    with pytest.raises(StudyCancelled, match="before completion"):
+        run_study(
+            SuspensionScenario(settle_s=1.0, maneuver_s=0.1, plant_step_s=0.001),
+            cancel=lambda: cancelled,
+            progress=progress,
+            plant_factory=lambda: plant,
+        )
+    assert plant.closed
+    assert plant.steps == 1100
+
+
+def test_cancel_during_close_returns_no_record():
+    cancelled = False
+
+    class CancelOnClose(ClockPlant):
+        def close(self):
+            nonlocal cancelled
+            super().close()
+            cancelled = True
+
+    plant = CancelOnClose()
+    with pytest.raises(StudyCancelled, match="before completion"):
+        run_study(
+            SuspensionScenario(settle_s=1.0, maneuver_s=0.1, plant_step_s=0.001),
+            cancel=lambda: cancelled,
+            plant_factory=lambda: plant,
+        )
+    assert plant.closed
+    assert plant.steps == 1100
+
+
+def test_cancel_during_replay_comparison_returns_no_record(monkeypatch):
+    from lapsim.experiments import suspension_study as study
+
+    record = run_study(
+        SuspensionScenario(settle_s=1.0, maneuver_s=0.1, plant_step_s=0.001),
+        plant_factory=ClockPlant,
+    )
+    cancelled = False
+    compare = study._compare
+
+    def compare_and_cancel(*args, **kwargs):
+        nonlocal cancelled
+        compare(*args, **kwargs)
+        cancelled = True
+
+    monkeypatch.setattr(study, "run_study", lambda *args, **kwargs: record)
+    monkeypatch.setattr(study, "_compare", compare_and_cancel)
+    with pytest.raises(StudyCancelled, match="before replay completion"):
+        replay_study(record, cancel=lambda: cancelled)
