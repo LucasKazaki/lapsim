@@ -39,7 +39,7 @@ def _exercise(root) -> None:
 
     root.report_callback_exception = failed
     runs = default_run_directory().resolve()
-    assert runs.is_relative_to(Path.cwd()) and not list(runs.glob("*.json"))
+    assert runs.is_relative_to(Path.cwd().resolve(strict=True)) and not list(runs.glob("*.json"))
     app = LapSimDesktop(root)
     root.update_idletasks()
     profiles = app.profile_id_to_display
@@ -152,6 +152,9 @@ def _exercise(root) -> None:
 
 
 def _run(directory: Path) -> None:
+    # Windows may supply an 8.3 alias for the temp parent. Give both the
+    # storage settings and the child cwd the same physical path.
+    directory = directory.resolve(strict=True)
     env = dict(
         os.environ, HOME=str(directory), USERPROFILE=str(directory),
         XDG_DATA_HOME=str(directory / "xdg"), LOCALAPPDATA=str(directory / "local"),

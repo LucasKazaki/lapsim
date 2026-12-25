@@ -793,24 +793,33 @@ def _windows_quickstart(source: Path, output: Path, *, installed: bool) -> None:
     # Only fixed command tokens enter cmd. The working directory carries the
     # temporary path (including spaces and non-ASCII characters).
     if installed:
-        args = ["setup_lapsim.cmd", "--launch", "--desktop-self-test", "quickstart.json"]
+        args = [r".\setup_lapsim.cmd", "--launch", "--desktop-self-test", "quickstart.json"]
         log = output / "windows-setup.log"
     else:
-        args = ["launch_lapsim.cmd"]
+        args = [r".\launch_lapsim.cmd"]
         log = output / "windows-before-setup.log"
-    cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
-    result = subprocess.run(
-        [str(cmd), "/d", "/c", *args],
-        cwd=source,
-        input=b"\r\n",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=360 if installed else 30,
-        check=False,
-    )
-    log.write_bytes(result.stdout)
+    # Resolve the system shell through Windows itself, never via a source
+    # directory, PATH, COMSPEC or another environment-provided executable.
+    import ctypes
+
+    folder = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(folder, len(folder))
+    if not 0 < length < len(folder) or not Path(folder.value).is_absolute():
+        raise RuntimeError("Cannot locate the Windows system directory")
+    cmd = Path(folder.value) / "cmd.exe"
+    # Keep partial diagnostics even when the command reaches its time limit.
+    with log.open("xb") as transcript:
+        result = subprocess.run(
+            [str(cmd), "/d", "/c", *args],
+            cwd=source,
+            input=b"\r\n",
+            stdout=transcript,
+            stderr=subprocess.STDOUT,
+            timeout=360 if installed else 30,
+            check=False,
+        )
     if not installed:
-        if result.returncode != 1 or b"Run setup_lapsim.cmd first." not in result.stdout:
+        if result.returncode != 1 or b"Run setup_lapsim.cmd first." not in log.read_bytes():
             raise RuntimeError("Expected a missing-environment refusal before setup")
     elif result.returncode != 0:
         raise RuntimeError(f"Desktop setup command failed. See {log.name}")
