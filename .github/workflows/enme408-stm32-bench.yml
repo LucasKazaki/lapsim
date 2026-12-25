@@ -37,7 +37,7 @@ jobs:
         run: |
           python -m pip install -e '.[dev]'
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends 'qemu-system-arm=1:8.2.2+ds-0ubuntu1.18'
+          sudo apt-get install -y --no-install-recommends 'qemu-system-arm=1:8.2.2+ds-0ubuntu1.20'
           qemu-system-arm --version
           qemu-system-arm -machine help | grep netduinoplus2
           mkdir -p work/toolchains

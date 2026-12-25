@@ -143,7 +143,7 @@ Qualified local tool versions: GNU Arm Embedded **12.3.Rel1 / GCC 12.3.1** and
 Windows QEMU **11.1.0** (publisher build
 `v11.1.0-12130-ge470268ff4`). Install/extract optional tools locally under their
 licenses; they are not bundled with the basic demo. CI separately installs the
-pinned Ubuntu QEMU package `1:8.2.2+ds-0ubuntu1.18`; its actual boot/vector/plant
+pinned Ubuntu QEMU package `1:8.2.2+ds-0ubuntu1.20`; its actual boot/vector/plant
 result must pass before that route is called qualified. Both emulator version
 and executable hash are recorded. Research reference:
 [Ubuntu package](https://packages.ubuntu.com/noble-updates/qemu-system-arm).

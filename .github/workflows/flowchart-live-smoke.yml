@@ -40,7 +40,7 @@ jobs:
               && curl --fail --silent --show-error --location --max-time 20 "$base/docs/simulator_flowchart/data/01-entrypoints.js" -o "$entry_file" \
               && curl --fail --silent --show-error --location --max-time 20 "$base/docs/simulator_flowchart/data/08-results.js" -o "$results_file" \
               && grep --fixed-strings 'docs/simulator_flowchart/' "$root_file" >/dev/null \
-              && grep --fixed-strings '<title>LapSim interactive simulator flowchart</title>' "$page_file" >/dev/null \
+              && grep --fixed-strings '<title>LapSim simulator architecture and equations</title>' "$page_file" >/dev/null \
               && grep --fixed-strings 'calculation progress and worker callbacks' "$entry_file" >/dev/null \
               && ! grep --fixed-strings 'calculation_progress.py' "$entry_file" >/dev/null \
               && grep --fixed-strings 'src/lapsim/solvers/plotting.py' "$results_file" >/dev/null \
