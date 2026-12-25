@@ -494,7 +494,18 @@ Candidate-only displays with a failed baseline are marked diagnostic. The
 **Saved run details** button opens the record IDs and local JSON paths for the
 currently displayed lap or car comparison and follows available AI trial links.
 It labels source course, boundary status, solver path, and diagnostic ranking;
-this is an evidence viewer for saved model outputs. Completed v2 lap records
+this is an evidence viewer for saved model outputs.
+
+To check a completed **Centerline** lap after restarting, open **Saved run details**
+and choose **Save receipt…** before changing the inputs. Choose an unused filename
+on a local drive that supports hard links. Keep both files private. The receipt
+contains the original lap's local path, ID, size and SHA-256. It depends on the
+saved lap staying in the same user's run directory. Choose **Verify saved lap…**
+and select the receipt to replay the recorded controls without replacing the
+current display. The status shows sample and metric counts on success and
+reports source or runtime differences separately.
+
+Completed v2 lap records
 can be checked on demand with the programmatic `replay_lap_record()` API: it
 reruns their recorded cell controls on the saved solver grid and reports
 numerical agreement. The lap model also checks both requested and achieved

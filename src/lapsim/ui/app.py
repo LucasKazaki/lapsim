@@ -170,6 +170,64 @@ def _saved_run_path(run_id: str) -> Path:
     return (default_run_directory() / f"{run_id}.json").resolve()
 
 
+def _receipt_fields(receipt: RunSaveReceipt) -> dict[str, str | int]:
+    return {
+        "path": str(receipt.path),
+        "run_id": receipt.run_id,
+        "file_sha256": receipt.file_sha256,
+        "byte_count": receipt.byte_count,
+    }
+
+
+def _verify_local_receipt(path: Path) -> str:
+    """Run the CLI's retained-lap check against a local save, never a supplied path."""
+    import re
+    from lapsim.desktop import _invalid_retained_name, _retained_bytes, _retained_lap_report
+    from lapsim.experiments.run_record import _MAX_RUN_RECORD_BYTES
+
+    def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(items)
+        if len(fields) != len(items):
+            raise ValueError("Duplicate receipt key")
+        return fields
+
+    if _invalid_retained_name(path):
+        raise ValueError("Invalid receipt filename")
+    data, _ = _retained_bytes(path, 256 * 1024)
+    fields = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(fields, dict) or set(fields) != {
+        "path", "run_id", "file_sha256", "byte_count",
+    }:
+        raise ValueError("Invalid receipt fields")
+    run_id, digest, size = fields["run_id"], fields["file_sha256"], fields["byte_count"]
+    if not all(
+        isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin)
+        for pin in (run_id, digest)
+    ) or type(size) is not int or not 0 < size <= _MAX_RUN_RECORD_BYTES:
+        raise ValueError("Invalid receipt identity")
+
+    # Resolve only the trusted directory. The retained reader checks the leaf
+    # with lstat, including when it has been replaced with a symbolic link.
+    source = default_run_directory().resolve() / f"{run_id}.json"
+    if fields["path"] != str(source):
+        raise ValueError("Not a receipt for this run directory")
+    report = _retained_lap_report(source, run_id, digest, expected_bytes=size)
+    if report["status"] != "passed":
+        reason = report.get("failure")
+        if reason in ("read", "input_changed", "byte_count", "file_sha256", "run_id"):
+            return "Replay failed · original lap missing or changed. Check the receipt and saved lap."
+        return "Replay failed · check that the lap completed and the model versions agree."
+    replay = report["replay"]
+    provenance = (
+        "source and runtime match" if report["source_runtime_match"] is True
+        else "source or runtime differs or could not be verified"
+    )
+    return (
+        f"Replay passed · {replay['recorded_sample_count']} samples · "
+        f"{len(replay['metrics'])} metrics · {provenance} · {run_id[:12]}"
+    )
+
+
 def _ai_trial_label(
     strategy: str | None, strength: float | None, *, ascii_x: bool = False,
 ) -> str:
@@ -353,6 +411,8 @@ class LapSimDesktop:
     _has_retired_lap = False
     _dynamics_labs: tuple[Any, ...] = ()
     _opening_lab = False
+    _receipt_dialog = False
+    verify_lap_button: tk.Button | None = None
     _handling_result = False
     _root_close: str | None = None
     _lab_close_retry: tuple[Any, ...] = ()
@@ -585,7 +645,7 @@ class LapSimDesktop:
         # Tk dialogs and widget construction may run nested callbacks.
         job = self._lap_job
         return (
-            self._closed or self._opening_lab or self._handling_result
+            self._closed or self._opening_lab or self._handling_result or self._receipt_dialog
             or self._root_close is not None
             or (job is not None and (job.prompting or job.closing))
         )
@@ -670,6 +730,9 @@ class LapSimDesktop:
                 self.status_text.set("Task in progress. Close again when it finishes.")
                 return
             self._advance_root_close()
+            return
+        if job.kind == "verify_receipt":
+            self.status_text.set("Replay in progress. Close again when it finishes.")
             return
         # A Tk question runs a nested event loop. Keep result handling pending
         # until the answer belongs to this same job.
@@ -1073,6 +1136,10 @@ class LapSimDesktop:
             justify="left",
             wraplength=350,
         ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.verify_lap_button = tk.Button(
+            parent, text="Verify saved lap…", font=FONT, command=self._verify_saved_lap,
+        )
+        self.verify_lap_button.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(5, 0))
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_columnconfigure(1, weight=1)
 
@@ -1121,6 +1188,73 @@ class LapSimDesktop:
                 state="normal" if records and not self.run_in_progress else "disabled"
             )
 
+    def _save_lap_receipt(
+        self, window: tk.Toplevel, receipt: RunSaveReceipt, guidance: tk.Label,
+    ) -> None:
+        from lapsim.desktop import _publish_lap_report, _retained_destination
+
+        def current() -> bool:
+            return (
+                not self._launch_or_close_blocked() and not self.run_in_progress
+                and self._evidence_window is window and window.winfo_exists()
+                and self._displayed_save_receipt is receipt
+                and self._displayed_run_records == (("Lap result", receipt.run_id),)
+            )
+
+        if not current():
+            return
+        self._receipt_dialog = True
+        try:
+            name = filedialog.asksaveasfilename(
+                parent=window, title="Save original lap receipt to a new file",
+                initialfile=f"{receipt.run_id[:12]}.receipt.json",
+                defaultextension=".json", filetypes=(("Lap receipt", "*.json"),),
+            )
+        finally:
+            self._receipt_dialog = False
+        if not name or not current():
+            return
+        try:
+            dest = _retained_destination(Path(name))
+            if dest == receipt.path:
+                raise ValueError("Reserved lap path")
+            _publish_lap_report(dest, _receipt_fields(receipt))
+        except (OSError, ValueError, RuntimeError):
+            guidance.configure(text=(
+                "Could not save the receipt. Use an unused filename on a writable local drive."
+            ))
+        else:
+            guidance.configure(text=(
+                "Receipt saved. Choose Verify saved lap… for completed laps, even after a restart."
+            ))
+
+    def _verify_saved_lap(self) -> None:
+        if self._launch_or_close_blocked() or self.run_in_progress:
+            return
+        self._receipt_dialog = True
+        try:
+            name = filedialog.askopenfilename(
+                parent=self.root, title="Choose a saved Centerline receipt",
+                filetypes=(("Lap receipt", "*.json"),),
+            )
+        finally:
+            self._receipt_dialog = False
+        if not name or self._launch_or_close_blocked() or self.run_in_progress:
+            return
+        self._set_busy(True)
+        self.status_text.set("Verifying the saved Centerline lap…")
+        self._start_lap_worker(
+            "verify_receipt", target=self._calculate_receipt_check, args=(Path(name),),
+        )
+
+    def _calculate_receipt_check(self, path: Path) -> None:
+        try:
+            message = _verify_local_receipt(path)
+        except Exception as error:
+            self._post_lap_result(("verify_receipt", None, error))
+        else:
+            self._post_lap_result(("verify_receipt", message, None))
+
     def _open_saved_run_details(self) -> None:
         if not self._displayed_run_records or self.run_in_progress:
             return
@@ -1133,6 +1267,7 @@ class LapSimDesktop:
                 pass
             self._evidence_window = None
         receipt = getattr(self, "_displayed_save_receipt", None)
+        available: RunSaveReceipt | None = None
         pending = list(self._displayed_run_records)
         displayed: set[str] = set()
         sections: list[str] = []
@@ -1155,14 +1290,10 @@ class LapSimDesktop:
                 sections.append(f"{label}\nRecord ID: {run_id}\nCould not read saved run: {error}")
                 continue
             if receipt is not None:
+                available = receipt
                 sections.append(
                     "Original Centerline save (copy JSON before changing results)\n"
-                    + json.dumps({
-                        "path": str(receipt.path),
-                        "run_id": receipt.run_id,
-                        "file_sha256": receipt.file_sha256,
-                        "byte_count": receipt.byte_count,
-                    })
+                    + json.dumps(_receipt_fields(receipt))
                 )
             sections.append(_run_evidence_text(label, path, record))
             if label == "AI result":
@@ -1192,6 +1323,15 @@ class LapSimDesktop:
             anchor="w", justify="left", wraplength=750,
         )
         grid_warning.pack(fill="x", pady=(0, 4))
+        if available is not None:
+            guidance.configure(text=(
+                "The receipt contains the local file path. Keep the original lap in place. "
+                "Only completed Centerline laps can be verified."
+            ))
+            tk.Button(
+                body, text="Save receipt…",
+                command=lambda: self._save_lap_receipt(window, available, guidance),
+            ).pack(anchor="w", pady=(0, 6))
         scroll = tk.Scrollbar(body)
         scroll.pack(side="right", fill="y")
         details = tk.Text(
@@ -3191,6 +3331,8 @@ class LapSimDesktop:
         self.run_in_progress = busy
         state = "disabled" if busy else "normal"
         self.run_button.configure(state=state)
+        if self.verify_lap_button is not None:
+            self.verify_lap_button.configure(state=state)
         if self.pose_preview_button is not None:
             self.pose_preview_button.configure(state=state)
         if self.pose_ai_preview_button is not None:
@@ -4646,6 +4788,16 @@ class LapSimDesktop:
     ) -> None:
         """Handle one queue result after the worker and ticket checks."""
         kind, payload, error = event
+        if kind == "verify_receipt":
+            if job is not None and job.kind == kind:
+                self._set_busy(False)
+                self.status_text.set(
+                    payload if error is None else
+                    "Replay failed · choose a local receipt from Saved run details, "
+                    "or retry if the worker could not start."
+                )
+            self._schedule_after(100, self._poll_result)
+            return
         if job is None and self._has_retired_lap and kind in (
             "single", "ai_single", "comparison",
         ):
