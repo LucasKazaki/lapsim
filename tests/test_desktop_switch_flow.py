@@ -1496,6 +1496,8 @@ def _cancel_history(root, lab, view, errors, run_id, side):
     """Cancel on a rendered interior step and require acknowledgement on that same run and side."""
     import re
 
+    from lapsim.ui.dynamics_lab import _HistoryJob
+
     controls = (view.entry, view.verify_button, view.latest_button, view.recent_button,
                 view.browse_button, view.copy_button, lab.run_button)
     assert lab._comparison is None and view.entry.get() == run_id
@@ -1503,50 +1505,64 @@ def _cancel_history(root, lab, view, errors, run_id, side):
     assert view.draft_button.cget("state") == "disabled"
     _fitted(view.verify_button, (side, "Verify"))
     until = time.monotonic() + 40
-    view.verify_button.invoke()
-    job = lab._comparison
-    assert job is not None and job.run_id == run_id and job.worker is not None
-    assert all(widget.cget("state") == "disabled" for widget in controls)
-    while lab._comparison is job and not errors and time.monotonic() < until:
-        root.update()
-        text = view.status_label.cget("text")
-        match = re.fullmatch(rf"Verifying {side} · ([1-9][0-9]*)/800 steps", text)
-        if match and int(match[1]) < 800:
-            observed = int(match[1])
-            break
-        time.sleep(0.01)
-    else:
-        raise AssertionError((side, "no interior progress rendered", view.status.get(), job.progress, errors))
 
-    assert not errors and lab._comparison is job and view.status.get() == text
-    assert view.cancel_button.cget("text") == "Cancel" and view.cancel_button.cget("state") == "normal"
-    client = _lab_window(view.window, (side, "verification"))["client"]
-    button = _fitted(view.cancel_button, (side, "Cancel"))
-    status = _fitted(view.status_label, (side, "progress"))
-    assert button[2] <= status[0], (button, status)
-    assert job.worker.is_alive() and not job.cancel_requested
-    progress = job.progress
-    assert progress is not None and progress[0] == side and progress[2] == 800, (text, progress)
-    assert observed <= progress[1] < 800
-    view.cancel_button.invoke()
-    assert job.cancel_requested and view.cancel_button.cget("state") == "disabled"
-    assert view.status_label.cget("text") == view.status.get() == "Cancelling verification…"
-    assert all(widget.cget("state") == "disabled" for widget in controls)
+    def next_event():
+        # Keep the same absolute timeout even if the application's poller stalls.
+        wake = root.after(max(0, int(1000 * (until - time.monotonic()))), lambda: None)
+        try:
+            root.tk.dooneevent(0)
+        finally:
+            root.after_cancel(wake)
+
+    # Step 201 is integrated, but its callback has not yet published it or
+    # taken the lock. Let Tk display 200 and issue the real Cancel first.
+    with _hold_checkpoint(lab, _HistoryJob._checkpoint.__code__, (side, 201, 800)) as reached:
+        view.verify_button.invoke()
+        job = lab._comparison
+        assert job is not None and job.run_id == run_id and job.worker is not None
+        assert all(widget.cget("state") == "disabled" for widget in controls)
+        while lab._comparison is job and not errors and time.monotonic() < until:
+            root.update()
+            text = view.status_label.cget("text")
+            match = re.fullmatch(rf"Verifying {side} · ([1-9][0-9]*)/800 steps", text)
+            if reached.is_set() and match and int(match[1]) == 200:
+                observed = int(match[1])
+                break
+            next_event()
+        else:
+            raise AssertionError((side, "no interior progress rendered", view.status.get(), job.progress, errors))
+
+        assert not errors and lab._comparison is job and view.status.get() == text
+        assert view.cancel_button.cget("text") == "Cancel" and view.cancel_button.cget("state") == "normal"
+        client = _lab_window(view.window, (side, "verification"))["client"]
+        button = _fitted(view.cancel_button, (side, "Cancel"))
+        status = _fitted(view.status_label, (side, "progress"))
+        assert button[2] <= status[0], (button, status)
+        assert job.worker.is_alive() and not job.cancel_requested
+        progress = job.progress
+        assert progress is not None and progress[0] == side and progress[2] == 800, (text, progress)
+        assert observed <= progress[1] < 800
+        assert progress[1] == observed == 200
+        view.cancel_button.invoke()
+        assert job.cancel_requested and view.cancel_button.cget("state") == "disabled"
+        assert view.status_label.cget("text") == view.status.get() == "Cancelling verification…"
+        assert all(widget.cget("state") == "disabled" for widget in controls)
     while lab._comparison is job and not errors and time.monotonic() < until:
-        root.update()
-        time.sleep(0.01)
+        next_event()
     root.update()
     assert not errors and lab._comparison is None and not job.worker.is_alive(), errors
     assert job.cancelled and job.result is job.error is job.start_error is None
     stopped = job.progress
     assert stopped is not None and stopped[0] == side and stopped[2] == 800, (text, stopped)
     assert progress[1] <= stopped[1] < 800, (progress, stopped)
+    assert stopped[1] == 201
     assert view.status.get() == view.status_label.cget("text") == "Verification cancelled."
     assert view.cancel_button.cget("state") == "disabled" and not view.cancel_button.winfo_ismapped()
     assert all(widget.cget("state") == "normal" for widget in controls)
     assert view.entry.get() == run_id and view.draft_button.cget("state") == "disabled"
     return job.worker, {
         "side": side, "observed": observed, "before_click": progress[1], "stopped": stopped[1],
+        "synchronized": True, "checkpoint_entry": 201,
         "total": stopped[2], "client": client, "cancel_button": button, "status_rect": status,
         "worker_exited": True, "acknowledged": job.cancelled,
     }
@@ -3034,15 +3050,19 @@ def _windows_supervisor():
     return check, after_launch
 
 
-@contextmanager
 def _hold_creation(lab, phase):
-    """Pause the real worker at one method entry, before it takes the decision lock."""
     from lapsim.ui.dynamics_lab import _ComparisonJob
 
     target = {
         "A": _ComparisonJob._checkpoint, "B": _ComparisonJob._checkpoint,
         "commit": _ComparisonJob._begin_commit, "published": _ComparisonJob._published,
     }[phase].__code__
+    return _hold_checkpoint(lab, target, (phase, 21, 60) if phase in ("A", "B") else None)
+
+
+@contextmanager
+def _hold_checkpoint(lab, target, checkpoint):
+    """Pause only the matching real worker before its method takes the decision lock."""
     reached, release = threading.Event(), threading.Event()
 
     def synchronize(frame, *, profiling=False):
@@ -3052,7 +3072,7 @@ def _hold_creation(lab, phase):
         owner = values["self"]
         if owner is not lab._comparison or owner.worker is not threading.current_thread():
             return
-        if phase in ("A", "B") and (values["side"], values["completed"], values["total"]) != (phase, 21, 60):
+        if checkpoint is not None and (values["side"], values["completed"], values["total"]) != checkpoint:
             return
         if profiling:
             sys.setprofile(None)
@@ -4168,6 +4188,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     for side, attempt in zip(("A", "B"), cancel["attempts"], strict=True):
         assert attempt["side"] == side and attempt["acknowledged"] and attempt["worker_exited"]
         assert 0 < attempt["observed"] <= attempt["before_click"] <= attempt["stopped"] < attempt["total"] == 800
+        assert attempt["synchronized"] and attempt["observed"] == attempt["before_click"] == 200
+        assert attempt["stopped"] == attempt["checkpoint_entry"] == 201
     print("LAB_CANCEL=" + json.dumps(cancel, separators=(",", ":")))
     lab_layout = payload(output, "LAB_LAYOUT_PAIR=")
     history_layout = payload(reopened, "LAB_LAYOUT_HISTORY=")
