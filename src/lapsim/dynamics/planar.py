@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import atan2, ceil, cos, hypot, isfinite, pi, sin
-from typing import Callable, Sequence
+from typing import Callable, NamedTuple, Sequence
 
 from .conditions import DEFAULT_PLANAR_ENVIRONMENT, PlanarEnvironment
 
@@ -314,6 +314,26 @@ def evaluate_planar_dynamics(
 ) -> PlanarEvaluation:
     """Evaluate local tire forces and the ten first-order state derivatives."""
 
+    result = _evaluate(config, state, controls, environment=environment, stage_only=False)
+    assert isinstance(result, PlanarEvaluation)
+    return result
+
+
+class _IntegrationStage(NamedTuple):
+    derivative: PlanarDerivative
+    invalid_road_queries: int
+
+
+def _evaluate(
+    config: PlanarVehicleConfig,
+    state: PlanarState,
+    controls: PlanarControls,
+    *,
+    environment: PlanarEnvironment | None,
+    stage_only: bool,
+) -> PlanarEvaluation | _IntegrationStage:
+    """Share all force, road, derivative and energy arithmetic across both paths."""
+
     conditions = DEFAULT_PLANAR_ENVIRONMENT if environment is None else environment
     if not isinstance(conditions, PlanarEnvironment):
         raise TypeError("environment must be PlanarEnvironment or None")
@@ -454,28 +474,29 @@ def evaluate_planar_dynamics(
             local_force_x_n * (wheel_surface_speed_mps - local_velocity_x_mps)
             - local_force_y_n * local_velocity_y_mps
         )
-        wheels.append(
-            PlanarWheel(
-                normal_load_n=normal_load_n,
-                local_velocity_x_mps=local_velocity_x_mps,
-                local_velocity_y_mps=local_velocity_y_mps,
-                slip_ratio=slip_ratio,
-                slip_angle_rad=slip_angle_rad,
-                local_force_x_n=local_force_x_n,
-                local_force_y_n=local_force_y_n,
-                body_force_x_n=wheel_body_force_x_n,
-                body_force_y_n=wheel_body_force_y_n,
-                applied_brake_torque_nm=applied_brake_torque_nm,
-                friction_limit_n=(
-                    config.tire_mu * road_sample.friction_multiplier * normal_load_n
-                ),
-                world_contact_x_m=world_contact_x_m,
-                world_contact_y_m=world_contact_y_m,
-                road_material_id=road_sample.material_id,
-                road_friction_multiplier=road_sample.friction_multiplier,
-                road_valid=road_sample.valid,
+        if not stage_only:
+            wheels.append(
+                PlanarWheel(
+                    normal_load_n=normal_load_n,
+                    local_velocity_x_mps=local_velocity_x_mps,
+                    local_velocity_y_mps=local_velocity_y_mps,
+                    slip_ratio=slip_ratio,
+                    slip_angle_rad=slip_angle_rad,
+                    local_force_x_n=local_force_x_n,
+                    local_force_y_n=local_force_y_n,
+                    body_force_x_n=wheel_body_force_x_n,
+                    body_force_y_n=wheel_body_force_y_n,
+                    applied_brake_torque_nm=applied_brake_torque_nm,
+                    friction_limit_n=(
+                        config.tire_mu * road_sample.friction_multiplier * normal_load_n
+                    ),
+                    world_contact_x_m=world_contact_x_m,
+                    world_contact_y_m=world_contact_y_m,
+                    road_material_id=road_sample.material_id,
+                    road_friction_multiplier=road_sample.friction_multiplier,
+                    road_valid=road_sample.valid,
+                )
             )
-        )
 
     total_body_force_x_n = (
         body_force_x_n + controls.external_force_x_n + aero_body_force_x_n
@@ -543,6 +564,11 @@ def evaluate_planar_dynamics(
         + contact_dissipation_w
         - external_power_w
     )
+    # RK stages need both the derivative and the road evidence, including
+    # invalid contacts between saved samples. Only saved evaluations need
+    # the detailed wheel and power records.
+    if stage_only:
+        return _IntegrationStage(derivative, invalid_road_queries)
     return PlanarEvaluation(
         derivative=derivative,
         wheels=tuple(wheels),
@@ -597,23 +623,23 @@ def _rk4_step(
     dt_s: float,
     environment: PlanarEnvironment,
 ) -> tuple[PlanarState, int]:
-    first = evaluate_planar_dynamics(
-        config, state, controls, environment=environment
+    first = _evaluate(
+        config, state, controls, environment=environment, stage_only=True
     )
     k1 = first.derivative
-    second = evaluate_planar_dynamics(
+    second = _evaluate(
         config, _advance(state, k1, dt_s / 2.0), controls,
-        environment=environment,
+        environment=environment, stage_only=True,
     )
     k2 = second.derivative
-    third = evaluate_planar_dynamics(
+    third = _evaluate(
         config, _advance(state, k2, dt_s / 2.0), controls,
-        environment=environment,
+        environment=environment, stage_only=True,
     )
     k3 = third.derivative
-    fourth = evaluate_planar_dynamics(
+    fourth = _evaluate(
         config, _advance(state, k3, dt_s), controls,
-        environment=environment,
+        environment=environment, stage_only=True,
     )
     k4 = fourth.derivative
     invalid_road_queries = sum(

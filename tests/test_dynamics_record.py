@@ -899,3 +899,36 @@ def test_duplicate_lineage_keys_cannot_disagree_between_readers(local_lab):
         DynamicsComparisonRecord.load(target)
     with pytest.raises(ValueError):
         verify(record.run_id)
+
+
+def test_internal_stages_match_detailed_evaluations_and_retain_road_queries(monkeypatch):
+    from lapsim.dynamics import planar
+
+    road = PlanarRoad(valid_domain=RoadDomain(-2.0, 0.86, -2.0, 2.0))
+    data = _example(road=road)
+    evaluate = planar._evaluate
+    stages = []
+    outputs = []
+
+    def compare(*args, environment, stage_only):
+        result = evaluate(*args, environment=environment, stage_only=stage_only)
+        if stage_only:
+            detailed = evaluate(*args, environment=environment, stage_only=False)
+            assert isinstance(result, planar._IntegrationStage)
+            assert result.derivative == detailed.derivative
+            assert result.invalid_road_queries == detailed.invalid_road_queries
+            stages.append(result.invalid_road_queries)
+        else:
+            outputs.append(result)
+        return result
+
+    monkeypatch.setattr(planar, "_evaluate", compare)
+    run = run_planar_dynamics(
+        data["config"], data["initial_state"], data["controls_a"],
+        data["output_step_s"], environment=data["environment"],
+    )
+    assert run == data["run_a"]
+    assert tuple(outputs) == run.evaluations and len(outputs) == 2
+    assert all(e.road_valid and len(e.wheels) == 4 for e in outputs)
+    assert not run.road_valid and stages[0] == 0 and stages[-1] == 2
+    assert run.invalid_road_queries == sum(stages) + 2  # Final state is outside too.
