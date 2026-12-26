@@ -108,6 +108,14 @@ first, then each edited lab. Cancelling any prompt leaves all the edits in
 place and writes no new profiles or drafts. A completed lap that you asked
 LapSim to finish saving is already on disk.
 
+**Delete saved** asks what to do with edits before it asks you to confirm
+the named car. **Save copy** keeps the edits under a new name and selects
+that copy. **Discard** or deleting an unedited car selects the built-in Prius.
+Only the final **Delete** button writes the change. **Cancel** at either step
+keeps the original and your edits. Saved laps stay on disk.
+Use one Garage window at a time. If the saved cars have changed on disk,
+cancel, note your edits and reload the profiles by restarting LapSim.
+
 If the desktop reports **Saved profiles unavailable**, the built-in profiles
 still work. Save and Delete are disabled to protect the file. Close LapSim,
 back up the file at the displayed location and restore a known good copy.

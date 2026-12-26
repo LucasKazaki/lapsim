@@ -307,3 +307,205 @@ def test_switch_unavailable_source_car_fails_before_saving(desktop, monkeypatch)
     assert "car unavailable" in d.status_text.get()
     assert (d.profile_var.get(), d._car_text()) == prior and not d._switching_profile
     assert not d.profile_store.list_profiles()
+
+
+@pytest.fixture
+def deletion(desktop):
+    """Real temporary Garage, scripted answers at the two modal boundaries."""
+    d = desktop
+    original = d.profile_store.save("Original", DEFAULT)
+    sibling = d.profile_store.save("Sibling", replace(PRECISE, mass_kg=1700.0))
+    d._refresh_profile_menus()
+    d._select_profile(original.profile_id)
+    d.compare_a_var.set(d.profile_var.get())
+    d.compare_b_var.set(d.profile_id_to_display[sibling.profile_id])
+    d._confirm_profile_switch = Mock(return_value=("save", "Revised"))
+    d._confirm_delete = Mock(side_effect=lambda name, copy_name, commit: commit())
+    return d, original, sibling
+
+
+def _edit_car(d):
+    for key, value in car(PRECISE).items():
+        d.inputs[key].set(repr(value))
+    d.inputs["solver_step_m"].set("1e-")  # Neither setting belongs to a saved car.
+    d.inputs["torque_request_percent"].set("200")
+
+
+def _selection(d):
+    return d.profile_var.get(), d._car_text(), d._car_baseline
+
+
+@pytest.mark.parametrize("decision", ["clean", "discard", "save"])
+def test_delete_single_checked_replacement_and_selection(deletion, monkeypatch, decision):
+    d, original, sibling = deletion
+    if decision != "clean":
+        _edit_car(d)
+    if decision == "discard":
+        d.inputs["mass_kg"].set("1e-")  # Discard must not parse an unfinished edit.
+        d._confirm_profile_switch.return_value = ("discard", "")
+    label, raw, _ = _selection(d)
+    store = d.profile_store
+    write = Mock(wraps=store._write)
+    monkeypatch.setattr(store, "_write", write)
+
+    def approve(name, copy_name, commit):
+        assert name == original.name and copy_name == ("Revised" if decision == "save" else None)
+        assert store.list_profiles() == (original, sibling)
+        write.assert_not_called()
+        assert d._switching_profile
+        d._delete_profile()
+        d._save_profile()
+        d._request_profile_switch(PRIUS)
+        d._request_close()
+        assert (d.profile_var.get(), d._car_text()) == (label, raw)
+        d.root.destroy.assert_not_called()
+        ui.simpledialog.askstring.assert_not_called()
+        commit()
+
+    d._confirm_delete.side_effect = approve
+    d._delete_profile()
+    if decision == "clean":
+        d._confirm_profile_switch.assert_not_called()
+    else:
+        d._confirm_profile_switch.assert_called_once_with(None, label, raw, deleting=True)
+        assert d.inputs["solver_step_m"].get() == "1e-"
+        assert d.inputs["torque_request_percent"].get() == "200"
+    d._confirm_delete.assert_called_once()
+    write.assert_called_once()
+    remaining = ProfileStore(store.path).list_profiles()
+    assert d.saved_profiles == {p.profile_id: p for p in remaining}
+    assert original.profile_id not in d.profile_id_to_display
+    assert d.compare_a_var.get() in d.profile_display_to_id
+    assert d.compare_b_var.get() == d.profile_id_to_display[sibling.profile_id]
+    assert not d._switching_profile and d._car_baseline == d._car_text()
+    if decision == "save":
+        assert sibling in remaining and len(remaining) == 2
+        copied, = (p for p in remaining if p != sibling)
+        assert copied.name == "Revised" and copied.inputs == car(PRECISE)
+        assert copied.setup(0.8) == PRECISE and fields(d) == car(PRECISE)
+        assert d.profile_var.get() == d.profile_id_to_display[copied.profile_id]
+    else:
+        assert remaining == (sibling,) and fields(d) == car(DEFAULT)
+        assert d.profile_var.get() == d.profile_id_to_display[PRIUS]
+
+
+@pytest.mark.parametrize("stage", ["edits", "final-save", "final-discard", "final-clean"])
+def test_delete_veto_preserves_selected_draft_and_original_bytes(deletion, stage):
+    d, _, _ = deletion
+    if stage != "final-clean":
+        _edit_car(d)
+    if stage == "edits":
+        d._confirm_profile_switch.return_value = None
+    if stage == "final-discard":
+        d._confirm_profile_switch.return_value = ("discard", "")
+    d._confirm_delete.side_effect = None
+    before = _selection(d)
+    path = d.profile_store.path
+    stamp = path.read_bytes(), path.stat().st_mtime_ns
+    d._delete_profile()
+    assert d._confirm_delete.call_count == int(stage != "edits")
+    assert before == _selection(d) and not d._switching_profile
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == stamp
+
+
+@pytest.mark.parametrize("blocked", ["running", "closing", "disabled", "builtin"])
+def test_delete_unavailable_cannot_prompt_or_write(deletion, blocked):
+    d, _, _ = deletion
+    _edit_car(d)
+    if blocked == "builtin":
+        d._select_profile(BASE)
+    elif blocked == "running":
+        d.run_in_progress = True
+    elif blocked == "closing":
+        d._root_close = "waiting"
+    else:
+        d._profile_store_blocked = True
+    before = _selection(d), d.profile_store.path.read_bytes()
+    d._delete_profile()
+    d._confirm_profile_switch.assert_not_called()
+    d._confirm_delete.assert_not_called()
+    assert before == (_selection(d), d.profile_store.path.read_bytes())
+
+
+def test_delete_changed_selection_during_edit_review_aborts(deletion):
+    d, original, sibling = deletion
+    _edit_car(d)
+
+    def switch(*args, **kwargs):
+        d._select_profile(sibling.profile_id)
+        return "discard", ""
+
+    d._confirm_profile_switch.side_effect = switch
+    d._delete_profile()
+    d._confirm_delete.assert_not_called()
+    assert "changed" in d.status_text.get().lower() and not d._switching_profile
+    assert d.profile_var.get() == d.profile_id_to_display[sibling.profile_id]
+    assert d.profile_store.list_profiles() == (original, sibling)
+
+
+@pytest.mark.parametrize("change", ["source", "sibling", "damaged", "missing", "edits"])
+def test_delete_rechecks_disk_and_selection_at_final_commit(deletion, change):
+    d, _, _ = deletion
+    _edit_car(d)
+    path = d.profile_store.path
+
+    def stale(name, copy_name, commit):
+        if change == "edits":
+            d.inputs["mass_kg"].set("1600.25")
+        elif change == "missing":
+            path.rename(path.with_suffix(".backup"))
+        elif change == "damaged":
+            path.write_bytes(b"{")
+        else:
+            document = json.loads(path.read_bytes())
+            document["profiles"][int(change == "sibling")]["inputs"]["mass_kg"] = 1666.5
+            path.write_text(json.dumps(document), encoding="utf-8")
+        before = _selection(d), path.read_bytes() if path.exists() else None
+        with pytest.raises((OSError, ValueError)):
+            commit()
+        assert before == (_selection(d), path.read_bytes() if path.exists() else None)
+
+    d._confirm_delete.side_effect = stale
+    d._delete_profile()
+    d._confirm_delete.assert_called_once()
+    assert not d._switching_profile
+
+
+@pytest.mark.parametrize("bad", ["number", "duplicate", "original-name"])
+def test_delete_invalid_copy_never_removes_source(deletion, bad):
+    d, _, _ = deletion
+    _edit_car(d)
+    if bad == "number":
+        d.inputs["tire_radius_m"].set("nan")
+    else:
+        name = " SiBLing " if bad == "duplicate" else " original "
+        d._confirm_profile_switch.return_value = ("save", name)
+    before = _selection(d), d.profile_store.path.read_bytes()
+    d._delete_profile()
+    assert before == (_selection(d), d.profile_store.path.read_bytes())
+    assert not d._switching_profile
+
+
+def test_delete_failed_replacement_leaves_no_copy_or_stage(deletion, monkeypatch):
+    d, original, sibling = deletion
+    _edit_car(d)
+    path = d.profile_store.path
+    before = _selection(d), path.read_bytes()
+    attempts = []
+
+    def refuse(stage, target):
+        assert target == path and stage.parent == path.parent
+        attempts.append(stage)
+        raise OSError("replace failed")
+
+    def approve(name, copy_name, commit):
+        with pytest.raises(OSError):
+            commit()
+
+    d._confirm_delete.side_effect = approve
+    with monkeypatch.context() as fault:
+        fault.setattr(type(path), "replace", refuse)
+        d._delete_profile()
+    assert len(attempts) == 1 and not attempts[0].exists()
+    assert before == (_selection(d), path.read_bytes()) and not d._switching_profile
+    assert d.profile_store.list_profiles() == (original, sibling)
