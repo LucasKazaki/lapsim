@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -29,6 +30,62 @@ def _edit(entry, value: str) -> None:
     assert entry.get() == value
 
 
+@contextmanager
+def _observe_stop_checkpoint(checkpoint, observed, ready, clicked, errors):
+    """Observe only entry to the real Stop check when local events are available."""
+    def synchronize(frame, *, profiling=False):
+        if ready.is_set() or frame.f_code is not checkpoint:
+            return
+        owner = frame.f_locals["self"]
+        if owner.accepted is not None and owner.worker is threading.current_thread():
+            observed.append(owner.accepted)
+            if len(observed) == 2:
+                if profiling:
+                    sys.setprofile(None)
+                ready.set()
+                if not clicked.wait(20):
+                    errors.append("Stop was never dispatched during the live lap")
+
+    # Avoid profiling all solver calls before the first accepted cell. Claim
+    # only a free profiler slot and never change another tool's callbacks.
+    monitor = getattr(sys, "monitoring", None)
+    if monitor is not None and hasattr(sys, "_getframe"):
+        tool = monitor.PROFILER_ID
+        event = monitor.events.PY_START
+
+        def started(code, offset):
+            if code is checkpoint:
+                synchronize(sys._getframe(1))
+
+        try:
+            monitor.use_tool_id(tool, "LapSim Stop checkpoint")
+        except ValueError:
+            pass  # Profiler slot in use. Keep the original thread observer.
+        else:
+            try:
+                monitor.register_callback(tool, event, started)
+                monitor.set_local_events(tool, checkpoint, event)
+                yield
+            finally:
+                clicked.set()
+                monitor.set_local_events(tool, checkpoint, 0)
+                monitor.register_callback(tool, event, None)
+                monitor.free_tool_id(tool)
+            return
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code is checkpoint:
+            synchronize(frame, profiling=True)
+
+    previous = threading.getprofile()
+    threading.setprofile(profile)
+    try:
+        yield
+    finally:
+        clicked.set()
+        threading.setprofile(previous)
+
+
 def _stop_active_lap(root, app, runs, errors):
     from lapsim.ui.app import _LapJob, _LapStopped
 
@@ -44,17 +101,6 @@ def _stop_active_lap(root, app, runs, errors):
     ready = threading.Event()
     clicked = threading.Event()
     checkpoint = _LapJob.check_stop.__code__
-
-    def synchronize(frame, event, arg):
-        if event == "call" and frame.f_code is checkpoint:
-            owner = frame.f_locals["self"]
-            if owner.accepted is not None and owner.worker is threading.current_thread():
-                observed.append(owner.accepted)
-                if len(observed) == 2:
-                    sys.setprofile(None)
-                    ready.set()
-                    if not clicked.wait(20):
-                        errors.append("Stop was never dispatched during the live lap")
 
     def observe():
         if not app.run_in_progress:
@@ -73,9 +119,7 @@ def _stop_active_lap(root, app, runs, errors):
             clicked.set()
         root.after(10, observe)
 
-    previous = threading.getprofile()
-    threading.setprofile(synchronize)
-    try:
+    with _observe_stop_checkpoint(checkpoint, observed, ready, clicked, errors):
         app.run_button.invoke()
         job = app._lap_job
         assert job and job.kind == "single" and app.run_in_progress
@@ -83,9 +127,6 @@ def _stop_active_lap(root, app, runs, errors):
         assert stop.cget("state") == "normal"
         root.after(10, observe)
         root.mainloop()
-    finally:
-        clicked.set()
-        threading.setprofile(previous)
     assert not errors, errors
     assert len(observed) == 2 and 0 < observed[0].elapsed_time_s
     assert not worker.is_alive() and worker.ident is not None
@@ -1451,6 +1492,66 @@ def _save_draft(root, draft, errors, source, snapshot, before):
     return records
 
 
+def _cancel_history(root, lab, view, errors, run_id, side):
+    """Cancel on a rendered interior step and require acknowledgement on that same run and side."""
+    import re
+
+    controls = (view.entry, view.verify_button, view.latest_button, view.recent_button,
+                view.browse_button, view.copy_button, lab.run_button)
+    assert lab._comparison is None and view.entry.get() == run_id
+    assert all(widget.cget("state") == "normal" for widget in controls)
+    assert view.draft_button.cget("state") == "disabled"
+    _fitted(view.verify_button, (side, "Verify"))
+    until = time.monotonic() + 40
+    view.verify_button.invoke()
+    job = lab._comparison
+    assert job is not None and job.run_id == run_id and job.worker is not None
+    assert all(widget.cget("state") == "disabled" for widget in controls)
+    while lab._comparison is job and not errors and time.monotonic() < until:
+        root.update()
+        text = view.status_label.cget("text")
+        match = re.fullmatch(rf"Verifying {side} · ([1-9][0-9]*)/800 steps", text)
+        if match and int(match[1]) < 800:
+            observed = int(match[1])
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError((side, "no interior progress rendered", view.status.get(), job.progress, errors))
+
+    assert not errors and lab._comparison is job and view.status.get() == text
+    assert view.cancel_button.cget("text") == "Cancel" and view.cancel_button.cget("state") == "normal"
+    client = _lab_window(view.window, (side, "verification"))["client"]
+    button = _fitted(view.cancel_button, (side, "Cancel"))
+    status = _fitted(view.status_label, (side, "progress"))
+    assert button[2] <= status[0], (button, status)
+    assert job.worker.is_alive() and not job.cancel_requested
+    progress = job.progress
+    assert progress is not None and progress[0] == side and progress[2] == 800, (text, progress)
+    assert observed <= progress[1] < 800
+    view.cancel_button.invoke()
+    assert job.cancel_requested and view.cancel_button.cget("state") == "disabled"
+    assert view.status_label.cget("text") == view.status.get() == "Cancelling verification…"
+    assert all(widget.cget("state") == "disabled" for widget in controls)
+    while lab._comparison is job and not errors and time.monotonic() < until:
+        root.update()
+        time.sleep(0.01)
+    root.update()
+    assert not errors and lab._comparison is None and not job.worker.is_alive(), errors
+    assert job.cancelled and job.result is job.error is job.start_error is None
+    stopped = job.progress
+    assert stopped is not None and stopped[0] == side and stopped[2] == 800, (text, stopped)
+    assert progress[1] <= stopped[1] < 800, (progress, stopped)
+    assert view.status.get() == view.status_label.cget("text") == "Verification cancelled."
+    assert view.cancel_button.cget("state") == "disabled" and not view.cancel_button.winfo_ismapped()
+    assert all(widget.cget("state") == "normal" for widget in controls)
+    assert view.entry.get() == run_id and view.draft_button.cget("state") == "disabled"
+    return job.worker, {
+        "side": side, "observed": observed, "before_click": progress[1], "stopped": stopped[1],
+        "total": stopped[2], "client": client, "cancel_button": button, "status_rect": status,
+        "worker_exited": True, "acknowledged": job.cancelled,
+    }
+
+
 def _lab_history(root, app, errors, journey_id, journey_sha):
     """Reopen the actual records in the new desktop without touching current settings."""
     import tkinter as tk
@@ -1805,12 +1906,38 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         root.update()
         _jump_sample(view, saved_b, {}, 19)
     layout["second"] = _history_layout(view, "no grip changes", b.stem)
+    old_canvas, old_cursor = view.canvas, view.cursor
+    old_plot = [old_canvas.coords(i) for i in old_canvas.find_all()]
+    old_report = view.report.get("1.0", "end-1c")
+    old_details = old_cursor.grip.details.get("1.0", "end-1c")
+    old_files = set(directory.iterdir())
     choose_recent(journey_id)
+    cancel_workers, attempts = [], []
+    for side in ("A", "B"):
+        worker, attempt = _cancel_history(root, lab, view, errors, journey_id, side)
+        cancel_workers.append(worker)
+        attempts.append(attempt)
+        assert view.canvas is old_canvas and view.cursor is old_cursor
+        assert [old_canvas.coords(i) for i in old_canvas.find_all()] == old_plot
+        assert "Previous" in view.report_title.get() and view.report.get("1.0", "end-1c") == old_report
+        assert old_cursor.grip.details.get("1.0", "end-1c") == old_details
+        _history_layout(view, (side, "cancelled"), b.stem)
+        _jump_sample(view, saved_b, {}, 19)
+        assert _grip_frame(view, saved_b, 19) == second["grip_map"][-1]
+        assert entry.get() == "325" and lab._read_settings() == original and lab.status.get() == prior_status
+        assert lab.settings is lab.runs is None and draft._read_settings() == copied
+        assert draft.source_run_id == a.stem and draft.settings is draft.runs is draft._comparison is None
+        assert tuple(item for item in app._dynamics_labs if not item._closed) == (lab, draft)
+        assert set(directory.iterdir()) == old_files and snapshot() == before
     verify(timeout=40)
+    assert view.canvas is not old_canvas and view.cursor is not old_cursor
+    assert view.draft_button.cget("state") == "normal" and view.entry.get() == journey_id
     navigation = _navigation(root, view, journey, verify)
     navigation["unchanged_disabled"] = True
     layout["navigation"] = _history_layout(view, "jump after refusal", journey_id)
     assert len(workers) == len(set(workers)) == 11 and all(not worker.is_alive() for worker in workers)
+    distinct = len(set(workers + cancel_workers))
+    assert distinct == 13 and len(cancel_workers) == 2 and all(not w.is_alive() for w in cancel_workers)
     assert lab._comparison is None and entry.get() == "325" and snapshot() == before
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
@@ -1828,6 +1955,12 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
     assert lab._closed and not lab.window.winfo_exists()
     print("LAB_LAYOUT_HISTORY=" + json.dumps(dict(layout, closed=True)))
+    print("LAB_CANCEL=" + json.dumps({
+        "run_id": journey_id, "sha256": journey_sha, "prior_id": b.stem, "prior_index": 19,
+        "attempts": attempts, "cancelled_workers": len(cancel_workers), "normal_workers": len(workers),
+        "distinct_workers": distinct, "files_unchanged": True, "prior_preserved": True,
+        "drafts_preserved": True, "retry_verified": True, "states_per_car": 801,
+    }, separators=(",", ":")))
     print("LAB_HISTORY=" + json.dumps(dict(
         records=[first, second], boundaries=21, plotted_lines=8, drained=len(workers),
         navigation=navigation,
@@ -2849,6 +2982,14 @@ def _run(directory: Path) -> None:
     navigation = history["navigation"]
     assert [navigation["run_id"], navigation["sha256"]] == saved["310"]
     print("LAB_HISTORY=" + json.dumps(history))
+    cancel = payload(reopened, "LAB_CANCEL=")
+    assert [cancel["run_id"], cancel["sha256"]] == saved["310"] and cancel["prior_id"] == saved["300"][0]
+    assert cancel["normal_workers"] == history["drained"] == 11
+    assert cancel["cancelled_workers"] == 2 and cancel["distinct_workers"] == 13
+    for side, attempt in zip(("A", "B"), cancel["attempts"], strict=True):
+        assert attempt["side"] == side and attempt["acknowledged"] and attempt["worker_exited"]
+        assert 0 < attempt["observed"] <= attempt["before_click"] <= attempt["stopped"] < attempt["total"] == 800
+    print("LAB_CANCEL=" + json.dumps(cancel, separators=(",", ":")))
     lab_layout = payload(output, "LAB_LAYOUT_PAIR=")
     history_layout = payload(reopened, "LAB_LAYOUT_HISTORY=")
     assert lab_layout["run_id"] == history_layout["run_id"] == saved["320"][0]

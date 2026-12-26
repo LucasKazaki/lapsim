@@ -12,6 +12,9 @@ car followed that path or cleared cones.
 For a quick four-wheel comparison, open **Four-wheel lab** and choose
 **Compare A and B** below the scrollable settings. Check the saved ID,
 then choose **Open saved A/B… → Latest → Verify and plot** to revisit it.
+For longer records, watch the step count for A and then B. Choose **Cancel**
+to stop verification and keep the previous plots. Wait for the controls
+to return before trying again.
 Use **New comparison** to try different settings in a separate window.
 Change just the mass, for example, and choose **Compare A and B** there.
 The original file and edits in the first window stay intact.

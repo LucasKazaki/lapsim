@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from concurrent.futures import CancelledError
 import tkinter as tk
 from dataclasses import dataclass, field
 from math import degrees, isfinite, radians
@@ -174,12 +175,54 @@ class _HistoryJob(_LabJob):
         self.run_id = run_id
         self.error: Exception | None = None
 
+        self._progress: tuple[str, int, int] | None = None
+        self.cancel_requested = False
+        self.cancelled = False
+
+    @property
+    def progress(self) -> tuple[str, int, int] | None:
+        with self._lock:
+            return self._progress
+
+    def request_cancel(self) -> bool:
+        # Serialize the request with publication. A completed result belongs to
+        # this job even if the Tk poll has not yet observed the worker exit.
+        with self._lock:
+            if (self.cancel_requested or self._terminal is not None
+                    or self.error is not None or self.start_error is not None):
+                return False
+            self.cancel_requested = True
+            return True
+
+    def _checkpoint(self, side: str, completed: int, total: int) -> None:
+        # A single latest value keeps the worker independent of the Tk clock.
+        with self._lock:
+            self._progress = (side, completed, total)
+            if self.cancel_requested:
+                raise CancelledError
+
     def run(self) -> None:
-        if self.claim():
-            try:
-                self._terminal = (self._token, verify_lab_record(self.run_id))
-            except Exception as error:
-                self.error = error
+        if not self.claim():
+            return
+        with self._lock:
+            if self.cancel_requested:
+                self.cancelled = True
+                return
+        try:
+            result = verify_lab_record(self.run_id, progress=self._checkpoint)
+        except Exception as error:
+            with self._lock:
+                if isinstance(error, CancelledError) and self.cancel_requested:
+                    self.cancelled = True
+                else:
+                    self.error = error
+        else:
+            with self._lock:
+                # Also honor a request during the final report or file recheck.
+                if self.cancel_requested:
+                    self.cancelled = True
+                else:
+                    self._terminal = (self._token, result)
 
 
 class _ComparisonJob(_LabJob):
@@ -862,7 +905,7 @@ class DynamicsLab:
             self.history_button.configure(state="disabled")
         if isinstance(job, _HistoryJob):
             if self._history is not None:
-                self._history.busy(True)
+                self._history.busy(True, job.request_cancel)
         else:
             self.status.set("Calculating two four-wheel maneuvers…")
         try:
@@ -918,6 +961,11 @@ class DynamicsLab:
             if job is None or job.starting:
                 return
             if job.worker is not None and job.worker.is_alive():
+                if isinstance(job, _HistoryJob) and not self._close_requested:
+                    view = self._history
+                    progress = job.progress
+                    if view is not None and progress is not None and not job.cancel_requested:
+                        view.show_progress(*progress)
                 return
             if isinstance(job, _ComparisonJob) and job.start_error is None and (
                 job.result is None
@@ -949,7 +997,9 @@ class DynamicsLab:
         if self._close_requested or view is None or not view.window.winfo_exists():
             return
         view.busy(False)
-        if job.start_error is not None:
+        if job.cancelled:
+            view.cancelled()
+        elif job.start_error is not None:
             view.finish(None, "Could not start verification. Try again.")
         elif job.error is not None:
             message = str(job.error) if isinstance(job.error, ValueError) else "Could not replay this file."

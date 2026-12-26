@@ -8,6 +8,7 @@ synthetic model calculation, not a validated vehicle or a scored lap.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import partial
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version as distribution_version
 import json
@@ -17,7 +18,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from uuid import uuid4
 
 from lapsim.dynamics import (
@@ -224,7 +225,8 @@ def _validate_run_inputs(
 
 
 def _validate_serialized_payload(
-    payload: dict[str, Any], *, verify_replay: bool = True
+    payload: dict[str, Any], *, verify_replay: bool = True,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> None:
     """Reject a damaged or internally contradictory record after hash checking."""
 
@@ -348,7 +350,10 @@ def _validate_serialized_payload(
                         f"dynamics record run {label} residuals disagree with the saved states"
                     )
             if verify_replay:
-                replayed = run_planar_dynamics(
+                replay = run_planar_dynamics if progress is None else partial(
+                    run_planar_dynamics, progress=partial(progress, label),
+                )
+                replayed = replay(
                     config,
                     PlanarState(**initial),
                     controls,

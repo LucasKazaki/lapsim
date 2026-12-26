@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 from dataclasses import replace
 from hashlib import sha256
 from importlib.metadata import version as distribution_version
@@ -294,6 +295,104 @@ def test_lab_reopens_exact_snapshot_with_one_replay_per_side(local_lab, monkeypa
     assert "Synthetic model only" in report and "Provenance:" in report
     assert list(path.parent.iterdir()) == [path]
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("stop", [
+    ("A", 0), ("A", 1), ("A", 2), ("B", 0), ("B", 1), ("B", 2),
+])
+def test_lab_cancel_at_real_replay_boundary_and_retry(local_lab, monkeypatch, stop):
+    from lapsim.dynamics import planar
+    from lapsim.ui import lab_replay
+
+    verify, _, path = local_lab
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    ordinary = verify(path.stem)
+    step, report = planar._step_planar_with_status, lab_replay._report
+    holds = 0
+    reports = []
+
+    def counted_step(*args, **kwargs):
+        nonlocal holds
+        result = step(*args, **kwargs)
+        holds += 1
+        return result
+
+    def counted_report(*args, **kwargs):
+        reports.append(holds)
+        return report(*args, **kwargs)
+
+    monkeypatch.setattr(planar, "_step_planar_with_status", counted_step)
+    monkeypatch.setattr(lab_replay, "_report", counted_report)
+    expected = [
+        (label, done, 2, start + done)
+        for label, start in (("A", 0), ("B", 2)) for done in range(3)
+    ]
+    seen = []
+    cancelled = CancelledError()
+
+    def observe(label, done, total):
+        seen.append((label, done, total, holds))
+        if (label, done) == stop:
+            raise cancelled
+
+    with pytest.raises(CancelledError) as caught:
+        verify(path.stem, progress=observe)
+    assert caught.value is cancelled
+    cutoff = next(i for i, row in enumerate(expected) if row[:2] == stop)
+    assert seen == expected[:cutoff + 1]
+    assert holds == expected[cutoff][3] and not reports
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+    holds = 0
+    seen.clear()
+    stop = None
+    assert verify(path.stem, progress=observe) == ordinary
+    assert seen == expected and reports == [4]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("change", ["clear", "append"])
+def test_planar_progress_keeps_the_approved_controls(change):
+    inputs = _example()
+    controls = list(inputs["controls_a"])
+    seen = []
+
+    def observe(completed, total):
+        seen.append((completed, total))
+        if completed == 0:
+            if change == "clear":
+                controls.clear()
+            else:
+                controls.append(PlanarControls())
+
+    actual = run_planar_dynamics(
+        inputs["config"], inputs["initial_state"], controls, inputs["output_step_s"],
+        environment=inputs["environment"], progress=observe,
+    )
+    assert actual == inputs["run_a"]
+    assert seen == [(0, 2), (1, 2), (2, 2)]
+
+
+def test_lab_progress_is_not_acceptance(local_lab):
+    verify, payload, path = local_lab
+    seen = []
+
+    def observe(label, done, total):
+        seen.append((label, done, total))
+
+    # Even side B is checked for incompatible inputs before any integration.
+    payload["inputs"]["controls"]["B"][1]["external_force_x_n"] = 1.0
+    with pytest.raises(ValueError, match="Incompatible"):
+        verify(_save_modified(path, payload), progress=observe)
+    assert not seen
+
+    # Reporting the last integrated hold cannot authorize a stale final state.
+    payload["inputs"]["controls"]["B"][1]["external_force_x_n"] = 0.0
+    payload["runs"]["B"]["states"][-1]["x_m"] += 0.5
+    with pytest.raises(ValueError, match="numerical replay failed"):
+        verify(_save_modified(path, payload), progress=observe)
+    assert seen[-1] == ("B", 2, 2)
 
 
 def test_lab_road_warning_withholds_delta(local_lab):
@@ -800,3 +899,36 @@ def test_duplicate_lineage_keys_cannot_disagree_between_readers(local_lab):
         DynamicsComparisonRecord.load(target)
     with pytest.raises(ValueError):
         verify(record.run_id)
+
+
+def test_internal_stages_match_detailed_evaluations_and_retain_road_queries(monkeypatch):
+    from lapsim.dynamics import planar
+
+    road = PlanarRoad(valid_domain=RoadDomain(-2.0, 0.86, -2.0, 2.0))
+    data = _example(road=road)
+    evaluate = planar._evaluate
+    stages = []
+    outputs = []
+
+    def compare(*args, environment, stage_only):
+        result = evaluate(*args, environment=environment, stage_only=stage_only)
+        if stage_only:
+            detailed = evaluate(*args, environment=environment, stage_only=False)
+            assert isinstance(result, planar._IntegrationStage)
+            assert result.derivative == detailed.derivative
+            assert result.invalid_road_queries == detailed.invalid_road_queries
+            stages.append(result.invalid_road_queries)
+        else:
+            outputs.append(result)
+        return result
+
+    monkeypatch.setattr(planar, "_evaluate", compare)
+    run = run_planar_dynamics(
+        data["config"], data["initial_state"], data["controls_a"],
+        data["output_step_s"], environment=data["environment"],
+    )
+    assert run == data["run_a"]
+    assert tuple(outputs) == run.evaluations and len(outputs) == 2
+    assert all(e.road_valid and len(e.wheels) == 4 for e in outputs)
+    assert not run.road_valid and stages[0] == 0 and stages[-1] == 2
+    assert run.invalid_road_queries == sum(stages) + 2  # Final state is outside too.

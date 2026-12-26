@@ -140,7 +140,12 @@ damaged. Selection fills in the ID and leaves the plots in place.
 **Cancel** keeps your existing entry. For older files, use **Browse…** in
 the local dynamics folder or enter the full 64-character run ID.
 Select **Verify and plot**. The lab checks the content ID and recomputes both
-trajectories from their saved controls. No new save is made. A failure keeps
+trajectories from their saved controls. During replay the step counter
+restarts for each trajectory. Each step covers one saved control interval,
+including all of its internal integration steps. **Cancel** stops this
+verification at a checkpoint and discards partial results. Wait until the
+controls return before starting a fresh verification. A completed replay
+must still pass the numerical and file checks. No new save is made. A failure keeps
 the last verified plots under their original ID and leaves your edits alone.
 
 The blue solid and orange dashed lines show the two paths and yaw rates.

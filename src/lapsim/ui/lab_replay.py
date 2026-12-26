@@ -8,6 +8,7 @@ import json
 from math import ceil, degrees, isfinite
 from pathlib import Path
 import re
+from typing import Callable
 
 from lapsim import desktop
 from lapsim.dynamics import PlanarState, PlanarVehicleConfig, WHEEL_NAMES
@@ -242,8 +243,15 @@ def _report(data: dict, digest: str, legacy: bool) -> str:
     return "\n".join(lines)
 
 
-def verify_lab_record(run_id: str) -> tuple[str, dict]:
-    """Replay one bounded local record once per side and return the original plot data."""
+def verify_lab_record(
+    run_id: str, *, progress: Callable[[str, int, int], None] | None = None,
+) -> tuple[str, dict]:
+    """Replay one bounded local record once per side and return the original plot data.
+
+    Progress counts integrated holds per side, including the initial zero.
+    The last hold still precedes result and file checks. Raising
+    concurrent.futures.CancelledError in the callback aborts without a report.
+    """
     if not isinstance(run_id, str) or not re.fullmatch("[0-9a-f]{64}", run_id):
         raise ValueError("Enter a full lowercase four-wheel run ID.")
     try:
@@ -264,7 +272,10 @@ def verify_lab_record(run_id: str) -> tuple[str, dict]:
     except _BAD_INPUT:
         raise ValueError("Incompatible four-wheel lab record, inputs or replay workload.") from None
     try:
-        records._validate_serialized_payload(payload)
+        if progress is None:
+            records._validate_serialized_payload(payload)
+        else:
+            records._validate_serialized_payload(payload, progress=progress)
         original = record.to_dict()
         report = _report(original, sha256(data).hexdigest(), legacy)
     except _BAD_INPUT:
