@@ -593,3 +593,112 @@ def test_grip_map_clip_does_not_invent_edges(local_lab):
     fill, edges = _clip(Box(-100, 1, -1, 0), car, 95, 43.0)
     assert fill == (1, 87, 138, 130)
     assert set(edges) == {"xmax", "ymin", "ymax"}
+
+
+def _two_step_map(local_lab, road):
+    from lapsim.ui.lab_grip import grip_frames
+
+    verify, _, path = local_lab
+    record = capture_dynamics_comparison(**_example(road=road))
+    record.save(path.with_name(f"{record.run_id}.json"))
+    return grip_frames(verify(record.run_id)[1])
+
+
+def test_grip_jump_groups_simultaneous_changes_and_keeps_final_state(local_lab):
+    from lapsim.dynamics import RectangularGripPatch
+    from lapsim.ui.lab_grip_changes import GripChanges, change_line
+
+    # Both front wheels start on the inclusive edge, then exit together.
+    road = PlanarRoad(patches=(RectangularGripPatch(-0.1, 0.8, -1, 1, 0.0),))
+    frames = _two_step_map(local_lab, road)
+    changes = GripChanges(frames)
+    assert changes.indices == (1,)
+    assert changes.previous(0) is None and changes.next(0) == 1
+    assert changes.previous(1) is None and changes.next(1) is None
+    assert changes.previous(2) == 1 and changes.next(2) is None
+    assert changes.at(0) == changes.at(2) == ()
+    assert [change_line(c) for c in changes.at(1)] == [
+        "A FL · up · 0× → 1×", "A FR · up · 0× → 1×",
+        "B FL · up · 0× → 1×", "B FR · up · 0× → 1×",
+    ]
+    assert frames[1].time_s == 0.01 and frames[2].final
+
+
+def test_grip_jump_detects_one_ulp_only_on_the_wheel_that_changed(local_lab):
+    from math import nextafter
+
+    from lapsim.dynamics import RectangularGripPatch
+    from lapsim.ui.lab_grip_changes import GripChanges, change_line
+
+    value = nextafter(1.0, 0)
+    road = PlanarRoad(patches=(RectangularGripPatch(0.81, 1.0, -1, 0, value),))
+    changes = GripChanges(_two_step_map(local_lab, road))
+    assert [change_line(c) for c in changes.at(1)] == [
+        f"{side} FR · down · 1× → {value}×" for side in ("A", "B")
+    ]
+
+
+def test_grip_jump_skips_new_material_with_equal_grip(local_lab):
+    from lapsim.dynamics import RectangularGripPatch
+    from lapsim.ui.lab_grip_changes import GripChanges
+
+    road = PlanarRoad(patches=(RectangularGripPatch(0.81, 1, -1, 0, 1.0),))
+    frames = _two_step_map(local_lab, road)
+    assert [f.cars[0].contacts[1].zone for f in frames] == ["base", "patch", "final"]
+    changes = GripChanges(frames)
+    assert not changes.indices
+    for i in range(3):
+        assert changes.previous(i) is None and changes.next(i) is None
+
+
+def test_grip_jump_excludes_domain_fallback_in_either_direction(local_lab):
+    from lapsim.dynamics import RectangularGripPatch
+    from lapsim.ui.lab_grip_changes import GripChanges
+
+    road = PlanarRoad(
+        patches=(RectangularGripPatch(-1, 1, -1, 1, 0.4),),
+        valid_domain=RoadDomain(-0.79, 0.81, -1, 1),
+    )
+    frames = _two_step_map(local_lab, road)
+    assert [c.zone for c in frames[0].cars[0].contacts] == ["patch", "patch", "outside", "outside"]
+    assert [c.zone for c in frames[1].cars[0].contacts] == ["outside", "outside", "patch", "patch"]
+    assert not GripChanges(frames).indices
+
+
+def test_grip_jump_search_does_not_wrap_or_interpolate(local_lab):
+    from lapsim.ui.lab_grip import grip_frames
+    from lapsim.ui.lab_grip_changes import GripChanges
+
+    verify, _, path = local_lab
+    start, _, end = grip_frames(verify(path.stem)[1])
+    # B changes alone at two nonadjacent indices. Leave A unchanged.
+    a, b = start.cars
+    rr = replace(b.contacts[-1], grip=0.8, zone="patch")
+    b_low = replace(b, contacts=(*b.contacts[:-1], rr))
+    frames = tuple(
+        replace(start, index=i, time_s=i * 0.01, cars=(a, b_low if 2 <= i < 6 else b))
+        for i in range(7)
+    ) + (replace(end, index=7, time_s=0.07),)
+    changes = GripChanges(frames)
+    assert changes.indices == (2, 6)
+    assert changes.next(2) == changes.next(5) == 6
+    assert changes.previous(6) == changes.previous(3) == 2
+    assert changes.previous(7) == 6 and changes.at(7) == ()
+    assert [(c.side, c.wheel, c.direction) for i in (2, 6) for c in changes.at(i)] == [
+        ("B", "RR", "down"), ("B", "RR", "up"),
+    ]
+    for i in (-1, 8, True):
+        with pytest.raises(ValueError):
+            changes.next(i)
+
+
+def test_grip_jump_rejects_mixed_identity_or_ambiguous_clock(local_lab):
+    from lapsim.ui.lab_grip import grip_frames
+    from lapsim.ui.lab_grip_changes import GripChanges
+
+    verify, _, path = local_lab
+    start, second, terminal = grip_frames(verify(path.stem)[1])
+    for bad in (replace(second, time_s=0), replace(second, time_s=float("nan")),
+                replace(second, run_id="other"), replace(second, index=2)):
+        with pytest.raises(ValueError):
+            GripChanges((start, bad, terminal))

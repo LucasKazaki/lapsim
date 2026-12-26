@@ -180,6 +180,41 @@ def _lab_pair(root, app, errors):
     lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
     assert lab._closed and not lab._view_traces and not lab.window.winfo_exists()
 
+    # One longer comparison with both patch edges inside the saved trajectory.
+    # Keep the two short runs and the close-while-pending case independent.
+    button.invoke()
+    root.update()
+    long_lab, = (child for child in app._dynamics_labs if not child._closed)
+    assert long_lab.window.winfo_viewable() and not long_lab.patch_enabled.get()
+    change(long_lab.config_vars["mass_kg"], "310", long_lab)
+    change(long_lab.maneuver_vars["steering_angle_deg"], "0", long_lab)
+    change(long_lab.maneuver_vars["duration_s"], "8.0", long_lab)
+    for key, value in (("x_min_m", "25"), ("x_max_m", "55"),
+                       ("y_min_m", "-20"), ("y_max_m", "20")):
+        change(long_lab.environment_vars[key], value, long_lab)
+    toggle, = (w for w in long_lab._walk_widgets(long_lab.window)
+               if isinstance(w, tk.Checkbutton) and w.cget("text") == "Enable low-grip rectangle")
+    toggle.invoke()
+    assert long_lab.patch_enabled.get() and long_lab.run_button.cget("state") == "normal"
+    long_lab.run_button.invoke()
+    trip = long_lab._comparison
+    assert trip is not None and trip.worker is not None and trip.settings.step_count == 800
+    assert long_lab.run_button.cget("state") == "disabled"
+    deadline = time.monotonic() + 60
+    while long_lab._comparison is not None and time.monotonic() < deadline:
+        root.update()
+        assert not errors, errors
+        time.sleep(0.01)
+    assert long_lab._comparison is None and not trip.worker.is_alive()
+    assert trip.result[3] is None and long_lab.settings is trip.settings
+    assert not long_lab.view_note.get() and long_lab.canvas.get_tk_widget().winfo_viewable()
+    journey = directory / (trip.result[2] + ".json")
+    assert journey != saved and journey.stem[:12] in long_lab.status.get()
+    assert set(directory.iterdir()) == {saved, journey} and saved.read_bytes() == before
+    original = journey.read_bytes(), journey.stat().st_mtime_ns
+    long_lab.window.tk.call(long_lab.window.protocol("WM_DELETE_WINDOW"))
+    assert long_lab._closed and not long_lab._view_traces and not long_lab.window.winfo_exists()
+
     # Start a new default pair. Close the desktop while it still owns the
     # comparison, without assuming that its OS thread is still computing.
     button.invoke()
@@ -199,10 +234,11 @@ def _lab_pair(root, app, errors):
     assert not fresh._view_traces and not app._dynamics_labs
     assert saved.read_bytes() == before
     other = directory / (pending.result[2] + ".json")
-    assert saved != other and set(directory.iterdir()) == {saved, other}
+    assert (journey.read_bytes(), journey.stat().st_mtime_ns) == original
+    assert saved != other and other != journey and set(directory.iterdir()) == {saved, other, journey}
     print("LAB_SAVES=" + json.dumps({
         str(mass): [path.stem, sha256(path.read_bytes()).hexdigest()]
-        for mass, path in ((320, saved), (300, other))
+        for mass, path in ((320, saved), (300, other), (310, journey))
     }))
 
 
@@ -509,17 +545,162 @@ def _inspect_grip_map(root, view, data):
     return samples
 
 
-def _lab_history(root, app, errors):
-    """Reopen both actual records in the new desktop without touching current settings."""
+def _grip_changes(data):
+    """Scan adjacent saved intervals directly, independent of the UI's index."""
+    runs = data["runs"]
+    assert data["wheel_order"] == ["front_left", "front_right", "rear_left", "rear_right"]
+    assert runs["A"]["times_s"] == runs["B"]["times_s"]
+    groups = {}
+    for i in range(1, len(runs["A"]["times_s"]) - 1):
+        changes = []
+        for side in ("A", "B"):
+            rows = runs[side]["evaluations"]
+            for wheel, old, new in zip(("FL", "FR", "RL", "RR"),
+                                       rows[i-1]["wheels"], rows[i]["wheels"], strict=True):
+                before, after = old["road_friction_multiplier"], new["road_friction_multiplier"]
+                if before != after:
+                    changes.append([side, wheel, "up" if after > before else "down", before, after])
+        if changes:
+            groups[i] = changes
+    return groups
+
+
+def _jump_sample(view, data, groups, index):
+    """One step lands on a whole group, with chronological changes in either direction."""
+    cursor = view.cursor
+    assert cursor.tabs.index("current") == 2 and cursor.scale.get() == index
+    assert cursor.grip.canvas.winfo_viewable() and cursor.grip.details.winfo_viewable()
+    assert cursor.change_label.winfo_viewable()
+    assert cursor.change_label.cget("text") == cursor.change_note.get()
+    for button, name, enabled in (
+        (cursor.previous_change_button, "Previous change", any(i < index for i in groups)),
+        (cursor.next_change_button, "Next change", any(i > index for i in groups)),
+    ):
+        assert button.winfo_viewable() and button.cget("text") == name
+        assert button.cget("state") == ("normal" if enabled else "disabled")
+    clock = data["runs"]["A"]["times_s"]
+    final = index == len(clock) - 1
+    kind = "final state" if final else "interval start"
+    assert cursor.clock.get() == f"Sample {index} / {len(clock)-1} · {clock[index]} s · {kind}"
+    lines = cursor.grip.details.get("1.0", "end-1c").splitlines()
+    assert lines[:2] == ["Run ID: " + data["run_id"], f"Sample {index} · {clock[index]} s · {kind}"]
+    assert [line for line in lines if line.startswith("• ")] == [
+        f"• {side} {wheel} · {sign} · {old:g}× → {new:g}×"
+        for side, wheel, sign, old, new in groups.get(index, ())
+    ]
+    if final:
+        assert cursor.change_note.get() == "Final state · no grip sample."
+        assert "Final state only. No grip or forces at this boundary." in lines
+    elif not groups:
+        assert cursor.change_note.get() == "No grip changes recorded." and cursor.change_note.get() in lines
+    elif index in groups:
+        changes = groups[index]
+        _, _, sign, before, after = changes[0]
+        assert all(change[2:] == [sign, before, after] for change in changes)
+        label = (", ".join(f"{c[0]} {c[1]}" for c in changes) + " ·"
+                 if len(changes) <= 2 else f"{len(changes)} wheels")
+        assert cursor.change_note.get() == f"Grip map · {label} {sign} · {before:g}× → {after:g}×"
+    else:
+        assert cursor.change_note.get() == f"Grip map · {len(groups)} samples with changes"
+    # Both marker plots, the road readout, and the forces table share the clock.
+    forces = cursor.details.get("1.0", "end-1c").splitlines()
+    assert forces[0] == "Run ID: " + data["run_id"]
+    for side, run in data["runs"].items():
+        for tag in ("path_" + side, "yaw_" + side):
+            x0, y0, x1, y1 = view.canvas.coords("cursor_" + tag)
+            x, y = view.canvas.coords(tag)[2*index:2*index+2]
+            assert abs((x0 + x1)/2 - x) < 1e-6 and abs((y0 + y1)/2 - y) < 1e-6
+        for n, label in enumerate(("FL", "FR", "RL", "RR")):
+            marker, = cursor.grip.canvas.find_withtag(f"grip_{side}_{label}")
+            tags = cursor.grip.canvas.gettags(marker)
+            if final:
+                assert "state" in tags and "Final state only" in forces[1]
+                continue
+            wheel = run["evaluations"][index]["wheels"][n]
+            grip = wheel["road_friction_multiplier"]
+            zone = "patch" if grip == 0.6 else "base"
+            assert zone in tags
+            row, = (r for r in map(str.split, lines) if r[:2] == [side, label])
+            assert row[4:] == [zone, f"{grip:.7g}"]
+            row, = (r for r in map(str.split, forces) if r[:2] == [side, label])
+            assert row[2:5] == [f"{wheel['local_force_x_n']:+.7g}",
+                                f"{wheel['local_force_y_n']:+.7g}", f"{grip:.7g}"]
+
+
+def _navigation(root, view, path, verify):
+    """Visit every real change both ways, without stepping through hundreds of samples."""
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    digest = sha256(raw).hexdigest()
+    report = view.report.get("1.0", "end-1c")
+    assert view.report.winfo_viewable() and view.report.cget("state") == "disabled"
+    assert report.startswith(f"Four-wheel replay verified\nRun ID: {path.stem}\nFile SHA-256: {digest}\n")
+    assert "800 intervals · 801 states per run" in report and "Previous" not in view.report_title.get()
+    assert "Grip patch: 0.6× · X [25, 55] m · Y [-20, 20] m" in report
+    groups = _grip_changes(data)
+    indices = list(groups)
+    assert indices == [166, 175, 319, 320, 326, 327, 328]
+    assert [len(group) for group in groups.values()] == [4, 4, 2, 2, 2, 1, 1]
+    cursor = view.cursor
+    assert cursor.tabs.index("current") == 0 and cursor.scale.get() == 0
+    cursor.tabs.select(2)
+    root.update()
+    _jump_sample(view, data, groups, 0)
+
+    def check(index):
+        root.update()
+        assert view.cursor is cursor and view.report.get("1.0", "end-1c") == report
+        _jump_sample(view, data, groups, index)
+        return cursor.scale.get()
+
+    def jump(button, expected):
+        button.invoke()
+        return check(expected)
+
+    next_change, previous = cursor.next_change_button, cursor.previous_change_button
+    forward = [jump(next_change, i) for i in indices]
+    jump(next_change, indices[-1])  # no wrap at the last change, before the terminal
+    cursor.scale.set(800)
+    check(800)
+    jump(next_change, 800)
+    reverse = [jump(previous, i) for i in reversed(indices)]
+    jump(previous, indices[0])
+
+    # A missing file must leave this selected map interactive at its current sample.
+    cursor.scale.set(247)
+    check(247)
+    missing = sha256(b"absent grip-navigation record").hexdigest()
+    assert not (path.parent / (missing + ".json")).exists()
+    _edit(view.entry, missing)
+    verify()
+    assert "missing or damaged" in view.status.get() and "Previous" in view.report_title.get()
+    check(247)
+    left = jump(previous, 175)
+    cursor.scale.set(247)
+    check(247)
+    right = jump(next_change, 319)
+    assert view.entry.get() == missing and "Previous" in view.report_title.get()
+    return dict(
+        run_id=path.stem, sha256=digest, report_sha256=sha256(report.encode()).hexdigest(),
+        states_per_car=801, forward=forward, reverse=reverse, terminal_previous=reverse[0],
+        groups=[dict(index=i, time_s=data["runs"]["A"]["times_s"][i], changes=group)
+                for i, group in groups.items()],
+        arbitrary=[left, 247, right], no_wrap=True, refusal_preserved=True,
+    )
+
+
+def _lab_history(root, app, errors, journey_id, journey_sha):
+    """Reopen the actual records in the new desktop without touching current settings."""
     import tkinter as tk
     from lapsim.experiments.dynamics_record import default_dynamics_run_directory
 
     directory = default_dynamics_run_directory().resolve(strict=True)
     assert directory.is_relative_to(Path.cwd().resolve())
     files = list(directory.iterdir())
-    assert len(files) == 2 and all(p.is_file() and not p.is_symlink() for p in files)
+    assert len(files) == 3 and all(p.is_file() and not p.is_symlink() for p in files)
     by_mass = {json.loads(p.read_bytes())["inputs"]["vehicle_config"]["mass_kg"]: p for p in files}
-    a, b = by_mass[320], by_mass[300]
+    a, b, journey = by_mass[320], by_mass[300], by_mass[310]
+    assert journey.stem == journey_id and sha256(journey.read_bytes()).hexdigest() == journey_sha
     button, = (w for w in app._walk_widgets(root)
                if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
     button.invoke()
@@ -659,7 +840,7 @@ def _lab_history(root, app, errors):
     before = snapshot()
     workers = []
 
-    def verify():
+    def verify(timeout=20):
         view.verify_button.invoke()
         job = lab._comparison
         assert job is not None and job.worker is not None
@@ -667,7 +848,7 @@ def _lab_history(root, app, errors):
         assert lab.run_button.cget("state") == view.entry.cget("state") == "disabled"
         view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
         assert view.window.winfo_exists()
-        until = time.monotonic() + 20
+        until = time.monotonic() + timeout
         while lab._comparison is not None and not errors and time.monotonic() < until:
             root.update()
             time.sleep(0.01)
@@ -728,7 +909,19 @@ def _lab_history(root, app, errors):
     assert view.cursor is not first_cursor and not first_cursor.scale.winfo_exists()
     assert not grip.canvas.winfo_exists()
     second["cursor"] = _inspect_wheels(root, view, b)
-    second["grip_map"] = _inspect_grip_map(root, view, json.loads(b.read_bytes()))
+    saved_b = json.loads(b.read_bytes())
+    second["grip_map"] = _inspect_grip_map(root, view, saved_b)
+    assert _grip_changes(saved_b) == {}
+    _jump_sample(view, saved_b, {}, 19)
+    for disabled in (view.cursor.previous_change_button, view.cursor.next_change_button):
+        disabled.invoke()
+        root.update()
+        _jump_sample(view, saved_b, {}, 19)
+    _edit(view.entry, journey_id)
+    verify(timeout=40)
+    navigation = _navigation(root, view, journey, verify)
+    navigation["unchanged_disabled"] = True
+    assert len(workers) == len(set(workers)) == 11 and all(not worker.is_alive() for worker in workers)
     assert lab._comparison is None and entry.get() == "325" and snapshot() == before
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
@@ -736,6 +929,7 @@ def _lab_history(root, app, errors):
     assert lab._closed and not lab.window.winfo_exists()
     print("LAB_HISTORY=" + json.dumps(dict(
         records=[first, second], boundaries=21, plotted_lines=8, drained=len(workers),
+        navigation=navigation,
         preserved=True, incompatible=True, damaged=True, resealed_refused=True,
         cursor_preserved=True, reversed_force_refused=True, changed_grip_refused=True,
         grip_map_preserved=True, changed_contact_refused=True, changed_patch_refused=True,
@@ -746,9 +940,12 @@ def _lab_history(root, app, errors):
 
 
 def _read_pairs():
+    from dataclasses import asdict
+    from lapsim.dynamics import PlanarVehicleConfig
     from lapsim.experiments.dynamics_record import (
         DynamicsComparisonRecord, default_dynamics_run_directory,
     )
+    from lapsim.ui.dynamics_lab import SYNTHETIC_CONFIG
 
     directory = default_dynamics_run_directory().resolve()
     assert directory.is_relative_to(Path.cwd().resolve())
@@ -760,20 +957,39 @@ def _read_pairs():
         assert (path.read_bytes(), path.stat().st_mtime_ns) == before
         data = record.to_dict()
         mass = data["inputs"]["vehicle_config"]["mass_kg"]
-        assert path.stem == record.run_id and mass in (300, 320)
+        assert path.stem == record.run_id and mass in (300, 310, 320)
         assert data["inputs"]["environment"]["wind_world_x_mps"] == (-5 if mass == 320 else 0)
         assert data["validity"]["both_runs_within_declared_road_domain"]
         assert set(data["runs"]) == {"A", "B"}
+        count = 800 if mass == 310 else 20
+        if mass == 310:
+            inputs = data["inputs"]
+            config = PlanarVehicleConfig(**(SYNTHETIC_CONFIG | {"mass_kg": 310.0}))
+            assert inputs["vehicle_config"] == asdict(config)
+            assert inputs["output_step_s"] == 0.01 and inputs["initial_state"]["u_mps"] == 12
+            assert inputs["equal_total_required"] is True
+            env = inputs["environment"]
+            assert env["wind_world_y_mps"] == 0 and env["air_density_kgpm3"] == 1.225
+            assert env["drag_area_m2"] == 0.8 and env["road"]["base_friction_multiplier"] == 1
+            assert env["road"]["valid_domain"] is None
+            assert env["road"]["patches"] == [dict(
+                x_min_m=25, x_max_m=55, y_min_m=-20, y_max_m=20,
+                friction_multiplier=0.6, material_id="assumed_low_grip",
+            )]
+            for side, torques in (("A", [0, 0, 120, 120]), ("B", [0, 0, 110, 130])):
+                assert len(inputs["controls"][side]) == count
+                assert all(ctrl["drive_torques_nm"] == torques and ctrl["steering_angles_rad"] == [0]*4
+                           for ctrl in inputs["controls"][side])
         for run in data["runs"].values():
-            assert run["times_s"] == [i * 0.01 for i in range(21)]
-            assert len(run["states"]) == 21 and len(run["evaluations"]) == 20
+            assert run["times_s"] == [i * 0.01 for i in range(count + 1)]
+            assert len(run["states"]) == count + 1 and len(run["evaluations"]) == count
             first = run["evaluations"][0]
             assert first["apparent_air_speed_mps"] == (17 if mass == 320 else 12)
             grip = [w["road_friction_multiplier"] for w in first["wheels"]]
             assert grip == ([1, 0.6, 1, 0.6] if mass == 320 else [1] * 4)
         evidence[str(int(mass))] = [record.run_id, sha256(before[0]).hexdigest()]
-    assert set(evidence) == {"300", "320"}
-    print("PAIR_REPLAY=" + json.dumps(evidence))
+    assert set(evidence) == {"300", "310", "320"}
+    print("PAIR_REPLAY=" + json.dumps(evidence, sort_keys=True))
 
 
 def _descendants(widget):
@@ -1003,7 +1219,7 @@ def _open_pair(root, app, expected_ids):
     return view
 
 
-def _reopen_comparison(root, run_a, run_b, baseline):
+def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
     """A fresh desktop after the writer and both individual replay processes exited."""
     import re
 
@@ -1115,7 +1331,7 @@ def _reopen_comparison(root, run_a, run_b, baseline):
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     assert _open_pair(root, app, ("", "")) is not view
-    _lab_history(root, app, errors)
+    _lab_history(root, app, errors, journey_id, journey_sha)
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert app._closed and not app._owned_after_ids and not errors, errors
     assert len(set(workers)) == 4 and all(not worker.is_alive() for worker in workers)
@@ -1379,9 +1595,9 @@ def _run(directory: Path) -> None:
     assert "PASS desktop switch:" in output
     saved = payload(output, "LAB_SAVES=")
     verified = payload(run(script, "--read-pairs"), "PAIR_REPLAY=")
-    assert saved == verified and set(verified) == {"300", "320"}
+    assert saved == verified and set(verified) == {"300", "310", "320"}
     print("FULL_COMPARE=" + json.dumps({
-        "replayed": verified, "states_per_car": 21, "trajectories": 4,
+        "replayed": verified, "states_per_car": 21, "navigation_states_per_car": 801, "trajectories": 6,
         "changed_inputs_marked": True, "chrono_provider": False,
         "closed_with_pending_result": True, "reader_exit": 0,
     }))
@@ -1436,10 +1652,12 @@ def _run(directory: Path) -> None:
         del car["path"]
     print("GARAGE=" + json.dumps(dict(comparison, damaged_preserved=True, profile_sha256=profile)))
     ids = [car["run_id"] for car in comparison["cars"]]
-    reopened = run(script, "--paired", *ids, receipt["run_id"])
+    reopened = run(script, "--paired", *ids, receipt["run_id"], *saved["310"])
     history = payload(reopened, "LAB_HISTORY=")
     for mass, item in zip(("320", "300"), history["records"], strict=True):
         assert [item["run_id"], item["sha256"]] == saved[mass]
+    navigation = history["navigation"]
+    assert [navigation["run_id"], navigation["sha256"]] == saved["310"]
     print("LAB_HISTORY=" + json.dumps(history))
     paired = payload(reopened, "PAIRED=")
     assert paired["run_ids"] == ids and paired["workers_drained"] == 4
@@ -1480,7 +1698,7 @@ if __name__ == "__main__":
         _garage(tk.Tk(), sys.argv[1])
     elif sys.argv[1:] == ["--read-pairs"]:
         _read_pairs()
-    elif len(sys.argv) == 5 and sys.argv[1] == "--paired":
+    elif len(sys.argv) == 7 and sys.argv[1] == "--paired":
         import tkinter as tk
         _reopen_comparison(tk.Tk(), *sys.argv[2:])
     elif len(sys.argv) == 1:

@@ -146,16 +146,27 @@ class _Cursor:
                 # Concentric markers keep both runs visible at a shared state.
                 self._tracks.append((marker, 6 if side == "A" else 3, points))
 
-        bar = tk.Frame(page)
-        bar.pack(fill="x", pady=(0, 6))
+        legend = tk.Frame(page)
+        legend.pack(fill="x")
         self.clock = tk.StringVar(page)
-        tk.Label(
-            bar, textvariable=self.clock, font="TkFixedFont", anchor="e",
-            width=max(len(label) for label, _ in self._rows) + 1,
-        ).pack(side="right", padx=(6, 0))
+        tk.Label(legend, textvariable=self.clock, font="TkFixedFont").pack(side="left")
+        self.change_note = tk.StringVar(page)
+        self.change_label = tk.Label(legend, textvariable=self.change_note, anchor="e")
+        self.change_label.pack(side="right", padx=(6, 0))
+
+        bar = tk.Frame(page)
+        bar.pack(fill="x", pady=(1, 4))
         self._index = tk.IntVar(page, 0)
+        self.previous_change_button = tk.Button(
+            bar, text="Previous change", command=lambda: self._jump(-1),
+        )
+        self.previous_change_button.pack(side="left", padx=(0, 4))
         self.previous_button = tk.Button(bar, text="Previous", command=lambda: self._step(-1))
         self.previous_button.pack(side="left")
+        self.next_change_button = tk.Button(
+            bar, text="Next change", command=lambda: self._jump(1),
+        )
+        self.next_change_button.pack(side="right", padx=(4, 0))
         self.next_button = tk.Button(bar, text="Next", command=lambda: self._step(1))
         self.next_button.pack(side="right")
         self.scale = tk.Scale(
@@ -186,6 +197,15 @@ class _Cursor:
     def _step(self, delta: int) -> None:
         self.scale.set(self.scale.get() + delta)
 
+    def _jump(self, direction: int) -> None:
+        changes = self.grip.changes
+        find = changes.previous if direction < 0 else changes.next
+        destination = find(self._index.get())
+        if destination is not None:
+            # The existing scale trace owns all updates, including on hidden tabs.
+            self.scale.set(destination)
+            self.grip.details.yview_moveto(0)
+
     def _refresh(self, *_args: str) -> None:
         index = self._index.get()
         clock, text = self._rows[index]
@@ -195,10 +215,17 @@ class _Cursor:
         self.clock.set(clock)
         self.previous_button.configure(state="normal" if index else "disabled")
         self.next_button.configure(state="normal" if index + 1 < len(self._rows) else "disabled")
+        changes = self.grip.changes
+        self.previous_change_button.configure(
+            state="disabled" if changes.previous(index) is None else "normal"
+        )
+        self.next_change_button.configure(
+            state="disabled" if changes.next(index) is None else "normal"
+        )
         self.details.configure(state="normal")
         self.details.replace("1.0", "end", text)
         self.details.configure(state="disabled")
-        self.grip.show(index)
+        self.change_note.set(self.grip.show(index))
 
 
 class LabHistory:
@@ -216,7 +243,7 @@ class LabHistory:
         self._unit = min(19, max(16, linespace))
         self.window.geometry("960x650")
         self.window.minsize(46 * self._unit + 32, 600)
-        panel = tk.Frame(self.window, padx=16, pady=12)
+        panel = tk.Frame(self.window, padx=16, pady=8)
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(1, weight=1)
         panel.rowconfigure(4, weight=1)
@@ -230,7 +257,7 @@ class LabHistory:
         self.browse_button = tk.Button(panel, text="Browse…", command=self._browse)
         self.browse_button.grid(row=0, column=3)
         actions = tk.Frame(panel)
-        actions.grid(row=1, column=0, columnspan=4, sticky="ew", pady=10)
+        actions.grid(row=1, column=0, columnspan=4, sticky="ew", pady=6)
         self.verify_button = tk.Button(actions, text="Verify and plot", command=self._verify)
         self.verify_button.pack(side="left")
         self.copy_button = tk.Button(actions, text="Copy ID", command=self._copy)
@@ -262,7 +289,7 @@ class LabHistory:
         canvas = tk.Canvas(
             page, width=46 * self._unit, height=13 * self._unit, highlightthickness=0,
         )
-        canvas.pack(pady=(0, 8))
+        canvas.pack(pady=(0, 3))
         if data is None:
             canvas.create_rectangle(
                 0, 0, 46 * self._unit, 13 * self._unit, fill="#f3f7fb", outline="",
