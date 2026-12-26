@@ -1,4 +1,4 @@
-"""Switch real desktop inputs, correct an invalid grid and save one baseline lap."""
+"""Exercise desktop controls and replay the saved baseline and Garage comparison."""
 
 from __future__ import annotations
 
@@ -235,6 +235,201 @@ def _read_pairs():
         evidence[str(int(mass))] = [record.run_id, sha256(before[0]).hexdigest()]
     assert set(evidence) == {"300", "320"}
     print("PAIR_REPLAY=" + json.dumps(evidence))
+
+
+def _descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from _descendants(child)
+
+
+def _garage(root, mode):
+    """Run each phase with a new interpreter and a real Tk root."""
+    from dataclasses import replace
+    import tkinter as tk
+
+    from lapsim.ui.app import LapSimDesktop
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
+    from lapsim.ui.garage import CAR_INPUT_KEYS, default_profile_path
+    from lapsim.ui.presets import VehicleSetup
+
+    store = default_profile_path().resolve()
+    assert store.is_relative_to(Path.cwd().resolve(strict=True))
+    assert default_profile_path().is_absolute()
+    original = None
+    if mode == "--damaged":
+        store.parent.mkdir(parents=True, exist_ok=True)
+        with store.open("xb") as stream:
+            stream.write(b"[]")
+        original = store.stat().st_mtime_ns
+
+    def failed(*exc):
+        traceback.print_exception(*exc)
+        root.destroy()
+
+    root.report_callback_exception = failed
+    app = LapSimDesktop(root)
+    root.update()
+    assert root.winfo_viewable()
+    profiles = app.profile_id_to_display
+    factory = profiles["prius_2026_le"]
+    assert app.profile_var.get() == factory
+    warning = app.profile_warning_label
+    mass = app.entry_by_key["mass_kg"]
+    stock = VehicleSetup()
+    loaded = replace(stock, mass_kg=stock.mass_kg + 75)
+    name = "Prius +75 kg"
+
+    if mode == "--damaged":
+        assert not app.saved_profiles and warning.winfo_ismapped()
+        assert "Saved profiles unavailable" in warning.cget("text")
+        assert str(store) in warning.cget("text")
+        _select(app.profile_menu, profiles["repository_baseline"])
+        _select(app.profile_menu, factory)
+        assert app.save_profile_button.cget("state") == app.delete_profile_button.cget("state") == "disabled"
+        assert app.run_button.cget("state") == "normal" and float(mass.get()) == stock.mass_kg
+    elif mode == "--save-profile":
+        assert not store.exists() and not warning.winfo_ismapped()
+        _edit(mass, str(loaded.mass_kg))
+        _edit(app.entry_by_key["torque_request_percent"], "65")
+
+        def name_profile():
+            dialog, = (w for w in root.winfo_children()
+                       if isinstance(w, tk.Toplevel) and w.title() == "Save car profile")
+            if not dialog.winfo_viewable():
+                root.after(20, name_profile)
+                return
+            entry, = (w for w in _descendants(dialog) if isinstance(w, tk.Entry))
+            ok, = (w for w in _descendants(dialog) if isinstance(w, tk.Button) and w.cget("text") == "OK")
+            _edit(entry, name)
+            ok.invoke()
+
+        root.after(100, name_profile)
+        app.save_profile_button.invoke()
+        saved, = app.saved_profiles.values()
+        assert saved.name == name and saved.setup() == loaded
+        assert set(saved.inputs) == set(CAR_INPUT_KEYS)
+        assert app.profile_var.get() == f"Saved: {name}"
+        print("PROFILE=" + sha256(store.read_bytes()).hexdigest())
+    else:
+        assert mode == "--compare-profile" and not warning.winfo_ismapped()
+        saved, = app.saved_profiles.values()
+        assert saved.setup() == loaded and saved.name == name
+        _select(app.profile_menu, profiles[saved.profile_id])
+        assert all(float(app.entry_by_key[k].get()) == getattr(loaded, k) for k in CAR_INPUT_KEYS)
+        _select(app.course_menu, next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID))
+        for key, value in (("solver_step_m", "1"), ("torque_request_percent", "80"),
+                           ("road_grip_percent", "100"), ("mass_kg", "1550")):
+            _edit(app.entry_by_key[key], value)
+        _select(app.compare_a_menu, factory)
+        _select(app.compare_b_menu, profiles[saved.profile_id])
+        root.update()
+        assert app.cell_count_text.get() == "Centerline grid: 392 cells"
+        comparison = _compare_profiles(root, app, (stock, loaded), saved.profile_id, SYNTHETIC_DEMO_COURSE_ID)
+        assert mass.get() == "1550"  # The unsaved draft did not replace either selected setup.
+        print("COMPARISON=" + json.dumps(dict(comparison, profile=sha256(store.read_bytes()).hexdigest())))
+
+    root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    assert app._closed and not app._owned_after_ids
+    if mode == "--damaged":
+        assert store.read_bytes() == b"[]" and store.stat().st_mtime_ns == original
+        # Only this exclusive synthetic fixture in the temporary home.
+        store.unlink()
+
+
+def _compare_profiles(root, app, setups, saved_id, course):
+    from dataclasses import asdict, replace
+    import tkinter as tk
+
+    import numpy as np
+
+    from lapsim.experiments import RunRecord, default_run_directory
+
+    app.compare_button.invoke()
+    job = app._lap_job
+    assert job is not None and job.kind == "comparison" and app.run_in_progress
+
+    def observe():
+        if app.run_in_progress:
+            root.after(20, observe)
+        else:
+            root.quit()
+
+    root.after(20, observe)
+    root.mainloop()
+    assert not job.worker.is_alive() and app._lap_job is None and job.terminal[2] is None
+    assert app.result_queue.empty()
+    (label_a, run_a), (label_b, run_b) = app._displayed_run_records
+    assert (label_a, label_b) == ("Car A", "Car B") and run_a != run_b
+    root.update()
+    window, = (w for w in root.winfo_children()
+               if isinstance(w, tk.Toplevel) and w.title() == "LapSim car comparison")
+    assert window.winfo_viewable()
+    energy, = (w for w in _descendants(window)
+               if isinstance(w, tk.Label) and w.cget("text") == "Net energy* (kWh)")
+    row = energy.grid_info()["row"]
+    shown = [energy.master.grid_slaves(row=row, column=i)[0].cget("text") for i in (1, 2, 3)]
+    window.destroy()
+    app.tab_buttons["Analysis"].invoke()
+    root.update()
+    assert app._active_tab == "Analysis" and app.canvas_widget.winfo_viewable()
+    assert min(app.canvas_widget.winfo_width(), app.canvas_widget.winfo_height()) > 1
+    _select(app.trace_menu, "Battery power")
+    _select(app.trace_axis_menu, "Time")
+    root.update()
+    app.canvas.draw()
+    assert app.speed_ax.get_ylabel() == "Battery power (kW)" and app.speed_ax.get_xlabel() == "Time (s)"
+    records = []
+    for (label, result), model, profile, run_id, line, style in zip(
+        app._comparison_results, setups, ("prius_2026_le", saved_id), (run_a, run_b),
+        app.speed_ax.lines, ("-", "--"), strict=True,
+    ):
+        assert result.completed and label == app.profile_id_to_display[profile]
+        assert line.get_label() == label and line.get_linestyle() == style
+        assert len(line.get_xdata()) == 392
+        np.testing.assert_array_equal(line.get_xdata(), result.telemetry["vehicle.time_s"])
+        np.testing.assert_array_equal(line.get_ydata(), np.asarray(result.telemetry["battery.power_w"]) * 0.001)
+        path = default_run_directory() / f"{run_id}.json"
+        data = RunRecord.load(path).to_dict()
+        config, settings = data["configuration"], data["settings"]
+        assert run_id == data["run_id"] and settings["profile_id"] == profile
+        assert settings["profile_label"] == label and settings["track"]["id"] == course
+        assert settings["solver"]["requested_maximum_cell_length_m"] == 1.0
+        assert settings["driver"]["torque_request_fraction"] == 0.8
+        assert settings["conditions"]["road_grip_multiplier"] == 1.0
+        assert settings["endurance_config"]["starting_speed_mps"] == result.starting_speed_mps
+        assert config["effective_vehicle_config"]["fields"]["mass_kg"] == model.mass_kg
+        assert config["user_overrides"] == (
+            asdict(replace(model, torque_request_fraction=0.8)) if profile == saved_id else None
+        )
+        raw = path.read_bytes()
+        records.append(dict(path=str(path), run_id=run_id, file_sha256=sha256(raw).hexdigest(),
+                            byte_count=len(raw), start_mps=result.starting_speed_mps, mass_kg=model.mass_kg,
+                            kwh=result.pack_energy_kwh, lap_s=result.lap_times_s[0]))
+    a, b = records
+    assert a["start_mps"] == b["start_mps"] > 0 and b["mass_kg"] - a["mass_kg"] == 75
+    # Fixed synthetic regression. The cars finish at different speeds.
+    assert a["kwh"] > b["kwh"] and a["lap_s"] < b["lap_s"]
+    np.testing.assert_allclose([a["kwh"], b["kwh"]], [0.04544196138, 0.04519692801], rtol=1e-5)
+    assert shown[0] == app.output_values["energy"].cget("text") and shown[0] != shown[1]
+    assert shown == [f"{a['kwh']:.5f}", f"{b['kwh']:.5f}", f"{b['kwh'] - a['kwh']:+.5f}"]
+
+    app.tab_buttons["Driver view"].invoke()
+    root.update()
+    assert app._active_tab == "Driver view" and app.driver_canvas.winfo_viewable()
+    prior = app.driver_playback
+    chosen = app.profile_id_to_display[saved_id]
+    _select(app.driver_replay_menu, f"B · {chosen}")
+    assert app.driver_playback is not None and app.driver_playback is not prior
+    assert app.driver_run_label.get() == f"Centerline · {chosen}"
+    app.saved_runs_button.invoke()
+    root.update()
+    details, = (w for w in _descendants(app._evidence_window) if isinstance(w, tk.Text))
+    text = details.get("1.0", "end")
+    assert "Could not read" not in text and run_a in text and run_b in text
+    return dict(cars=records, displayed_kwh=shown, plotted_points=[392, 392],
+                canvas_px=[app.canvas_widget.winfo_width(), app.canvas_widget.winfo_height()],
+                driver_label=app.driver_run_label.get())
 
 
 def _exercise(root, *, stop_first=False) -> None:
@@ -495,40 +690,55 @@ def _run(directory: Path) -> None:
         "closed_with_pending_result": True, "reader_exit": 0,
     }))
     receipt = payload(output, "RECEIPT=")
+
+    def verify_lap(receipt, report_path):
+        path = Path(receipt["path"])
+        assert path.resolve().is_relative_to(directory)
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        entry = path.lstat()
+        with path.open("rb") as stream:
+            handle = os.fstat(stream.fileno())
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_birthtime_ns")
+        differences = [
+            field for field in fields if getattr(entry, field, None) != getattr(handle, field, None)
+        ]
+        print("Path/handle differences", differences, flush=True)
+        run("-m", "lapsim.desktop", "--replay-retained-lap", str(path),
+            receipt["run_id"], receipt["file_sha256"], str(report_path))
+        report = json.loads(report_path.read_bytes())
+        assert report["status"] == "passed" and report["record_unchanged"] is True
+        assert report["file_sha256"] == receipt["file_sha256"] == sha256(before[0]).hexdigest()
+        assert report["run_id"] == receipt["run_id"]
+        assert report["record_bytes"] == receipt["byte_count"] == len(before[0])
+        replay = report["replay"]
+        assert replay["model_agreement"] is True and replay["replay_completed"] is True
+        assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 392
+        assert not replay["mismatch_reasons"] and len(replay["metrics"]) == 17
+        for metric in replay["metrics"]:
+            assert metric["passed"] is True
+            assert 0 <= metric["maximum_absolute_error"] <= metric["tolerance"]
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+        return report, differences
+
+    report, differences = verify_lap(receipt, directory / "replay.json")
     path = Path(receipt["path"])
-    assert path.resolve().is_relative_to(directory)
-    before = path.read_bytes(), path.stat().st_mtime_ns
-    entry = path.lstat()
-    with path.open("rb") as stream:
-        handle = os.fstat(stream.fileno())
-    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_birthtime_ns")
-    differences = [
-        field for field in fields if getattr(entry, field, None) != getattr(handle, field, None)
-    ]
-    print("Path/handle differences", differences, flush=True)
-    report_path = directory / "replay.json"
-    run("-m", "lapsim.desktop", "--replay-retained-lap", str(path),
-        receipt["run_id"], receipt["file_sha256"], str(report_path))
-    report = json.loads(report_path.read_bytes())
-    assert report["status"] == "passed" and report["record_unchanged"] is True
-    assert report["file_sha256"] == receipt["file_sha256"] == sha256(before[0]).hexdigest()
-    assert report["run_id"] == receipt["run_id"]
-    assert report["record_bytes"] == receipt["byte_count"] == len(before[0])
-    replay = report["replay"]
-    assert replay["model_agreement"] is True and replay["replay_completed"] is True
-    assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 392
-    assert not replay["mismatch_reasons"] and len(replay["metrics"]) == 17
-    for metric in replay["metrics"]:
-        assert metric["passed"] is True
-        assert 0 <= metric["maximum_absolute_error"] <= metric["tolerance"]
-    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     assert list(path.parent.iterdir()) == [path]
     print("STOP_RESTART=" + json.dumps(dict(
         stopped, path_handle_differences=differences, replay_samples=392, passing_metrics=17, file_sha256=receipt["file_sha256"],
-        record_bytes=len(before[0]), source_runtime_match=report["source_runtime_match"],
+        record_bytes=report["record_bytes"], source_runtime_match=report["source_runtime_match"],
         child_exits=[0, 0, 0],
         drained="job" if verify_job else "process groups" if os.name == "posix" else None,
     )))
+    run(script, "--damaged")
+    profile, = [s.split("=")[1] for s in run(script, "--save-profile").splitlines() if s.startswith("PROFILE=")]
+    comparison = payload(run(script, "--compare-profile"), "COMPARISON=")
+    assert comparison.pop("profile") == profile and len(bytes.fromhex(profile)) == 32
+    for index, car in enumerate(comparison["cars"]):
+        replay, _ = verify_lap(car, directory / f"comparison-{index}.json")
+        car["replayed"] = replay["replay"]["replayed_sample_count"]
+        car["metrics"] = len(replay["replay"]["metrics"])
+        del car["path"]
+    print("GARAGE=" + json.dumps(dict(comparison, damaged_preserved=True, profile_sha256=profile)))
     print(next(line for line in output.splitlines() if line.startswith("PASS desktop switch:")))
 
 
@@ -560,6 +770,9 @@ if __name__ == "__main__":
             except tk.TclError:
                 pass
             raise
+    elif sys.argv[1:] in (["--damaged"], ["--save-profile"], ["--compare-profile"]):
+        import tkinter as tk
+        _garage(tk.Tk(), sys.argv[1])
     elif sys.argv[1:] == ["--read-pairs"]:
         _read_pairs()
     elif len(sys.argv) == 1:

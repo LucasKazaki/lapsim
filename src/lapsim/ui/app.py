@@ -445,6 +445,7 @@ class LapSimDesktop:
     _handling_result = False
     _root_close: str | None = None
     _lab_close_retry: tuple[Any, ...] = ()
+    _profile_store_blocked = False
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -493,10 +494,7 @@ class LapSimDesktop:
         self._calculation_progress_after_id: str | None = None
         self.is_dark = tk.BooleanVar(value=False)
         self.profile_store = ProfileStore()
-        self.saved_profiles: dict[str, SavedCarProfile] = {
-            profile.profile_id: profile
-            for profile in self.profile_store.list_profiles()
-        }
+        self.saved_profiles: dict[str, SavedCarProfile] = {}
         self.builtin_profiles = {profile.profile_id: profile for profile in list_profiles()}
         self.profile_var = tk.StringVar()
         self.driving_mode_var = tk.StringVar(value="Centerline (default)")
@@ -941,6 +939,9 @@ class LapSimDesktop:
             wraplength=355, font=("Segoe UI", 9),
         )
         self.profile_description.pack(fill="x", pady=(5, 0))
+        self.profile_warning_label = tk.Label(
+            box, text="", anchor="w", justify="left", wraplength=355, font=FONT_BOLD,
+        )
 
     def _build_inputs(self, parent: tk.Widget) -> None:
         box = tk.LabelFrame(
@@ -1726,10 +1727,22 @@ class LapSimDesktop:
         self._draw_plots()
 
     def _refresh_profile_menus(self) -> None:
-        self.saved_profiles = {
-            profile.profile_id: profile
-            for profile in self.profile_store.list_profiles()
-        }
+        try:
+            profiles = self.profile_store.list_profiles()
+        except (OSError, ValueError) as error:
+            # Keep built-ins usable without treating an unreadable file as empty.
+            profiles = ()
+            self._profile_store_blocked = True
+            problem = "cannot read file" if isinstance(error, OSError) else "invalid file"
+            self.profile_warning_label.configure(text=(
+                f"Saved profiles unavailable ({problem}).\n{self.profile_store.path}\n"
+                "Back up the file, repair it or move it aside, then restart LapSim. "
+                "Built-in cars are available."
+            ))
+            self.profile_warning_label.pack(fill="x", pady=(5, 0))
+            self.save_profile_button.configure(state="disabled")
+            self.delete_profile_button.configure(state="disabled")
+        self.saved_profiles = {profile.profile_id: profile for profile in profiles}
         choices = [
             (f"Built-in: {info.name}", info.profile_id)
             for info in self.builtin_profiles.values()
@@ -1813,6 +1826,8 @@ class LapSimDesktop:
         self.status_text.set("Ready")
 
     def _save_profile(self) -> None:
+        if self._profile_store_blocked:
+            return
         profile_id = self.profile_display_to_id.get(self.profile_var.get())
         if profile_id != "prius_2026_le" and profile_id not in self.saved_profiles:
             messagebox.showinfo(
@@ -1834,12 +1849,19 @@ class LapSimDesktop:
             return
         try:
             saved = self.profile_store.save(name, setup)
-            self._refresh_profile_menus()
-            self._select_profile(saved.profile_id)
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             messagebox.showerror("Could not save profile", str(error), parent=self.root)
+            return
+        self._refresh_profile_menus()
+        if saved.profile_id in self.saved_profiles:
+            self._select_profile(saved.profile_id)
+        else:
+            self._select_profile("prius_2026_le")
+            self.status_text.set("Profile written but unavailable on reload. Check the profile file.")
 
     def _delete_profile(self) -> None:
+        if self._profile_store_blocked:
+            return
         profile_id = self.profile_display_to_id.get(self.profile_var.get())
         if profile_id not in self.saved_profiles:
             return
@@ -1848,7 +1870,14 @@ class LapSimDesktop:
             "Delete saved profile", f"Delete '{name}' from this computer?", parent=self.root
         ):
             return
-        self.profile_store.delete(profile_id)
+        try:
+            self.profile_store.delete(profile_id)
+        except (OSError, ValueError, KeyError) as error:
+            detail = "Profile no longer exists. Restart LapSim to reload." if isinstance(
+                error, KeyError
+            ) else str(error)
+            messagebox.showerror("Could not delete profile", detail, parent=self.root)
+            return
         self._refresh_profile_menus()
         self._select_profile("prius_2026_le")
 
@@ -3398,8 +3427,9 @@ class LapSimDesktop:
         self.profile_menu.configure(state=state)
         self.compare_a_menu.configure(state=state)
         self.compare_b_menu.configure(state=state)
-        self.save_profile_button.configure(state=state)
-        self.delete_profile_button.configure(state=state)
+        profile_state = "disabled" if self._profile_store_blocked else state
+        self.save_profile_button.configure(state=profile_state)
+        self.delete_profile_button.configure(state=profile_state)
         self.course_menu.configure(state=state)
         self.import_course_button.configure(state=state)
         self.driving_mode_menu.configure(state=state)
@@ -5538,7 +5568,7 @@ class LapSimDesktop:
             "peak_speed": f"{summary.peak_speed_kph:.1f}",
             "average_speed": f"{summary.average_speed_kph:.1f}",
             "distance": f"{summary.distance_m:.0f}",
-            "energy": f"{summary.pack_energy_kwh:.3f}",
+            "energy": f"{summary.pack_energy_kwh:.5f}",
             "lateral_g": f"{summary.peak_lateral_g:.2f}",
             "entry_speed": (
                 f"{result.starting_speed_mps * 3.6:.1f}"
@@ -5916,7 +5946,7 @@ class LapSimDesktop:
             ("Peak speed (km/h)", "peak_speed_kph", 1),
             ("Average speed (km/h)", "average_speed_kph", 1),
             ("Distance (m)", "distance_m", 0),
-            ("Net energy* (kWh)", "pack_energy_kwh", 3),
+            ("Net energy* (kWh)", "pack_energy_kwh", 5),
             ("Peak lateral (g)", "peak_lateral_g", 2),
         )
         for row_number, (label, field, places) in enumerate(rows, start=3):
