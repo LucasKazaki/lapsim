@@ -13,6 +13,42 @@ from lapsim.ui.presets import VehicleSetup
 
 
 class DesktopProfileTests(TestCase):
+    def test_invalid_vehicle_draft_identifies_field_and_preserves_inputs(self) -> None:
+        import tkinter as tk
+
+        from lapsim.ui.app import LapSimDesktop
+        from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID, load_course
+        from lapsim.ui.garage import CAR_INPUT_KEYS
+
+        tcl = tk.Tcl()
+        app = object.__new__(LapSimDesktop)
+        app.profile_var = tk.StringVar(tcl, value="Prius")
+        app.profile_display_to_id = {"Prius": "prius_2026_le"}
+        app.course_spec = next(c for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID)
+        app.track = load_course(app.course_spec.course_id)
+        setup = VehicleSetup(torque_request_fraction=0.8)
+        app.inputs = {k: tk.StringVar(tcl, value=str(getattr(setup, k))) for k in CAR_INPUT_KEYS}
+        app.inputs["torque_request_percent"] = tk.StringVar(tcl, value="80")
+        app.inputs["solver_step_m"] = tk.StringVar(tcl, value="1")
+        for key, bad, label in (
+            ("mass_kg", "", "Mass (kg)"),
+            ("peak_power_kw", "nan", "Net system power (kW)"),
+            ("wheelbase_m", "1e500", "Wheelbase (m)"),
+            ("tire_radius_m", "0", "Tire radius (m)"),
+            ("tire_mu", "-0.1", "Tire friction μ"),
+            ("drag_area_m2", "0.8 m²", "Drag area CdA (m²)"),
+            ("top_speed_kph", "inf", "Speed limit (km/h)"),
+        ):
+            with self.subTest(key=key):
+                app.inputs[key].set(bad)
+                with self.assertRaises(ValueError) as raised:
+                    app._read_run_inputs()
+                self.assertIn(label, str(raised.exception))
+                self.assertIn("positive", str(raised.exception))
+                self.assertEqual(app.inputs[key].get(), bad)
+                app.inputs[key].set(str(getattr(setup, key)))
+                self.assertEqual(app._read_run_inputs(), (setup, 1.0, 0.8))
+
     def test_non_file_is_never_a_writable_profile_store(self) -> None:
         with TemporaryDirectory() as directory:
             store = ProfileStore(Path(directory) / "profiles.json")
