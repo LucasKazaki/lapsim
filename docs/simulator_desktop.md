@@ -206,6 +206,20 @@ Decline to stay on the current cell. During a stepped lap the solver follows
 the selected centerline with the settings it started with. This is a single-car
 calculation. Completed-lap Play/Pause only moves through saved samples.
 
+### Work on a small screen
+
+The main window needs at least 984 × 666 pixels inside the window frame.
+It opens below its usual 1380 × 900 size when space is tight. Scroll through
+the car, course, and result cards on the left. The **Calculate** controls
+stay visible. In **Analysis**, use **Trace** to change the plotted quantity
+and choose **Time** or **Distance** for the horizontal axis.
+
+You can resize the window while **Step lap** is paused. Check the cell number
+and map marker before choosing **Next cell**. Resizing leaves the accepted
+cell and its readings unchanged. If display scaling or desktop panels leave
+less space than the minimum, use a larger available workspace. Separate lab
+windows have their own size requirements.
+
 ### Read calculation progress
 
 The fixed **Calculate** strip remains visible when the input panel scrolls.
@@ -503,8 +517,8 @@ The selected Prius or TREV model does not drive this pose trace. A
 diagnostic path, an unranked comparison, or a different course leaves the
 button unavailable. The WIP road condition is its own synthetic scenario,
 not a replay of the main AI trial's grip schedule; neither pose time is a
-ranked engineering lap result. The WIP tab scrolls so its preview controls
-and status remain reachable at the desktop's 1080 × 720 minimum size.
+ranked engineering lap result. The WIP tab scrolls vertically. Its wide
+preview controls may require a larger window than Analysis and Driver view.
 Changing either while idle clears only an old pose preview, not an ordinary
 lap replay. The pose preview is limited by
 target progress, simulated time, control-step count, and internal integration

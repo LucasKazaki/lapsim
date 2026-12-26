@@ -72,9 +72,10 @@ python scripts/bootstrap.py --launch
 python scripts/bootstrap.py --check --desktop
 ```
 
-The window starts at 1380 × 900 and permits resizing to 1080 × 720. The input
-panel scrolls on smaller displays. Leave a calculation running while using the
-plots; it computes in a worker thread.
+The main window opens to fit the display, up to 1380 × 900. Its smallest
+working area is 984 × 666 pixels. On a smaller screen, scroll the left column
+to reach the car, course, and lap results. **Calculate** stays in place so
+you can still step, resume, or stop. You can inspect the plots while a lap runs.
 
 <a id="a-repeatable-first-demonstration"></a>
 

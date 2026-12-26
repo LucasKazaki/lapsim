@@ -296,6 +296,131 @@ def test_missing_playback_channel_is_reported() -> None:
         )
 
 
+@pytest.mark.parametrize("dpi", (96, 120))
+def test_compact_desktop_keeps_controls_and_plot_labels_in_view(
+    dpi: int, record_testsuite_property,
+) -> None:
+    """Exercise a real Tk interpreter and rendered figures at two point scales."""
+    import json
+    import tkinter as tk
+
+    from lapsim.ui.app import LapSimDesktop
+    from lapsim.ui.course_catalog import COURSE_OPTIONS
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        pytest.skip(f"Tk display unavailable: {error}")
+        return
+    root.withdraw()
+    original = root.tk.call("tk", "scaling")
+    problems: list[str] = []
+    root.report_callback_exception = lambda _kind, exc, _tb: problems.append(str(exc))
+    try:
+        # Set pixels per point only in this Tk interpreter. Installed jobs use their own display.
+        root.tk.call("tk", "scaling", dpi / 72)
+        app = LapSimDesktop(root)
+        root.deiconify()
+        root.update()
+        scaling = float(root.tk.call("tk", "scaling"))
+        assert scaling * 72 == pytest.approx(dpi, abs=1)
+        views = []
+        assert root.minsize() == (984, 666)
+
+        def fits(widget) -> None:
+            assert widget.winfo_viewable()
+            w, h = widget.winfo_width(), widget.winfo_height()
+            x, y = widget.winfo_rootx(), widget.winfo_rooty()
+            assert w > 1 and h > 1, str(widget)
+            parent = widget.master
+            while parent is not None:
+                dx, dy = x - parent.winfo_rootx(), y - parent.winfo_rooty()
+                assert 0 <= dx <= parent.winfo_width() - w, (widget, parent, dx, w)
+                assert 0 <= dy <= parent.winfo_height() - h, (widget, parent, dy, h)
+                parent = parent.master
+            assert root.winfo_containing(x + w // 2, y + h // 2) is widget, widget
+
+        def select(button, choice: str) -> None:
+            menu = button["menu"]
+            index, = (i for i in range(menu.index("end") + 1)
+                      if menu.entrycget(i, "label") == choice)
+            menu.invoke(index)
+            root.update()
+
+        def plots() -> None:
+            assert app._active_tab == "Analysis" and app.canvas is not None
+            app.canvas.draw()
+            renderer = app.canvas.get_renderer()
+            w, h = app.canvas.get_width_height(physical=True)
+            bounds = []
+            for ax in (app.course_ax, app.speed_ax):
+                assert ax.bbox.width >= 40 and ax.bbox.height >= 40, ax.bbox
+                rect = ax.get_tightbbox(renderer)
+                bounds.append(rect)
+                # Tight layout can ignore the long dimension of axis labels.
+                for box in (rect, ax.yaxis.label.get_window_extent(renderer),
+                            ax.xaxis.label.get_window_extent(renderer)):
+                    assert 0 <= box.x0 < box.x1 <= w, (dpi, box, w, h)
+                    assert 0 <= box.y0 < box.y1 <= h, (dpi, box, w, h)
+            assert bounds[1].y1 < bounds[0].y0
+            assert app.course_spec.label in app.course_ax.get_title(loc="left")
+            assert app.course_ax.get_xlabel() == "Map X (m)"
+            assert app.course_ax.get_ylabel() == "Map Y (m)"
+            for widget in (app.trace_menu, app.trace_axis_menu, app.compare_a_menu,
+                           app.compare_b_menu, app.compare_button, app.course_warning_label):
+                fits(widget)
+
+        # Cross both the new and former lower bounds. Repeated resizing must
+        # preserve the trace selection, units and the fixed Calculate section.
+        for width, height in ((984, 666), (1080, 720), (1200, 830), (984, 666)):
+            if width + 24 > root.winfo_screenwidth() or height + 64 > root.winfo_screenheight():
+                if width == 984:
+                    pytest.skip("Desktop viewport requires a 1024 × 768 screen")
+                continue
+            root.geometry(f"{width}x{height}+0+0")
+            root.update()
+            assert (root.winfo_width(), root.winfo_height()) == (width, height)
+            for widget in (*app.tab_buttons.values(), app.stop_lap_button,
+                           app.step_lap_button, app.resume_lap_button,
+                           app.verify_lap_button, app.open_comparison_button,
+                           app.entry_by_key["solver_step_m"], app.footer_label):
+                fits(widget)
+            plots()
+            if app.trace_var.get() == "Speed":
+                select(app.trace_menu, "Longitudinal acceleration")
+                select(app.trace_axis_menu, "Time")
+                plots()
+            assert app.trace_var.get() == "Longitudinal acceleration"
+            assert " ".join(app.speed_ax.get_ylabel().split()) == "Longitudinal acceleration (g)"
+            assert app.speed_ax.get_xlabel() == "Time (s)"
+            app.tab_buttons["Driver view"].invoke()
+            root.update()
+            assert app.driver_canvas is not None
+            assert app.driver_canvas.winfo_width() >= 560
+            assert app.driver_canvas.winfo_height() >= 124
+            for widget in (app.driver_canvas, app.driver_play_button, app.driver_replay_menu,
+                           app.driver_progress, *app.driver_decision_title_labels):
+                fits(widget)
+            views.append(dict(
+                client=[width, height],
+                plot=[app.canvas_widget.winfo_width(), app.canvas_widget.winfo_height()],
+                driver=[app.driver_canvas.winfo_width(), app.driver_canvas.winfo_height()],
+            ))
+            app.tab_buttons["Analysis"].invoke()
+            root.update()
+        select(app.course_menu, COURSE_OPTIONS[1].label)
+        assert app.course_spec == COURSE_OPTIONS[1]
+        plots()
+        assert app._lap_job is None and not app.run_in_progress
+        assert not problems, problems
+        record_testsuite_property(f"desktop_layout_{dpi}", json.dumps(dict(
+            pixels_per_point=scaling, views=views,
+        )))
+    finally:
+        root.tk.call("tk", "scaling", original)
+        root.destroy()
+
+
 def test_desktop_tabs_and_playback_smoke() -> None:
     import time
     import tkinter as tk
