@@ -59,6 +59,14 @@ def _recent_runs(directory: Path) -> list[tuple[int, str]]:
     return nlargest(50, candidates())
 
 
+def _id_font(master: tk.Misc) -> font.Font:
+    """Fit a full digest without changing the desktop's named fonts."""
+    fixed = font.nametofont("TkFixedFont", root=master).copy()
+    if fixed.measure("0" * 64) > 576:
+        fixed.configure(size=-14)
+    return fixed
+
+
 class _RecentPicker:
     """A bounded, keyboard-accessible list of local names, never file contents."""
 
@@ -67,6 +75,8 @@ class _RecentPicker:
     ) -> None:
         self.window = window
         window.title("LapSim · Recent four-wheel comparisons")
+        window.geometry("920x300+24+40")
+        self._fixed = _id_font(window)
         panel = tk.Frame(window, padx=12, pady=10)
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(0, weight=1)
@@ -76,7 +86,7 @@ class _RecentPicker:
         ).grid(row=0, column=0, sticky="w", pady=(0, 6))
         self.listbox = tk.Listbox(
             panel, selectmode="browse", exportselection=False, takefocus=True,
-            font="TkFixedFont", width=87, height=min(10, max(4, len(runs))),
+            font=self._fixed, width=87, height=min(10, max(4, len(runs))),
         )
         self.listbox.grid(row=1, column=0, sticky="nsew")
         down = tk.Scrollbar(panel, command=self.listbox.yview)
@@ -223,9 +233,13 @@ class _Cursor:
         legend = tk.Frame(page)
         legend.pack(fill="x")
         self.clock = tk.StringVar(page)
-        tk.Label(legend, textvariable=self.clock, font="TkFixedFont").pack(side="left")
+        self._fixed = _id_font(page)
+        self.clock_label = tk.Label(legend, textvariable=self.clock, font=self._fixed)
+        self.clock_label.pack(side="left")
         self.change_note = tk.StringVar(page)
-        self.change_label = tk.Label(legend, textvariable=self.change_note, anchor="e")
+        self.change_label = tk.Label(
+            legend, textvariable=self.change_note, anchor="e", justify="right", wraplength=352,
+        )
         self.change_label.pack(side="right", padx=(6, 0))
 
         bar = tk.Frame(page)
@@ -315,47 +329,52 @@ class LabHistory:
         self.window.title("LapSim · Verify four-wheel history")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         linespace = font.nametofont("TkDefaultFont", root=parent).metrics("linespace")
-        self._unit = min(19, max(16, linespace))
-        self.window.geometry("960x650")
-        self.window.minsize(46 * self._unit + 32, 600)
-        panel = tk.Frame(self.window, padx=16, pady=8)
+        # Reserve room below the plots for the cursor, tabs and 154 px contact
+        # map even when the interpreter uses larger point sizes.
+        self._unit = min(17, max(16, linespace))
+        self.window.geometry("960x650+16+12")
+        self.window.minsize(920, 640)
+        self._fixed = _id_font(self.window)
+        panel = tk.Frame(self.window, padx=12, pady=5)
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(1, weight=1)
         panel.rowconfigure(4, weight=1)
         tk.Label(panel, text="Run ID").grid(row=0, column=0, sticky="w")
         self.entry = tk.Entry(
-            panel, width=65, font="TkFixedFont", validate="key", validatecommand=self._edit,
+            panel, width=65, font=self._fixed, validate="key", validatecommand=self._edit,
         )
         self.entry.grid(row=0, column=1, sticky="ew", padx=8)
         self.latest_button = tk.Button(panel, text="Latest", command=self._latest)
-        self.latest_button.grid(row=0, column=2, padx=(0, 6))
-        files = tk.Frame(panel)
-        files.grid(row=0, column=3)
-        self.recent_button = tk.Button(files, text="Recent…", command=self._recent)
-        self.recent_button.pack(side="left", padx=(0, 6))
-        self.browse_button = tk.Button(files, text="Browse…", command=self._browse)
-        self.browse_button.pack(side="left")
+        self.latest_button.grid(row=0, column=2)
+        # Give the ID field a dedicated row with Latest. A narrower entry can
+        # otherwise hide the end of a 64-character ID during verification.
         actions = tk.Frame(panel)
-        actions.grid(row=1, column=0, columnspan=4, sticky="ew", pady=6)
+        actions.grid(row=1, column=0, columnspan=3, sticky="ew", pady=3)
+        self.recent_button = tk.Button(actions, text="Recent…", command=self._recent)
+        self.recent_button.pack(side="left", padx=(0, 6))
+        self.browse_button = tk.Button(actions, text="Browse…", command=self._browse)
+        self.browse_button.pack(side="left", padx=(0, 6))
         self.verify_button = tk.Button(actions, text="Verify and plot", command=self._verify)
         self.verify_button.pack(side="left")
         self.copy_button = tk.Button(actions, text="Copy ID", command=self._copy)
         self.copy_button.pack(side="left", padx=8)
         self.status = tk.StringVar(self.window, "Choose a saved comparison or paste its full ID.")
-        tk.Label(
-            actions, textvariable=self.status, anchor="w", justify="left",
-            wraplength=32 * self._unit,
-        ).pack(side="left", fill="x", expand=True)
+        self.status_label = tk.Label(
+            actions, textvariable=self.status, anchor="w", justify="left", wraplength=370,
+        )
+        self.status_label.pack(side="left", fill="x", expand=True)
         self.report_title = tk.StringVar(self.window, "Four-wheel comparison")
-        tk.Label(
+        self.title_label = tk.Label(
             panel, textvariable=self.report_title, anchor="w", font="TkHeadingFont",
-        ).grid(row=2, column=0, columnspan=4, sticky="ew")
-        tk.Label(
+        )
+        self.title_label.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.legend_label = tk.Label(
             panel, text="A · solid blue     B · dashed orange     Independent axis scales · synthetic model",
             anchor="w",
-        ).grid(row=3, column=0, columnspan=4, sticky="ew", pady=(2, 6))
+        )
+        self.legend_label.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 3))
         self._holder = tk.Frame(panel)
-        self._holder.grid(row=4, column=0, columnspan=4, sticky="nsew")
+        self._holder.grid(row=4, column=0, columnspan=3, sticky="nsew")
         self._holder.columnconfigure(0, weight=1)
         self._holder.rowconfigure(0, weight=1)
         self._page = tk.Frame(self._holder)
@@ -366,7 +385,7 @@ class LabHistory:
         self, page: tk.Frame, text: str, data: dict | None,
     ) -> tuple[tk.Canvas, tk.Text, _Cursor | None]:
         canvas = tk.Canvas(
-            page, width=46 * self._unit, height=13 * self._unit, highlightthickness=0,
+            page, width=46 * self._unit, height=13 * self._unit, highlightthickness=0, bd=0,
         )
         canvas.pack(pady=(0, 3))
         if data is None:

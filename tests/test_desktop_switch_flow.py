@@ -138,9 +138,12 @@ def _fitted(widget, name, *, natural=True):
     if natural:
         needed = [widget.winfo_reqwidth(), widget.winfo_reqheight()]
         assert size[0] >= needed[0] and size[1] >= needed[1], (name, size, "requested", needed)
+    top = widget.winfo_toplevel()
     parent = widget.master
     while parent is not None:
         _inside(rect, _rect(parent), (name, str(parent)))
+        if parent is top:  # A Toplevel's owner does not clip that window.
+            break
         parent = parent.master
     return rect
 
@@ -594,6 +597,132 @@ def _step_laps(root, app, runs, errors, ordinary, record, evidence):
     )
 
 
+def _lab_window(window, name):
+    """Use real client bounds and, on Windows, the decorated window and work area."""
+    assert window.winfo_viewable(), name
+    client = _rect(window)
+    screen = [0, 0, window.winfo_screenwidth(), window.winfo_screenheight()]
+    frame, work = _windows_bounds(window) if sys.platform == "win32" else (None, screen)
+    _inside(work, screen, (name, "work area"))
+    _inside(frame or client, work, (name, "window"))
+    if frame is not None:
+        _inside(client, frame, (name, "client"))
+    return {"client": client, "frame": frame, "work": work}
+
+
+def _lab_resize(window, before, select=None):
+    """Exercise the supported minimum, or grow within available space if already there."""
+    opening = window.winfo_width(), window.winfo_height()
+    target = window.minsize()
+    if target == opening:
+        frame = before["frame"] or before["client"]
+        target = tuple(opening[i] + min(8, before["work"][i + 2] - frame[i + 2])
+                       for i in range(2))
+    assert target != opening, ("no resize space", before)
+    for name, size in (("resized", target), ("restored", opening)):
+        window.geometry(f"{size[0]}x{size[1]}")
+        if select is not None:
+            select(name)  # Share this configure cycle with the menu and time-slider redraw.
+        deadline = time.monotonic() + 2
+        window.update()
+        while (window.winfo_width(), window.winfo_height()) != size and time.monotonic() < deadline:
+            window.update()
+        window.update_idletasks()
+        assert (window.winfo_width(), window.winfo_height()) == size, (name, size, _rect(window))
+        yield name
+    assert _rect(window) == before["client"]
+
+
+def _lab_sidebar(lab):
+    """Reveal every actual editable input with the bound scrollbar, then return to the top."""
+    import tkinter as tk
+
+    canvas, bar = lab.settings_canvas, lab.settings_scrollbar
+    viewport = _fitted(canvas, "lab settings", natural=False)
+    _fitted(bar, "lab scrollbar", natural=False)
+    controls = [w for w in _descendants(canvas) if isinstance(w, (tk.Entry, tk.Checkbutton))]
+    variables = [*lab.maneuver_vars.values(), *lab.config_vars.values(), *lab.environment_vars.values(),
+                 *lab.torque_vars["A"], *lab.torque_vars["B"], lab.equal_total, lab.patch_enabled]
+    assert sorted(str(w.cget("textvariable" if isinstance(w, tk.Entry) else "variable"))
+                  for w in controls) == sorted(map(str, variables))
+    assert canvas.yview()[0] == 0 and canvas.yview()[1] < 1
+    _, start, _, end = canvas.bbox("all")
+    for control in sorted(controls, key=lambda w: w.winfo_rooty()):
+        if _rect(control)[3] > viewport[3]:
+            fraction = canvas.yview()[0] + (_rect(control)[1] - viewport[1] - 4) / (end - start)
+            bar.tk.call(bar.cget("command"), "moveto", fraction)
+            canvas.update_idletasks()
+        _fitted(control, ("setting", str(control)))
+    bar.tk.call(bar.cget("command"), "moveto", 1)
+    canvas.update_idletasks()
+    bottom = list(canvas.yview())
+    assert bottom[0] > 0 and bottom[1] == 1
+    last, = (w for w in controls if isinstance(w, tk.Entry) and
+             str(w.cget("textvariable")) == str(lab.config_vars["cornering_stiffness_n_per_rad"]))
+    row = {"viewport": viewport, "inputs": len(controls), "bottom": bottom,
+           "last": _fitted(last, "cornering stiffness"), "run": _fitted(lab.run_button, "fixed Compare")}
+    bar.tk.call(bar.cget("command"), "moveto", 0)
+    canvas.update_idletasks()
+    assert canvas.yview()[0] == 0
+    return row
+
+
+def _lab_layout(lab, name):
+    import tkinter as tk
+
+    row: dict = _lab_window(lab.window, name)
+    groups = (lab.header, lab.saved_actions, lab.toolbar, lab.metrics)
+    widgets = [w for group in groups for w in _descendants(group)
+               if isinstance(w, (tk.Button, tk.Checkbutton, tk.Label, tk.Menubutton))]
+    for widget in widgets:
+        if widget is not lab.view_notice or lab.view_note.get():
+            _fitted(widget, (name, widget.cget("text")))
+    assert all(w in widgets for w in (lab.component_study_button, lab.control_study_button,
+                                      lab.native_record_button, lab.history_button, lab.scenario_menu))
+    row["buttons"] = {key: _rect(getattr(lab, key + "_button"))
+                      for key in ("component_study", "control_study", "native_record", "history")}
+    row["metrics"] = _fitted(lab.metrics, (name, "metric panel"), natural=False)
+    row["scenario"] = _rect(lab.scenario_menu)
+    assert lab.status_label.cget("text") == lab.status.get()
+    assert lab.time_scale.cget("label") == "Time cursor"
+    row.update(compact=lab.compact_layout, run=_fitted(lab.run_button, "Compare"),
+               status=_fitted(lab.status_label, "lab status"),
+               timeline=_fitted(lab.time_scale, "lab timeline"), index=lab.time_index.get())
+    assert lab.canvas is not None
+    canvas = lab.canvas.get_tk_widget()
+    row["canvas"] = _fitted(canvas, "comparison plots", natural=False)
+    if lab.runs is not None:
+        car, index = ("B", 1) if name == "resized" else ("A", 0)
+        assert row["index"] == index and float(lab.time_scale.cget("to")) == 20
+        assert lab.inspected_scenario.get() == car
+        run = lab.runs[0 if car == "A" else 1]
+        assert lab.metric_values["time"].get() == f"{run.times_s[index]:.3f}"
+        assert lab.metric_values["forward"].get() == f"{run.states[index].u_mps:.3f}"
+        assert lab.ax_car.get_title(loc="left").startswith(f"Car {car} at {run.times_s[index]:.2f} s")
+        row.update(car=car, time_s=run.times_s[index])
+        renderer = lab.canvas.get_renderer()
+        bounds = [0, 0, float(renderer.width), float(renderer.height)]
+        assert abs(bounds[2] - canvas.winfo_width()) < 1 and abs(bounds[3] - canvas.winfo_height()) < 1
+        plots = {"bounds": bounds}
+        for key, axis in (("path", lab.ax_path), ("yaw", lab.ax_yaw),
+                          ("slip", lab.ax_slip), ("car", lab.ax_car)):
+            assert axis.get_title(loc="left") and axis.get_xlabel() and axis.get_ylabel(), (name, key)
+            plots[key] = list(map(float, axis.get_tightbbox(renderer).extents))
+            _inside(plots[key], bounds, (name, key, "plot with labels"))
+        # Four wheel markers, their four callouts, the front label and directional arrow.
+        assert len(lab.ax_car.lines) == 4 and len(lab.ax_car.texts) == 6
+        assert sum("grip×" in t.get_text() for t in lab.ax_car.texts) == 4
+        boxes = []
+        for artist in (*lab.ax_car.lines, *lab.ax_car.texts):
+            box = artist.get_window_extent(renderer)
+            _inside(box.extents, bounds, (name, str(artist)))
+            assert all(not old.overlaps(box) for old in boxes), (name, "overlap", str(artist), boxes, box)
+            boxes.append(box)
+        row["distinct_items"] = len(boxes)
+        row["plots"] = plots
+    return row
+
+
 def _lab_pair(root, app, errors):
     """Exercise the independent synthetic lab after changing the lap profile."""
     import tkinter as tk
@@ -610,6 +739,7 @@ def _lab_pair(root, app, errors):
     assert lab.native_record_button.cget("state") == "normal"
     assert lab.native_note.winfo_viewable() and "Chrono unavailable" in lab.native_note.cget("text")
     assert lab._study_host is None and not hasattr(lab, "full_study")
+    layout: dict = {"opening": _lab_layout(lab, "opening"), "settings": _lab_sidebar(lab)}
 
     def change(field, value, owner=lab):
         entry, = (w for w in owner._walk_widgets(owner.window)
@@ -649,6 +779,21 @@ def _lab_pair(root, app, errors):
     saved, = directory.glob("*.json")
     assert saved.stem == job.result[2] and saved.stem[:12] in lab.status.get()
     before = saved.read_bytes()
+    layout["run_id"] = saved.stem
+    layout["saved"] = _lab_layout(lab, "saved")
+    runs, status = lab.runs, lab.status.get()
+    metrics = {k: v.get() for k, v in lab.metric_values.items()}
+    def select(phase):
+        lab.time_scale.set(1 if phase == "resized" else 0)
+        _select(lab.scenario_menu, "B" if phase == "resized" else "A")
+
+    for phase in _lab_resize(lab.window, layout["saved"], select):
+        assert not errors and lab.runs is runs and lab.settings is job.settings, errors
+        assert lab.status.get() == status and "Inputs changed" in lab.view_note.get()
+        layout[phase] = _lab_layout(lab, phase)
+    assert metrics == {k: v.get() for k, v in lab.metric_values.items()}
+    assert labels == [t.get_text() for t in lab.ax_car.texts if "grip×" in t.get_text()]
+    assert layout["resized"]["canvas"] != layout["restored"]["canvas"]
     change(lab.config_vars["mass_kg"], "320.0")
     assert not lab.view_note.get()
     change(lab.environment_vars["wind_world_x_mps"], "-")
@@ -713,6 +858,7 @@ def _lab_pair(root, app, errors):
     other = directory / (pending.result[2] + ".json")
     assert (journey.read_bytes(), journey.stat().st_mtime_ns) == original
     assert saved != other and other != journey and set(directory.iterdir()) == {saved, other, journey}
+    print("LAB_LAYOUT_PAIR=" + json.dumps(dict(layout, closed=True)))
     print("LAB_SAVES=" + json.dumps({
         str(mass): [path.stem, sha256(path.read_bytes()).hexdigest()]
         for mass, path in ((320, saved), (300, other), (310, journey))
@@ -1166,6 +1312,49 @@ def _navigation(root, view, path, verify):
     )
 
 
+def _history_layout(view, name, run_id=None):
+    """Measure the active saved page, including tab and cursor controls, in its own Toplevel."""
+    row: dict = _lab_window(view.window, name)
+    buttons = ("latest", "recent", "browse", "verify", "copy")
+    row["buttons"] = {key: _fitted(getattr(view, key + "_button"), (name, key)) for key in buttons}
+    row["entry"] = _fitted(view.entry, (name, "ID"))
+    assert tuple(view.entry.xview()) == (0, 1), (name, "ID scrolled", view.entry.xview())
+    for key in ("status", "title", "legend"):
+        row[key] = _fitted(getattr(view, key + "_label"), (name, key))
+    assert view.status_label.cget("text") == view.status.get()
+    assert view.title_label.cget("text") == view.report_title.get()
+    canvas = view.canvas
+    row["plot"] = _fitted(canvas, (name, "saved plots"))
+    bounds = [0, 0, canvas.winfo_width(), canvas.winfo_height()]
+    for item in canvas.find_all():
+        if canvas.type(item) == "text":
+            _inside(canvas.bbox(item), bounds, (name, canvas.itemcget(item, "text")))
+    cursor = view.cursor
+    if run_id is None:
+        assert cursor is None
+        return row
+    assert cursor is not None and run_id[:12] in view.report_title.get()
+    assert view.report.get("2.0", "2.end") == "Run ID: " + run_id
+    row.update(run_id=run_id, index=cursor.scale.get(),
+               timeline=_fitted(cursor.scale, (name, "timeline")),
+               clock=_fitted(cursor.clock_label, (name, "clock")),
+               changes=_fitted(cursor.change_label, (name, "changes")),
+               tabs=_fitted(cursor.tabs, (name, "tabs"), natural=False))
+    for key in ("previous_change", "previous", "next", "next_change"):
+        row["buttons"][key] = _fitted(getattr(cursor, key + "_button"), (name, key))
+    assert cursor.clock_label.cget("text") == cursor.clock.get()
+    assert cursor.change_label.cget("text") == cursor.change_note.get()
+    assert [cursor.tabs.tab(i, "text") for i in range(3)] == ["Summary", "Wheel forces", "Grip map"]
+    page = cursor.tabs.index("current")
+    row["tab"] = page
+    content = (view.report, cursor.details, cursor.grip.details)[page]
+    row["text"] = _fitted(content, (name, "readout"), natural=False)
+    assert content.winfo_height() >= 40, (name, "short readout", row["text"])
+    if page == 2:
+        row["map"] = _fitted(cursor.grip.canvas, (name, "grip map"))
+    return row
+
+
 def _lab_history(root, app, errors, journey_id, journey_sha):
     """Reopen the actual records in the new desktop without touching current settings."""
     import tkinter as tk
@@ -1192,6 +1381,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     root.update()
     view = lab._history
     assert view is not None and view.window.winfo_viewable() and view.verify_button.winfo_viewable()
+    layout: dict = {"run_id": a.stem, "opening": _history_layout(view, "history opening")}
     view.latest_button.invoke()
     assert view.entry.get() == max((p.stat().st_mtime_ns, p.stem) for p in files)[1]
     assert lab._comparison is None
@@ -1394,7 +1584,9 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
 
     verify()
     first = _inspect_history(view, a)
+    layout["summary"] = _history_layout(view, "summary", a.stem)
     first["cursor"] = _inspect_wheels(root, view, a)
+    layout["wheels"] = _history_layout(view, "wheels", a.stem)
     saved_a = json.loads(a.read_bytes())
     first["grip_map"] = _inspect_grip_map(root, view, saved_a)
     first_cursor = view.cursor
@@ -1408,6 +1600,17 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     assert "Sample 14 / 20" in clock and a.stem in details
     canvas = view.canvas
     previous = view.report.get("1.0", "end-1c")
+    layout["grip"] = _history_layout(view, "grip", a.stem)
+    traces = [canvas.coords(item) for item in canvas.find_all()]
+    for phase in _lab_resize(view.window, layout["grip"]):
+        assert not errors and view.cursor is first_cursor and view.canvas is canvas, errors
+        assert view.entry.get() == a.stem and view.report.get("1.0", "end-1c") == previous
+        assert first_cursor.clock.get() == clock and first_cursor.details.get("1.0", "end-1c") == details
+        assert [canvas.coords(item) for item in canvas.find_all()] == traces
+        assert first_cursor.grip is grip and grip.details.get("1.0", "end-1c") == grip_text
+        assert _grip_frame(view, saved_a, 14) == first["grip_map"][3]
+        layout[phase] = _history_layout(view, phase, a.stem)
+    assert layout["resized"]["tabs"] != layout["restored"]["tabs"]
     removed = sha256(b"temporary missing selection").hexdigest()
     discarded = directory / (removed + ".json")
     with discarded.open("xb") as output:
@@ -1430,6 +1633,8 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         verify()
         assert expected in view.status.get(), view.status.get()
         assert "Previous" in view.report_title.get() and view.canvas is canvas
+        if rid == damaged:
+            layout["damaged"] = _history_layout(view, "damaged", a.stem)
         assert view.report.get("1.0", "end-1c") == previous
         assert view.cursor is first_cursor and first_cursor.scale.get() == 14
         assert first_cursor.grip is grip and grip.details.get("1.0", "end-1c") == grip_text
@@ -1460,16 +1665,19 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         disabled.invoke()
         root.update()
         _jump_sample(view, saved_b, {}, 19)
+    layout["second"] = _history_layout(view, "no grip changes", b.stem)
     choose_recent(journey_id)
     verify(timeout=40)
     navigation = _navigation(root, view, journey, verify)
     navigation["unchanged_disabled"] = True
+    layout["navigation"] = _history_layout(view, "jump after refusal", journey_id)
     assert len(workers) == len(set(workers)) == 11 and all(not worker.is_alive() for worker in workers)
     assert lab._comparison is None and entry.get() == "325" and snapshot() == before
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
     assert lab._closed and not lab.window.winfo_exists()
+    print("LAB_LAYOUT_HISTORY=" + json.dumps(dict(layout, closed=True)))
     print("LAB_HISTORY=" + json.dumps(dict(
         records=[first, second], boundaries=21, plotted_lines=8, drained=len(workers),
         navigation=navigation,
@@ -2421,6 +2629,13 @@ def _run(directory: Path) -> None:
     navigation = history["navigation"]
     assert [navigation["run_id"], navigation["sha256"]] == saved["310"]
     print("LAB_HISTORY=" + json.dumps(history))
+    lab_layout = payload(output, "LAB_LAYOUT_PAIR=")
+    history_layout = payload(reopened, "LAB_LAYOUT_HISTORY=")
+    assert lab_layout["run_id"] == history_layout["run_id"] == saved["320"][0]
+    assert history_layout["second"]["run_id"] == saved["300"][0]
+    assert history_layout["navigation"]["run_id"] == navigation["run_id"]
+    print("LAB_LAYOUT=" + json.dumps({"comparison": lab_layout, "history": history_layout},
+                                     separators=(",", ":")))
     paired = payload(reopened, "PAIRED=")
     assert paired["run_ids"] == ids and paired["workers_drained"] == 4
     print("PAIRED=" + json.dumps(paired))
