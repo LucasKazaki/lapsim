@@ -2609,11 +2609,302 @@ def _delete_home():
     """Allow only the fresh supervisor's synthetic Garage and run directory."""
     home = Path.cwd().resolve(strict=True)
     assert home.name.startswith("lapsim-delete-")
+    _check_garage_environment(home)
+    return home
+
+
+def _check_garage_environment(home):
     for key, child in (("HOME", ""), ("USERPROFILE", ""), ("LOCALAPPDATA", "local"),
                        ("XDG_DATA_HOME", "xdg"), ("MPLCONFIGDIR", "mpl")):
         folder = Path(os.environ[key])
         assert folder == folder.resolve() == home / child and folder.is_absolute()
+
+
+def _current_home():
+    home = Path.cwd().resolve(strict=True)
+    assert home.name.startswith("lapsim-current-")
+    _check_garage_environment(home)
     return home
+
+
+def _current_stamp(path):
+    assert path.resolve() == path and not path.is_symlink()
+    assert not list(path.parent.glob(".car_profiles_*.tmp"))
+    if not path.exists():
+        return None
+    assert path.is_file() and path.stat().st_nlink == 1
+    return path.read_bytes(), path.stat().st_mtime_ns
+
+
+def _current_prompt(root, app, name, *, cancel=False, error=None, change=None):
+    """Answer the actual askstring while it owns the grab. An invalid car must not ask."""
+    import tkinter as tk
+
+    button = app.save_profile_button
+    _show_setting(app, {}, "save", button)
+    assert button.cget("state") == "normal" and button.cget("text") == "Save current"
+    path = app.profile_store.path
+    previous = app.status_text.get()
+    signature, profiles = app._run_input_signature(), app.saved_profiles.copy()
+    expected = _current_stamp(path)
+    replies, failures = [], []
+    action = "Cancel" if cancel else "OK"
+
+    def prompts():
+        return [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == "Save car profile"]
+
+    def answer():
+        nonlocal pending, expected
+        try:
+            if time.monotonic() >= limit:
+                raise TimeoutError("Save current name prompt did not map and fit")
+            windows = prompts()
+            if windows:
+                dialog, = windows
+                assert name is not None
+                if dialog.winfo_viewable() and dialog.grab_current() is dialog:
+                    entry, = (w for w in _descendants(dialog) if isinstance(w, tk.Entry))
+                    buttons = {w.cget("text"): w for w in _descendants(dialog) if isinstance(w, tk.Button)}
+                    assert set(buttons) == {"OK", "Cancel"}
+                    widgets = (entry, *buttons.values())
+                    if all(w.winfo_viewable() and w.winfo_width() >= w.winfo_reqwidth()
+                           and w.winfo_height() >= w.winfo_reqheight() for w in widgets):
+                        for widget in widgets:
+                            _fitted(widget, "Save current name prompt")
+                            assert widget.cget("state") == "normal"
+                        assert app._run_input_signature() == signature and _current_stamp(path) == expected
+                        _edit(entry, name)
+                        if change is not None:
+                            change()
+                            expected = _current_stamp(path)
+                        buttons[action].invoke()
+                        replies.append(action)
+                        return
+            pending = root.after(15, answer)
+        except (AssertionError, AttributeError, KeyError, OSError, ValueError, tk.TclError) as exc:
+            failures.append(exc)
+            for dialog in prompts():
+                dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    limit = time.monotonic() + 5
+    pending = root.after(15, answer)
+    try:
+        button.invoke()
+    finally:
+        root.after_cancel(pending)
+    root.update()
+    assert not failures and not prompts() and replies == ([] if name is None else [action]), (failures, replies)
+    assert not app._closed and not app.run_in_progress and app._lap_job is None
+    status = app.status_text.get()
+    assert app.status_label.cget("text") == status
+    if error is not None or cancel:
+        assert app._run_input_signature() == signature and app.saved_profiles == profiles
+        assert _current_stamp(path) == expected
+        if cancel:
+            assert status == previous
+        else:
+            _fitted(app.status_label, "Garage save refusal")
+            assert error is not None and status != previous, status
+            assert status.startswith("Garage save: ") and error.casefold() in status.casefold(), status
+    else:
+        assert status == "Saved a new car profile.", status
+        assert app.profile_var.get() == f"Saved: {name}" and app._car_baseline == app._car_text()
+        assert len(app.saved_profiles) == len(profiles) + 1 and _current_stamp(path) != expected
+    return status
+
+
+def _current_lap(root, app, runs, profile):
+    """Keep a real saved result visible during subsequent refused Garage writes."""
+    from dataclasses import asdict
+
+    from lapsim.experiments import RunRecord
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
+
+    _show_setting(app, {}, "course", app.course_menu)
+    _select(app.course_menu, next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID))
+    for key, raw in (("torque_request_percent", "80"), ("road_grip_percent", "100")):
+        entry = app.entry_by_key[key]
+        _show_setting(app, {}, key, entry)
+        _edit(entry, raw)
+    _edit(app.entry_by_key["solver_step_m"], "1")
+    root.update()
+    assert app.cell_count_text.get() == "Centerline grid: 392 cells" and not _edit_snapshot(runs)
+    app.run_button.invoke()
+    job = app._lap_job
+    assert job is not None and job.kind == "single" and app.run_in_progress
+
+    def observe():
+        if app.run_in_progress:
+            root.after(20, observe)
+        else:
+            root.quit()
+
+    root.after(20, observe)
+    root.mainloop()
+    assert not job.worker.is_alive() and job.terminal[2] is None
+    assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+    app.tab_buttons["Analysis"].invoke()
+    root.update()
+    result, playback, receipt = app._last_result, app.driver_playback, app._displayed_save_receipt
+    assert result.completed and playback is not None and receipt is not None
+    assert receipt.path == runs / f"{receipt.run_id}.json"
+    snapshot = _edit_snapshot(runs)
+    assert set(snapshot) == {receipt.path}
+    raw, _ = snapshot[receipt.path]
+    assert len(raw) == receipt.byte_count and sha256(raw).hexdigest() == receipt.file_sha256
+    record = RunRecord.load(receipt.path).to_dict()
+    assert record["run_id"] == receipt.run_id and record["settings"]["profile_id"] == profile.profile_id
+    assert record["settings"]["track"]["id"] == SYNTHETIC_DEMO_COURSE_ID
+    assert record["settings"]["solver"]["requested_maximum_cell_length_m"] == 1.0
+    assert record["settings"]["driver"]["torque_request_fraction"] == 0.8
+    assert record["settings"]["conditions"]["road_grip_multiplier"] == 1.0
+    assert record["configuration"]["user_overrides"] == asdict(profile.setup(0.8))
+    assert record["telemetry"]["sample_count"] == 392 and record["result"]["completed_laps"] == 1
+
+    def traces():
+        return [(line.get_label(), line.get_xydata().tobytes()) for line in app.speed_ax.lines]
+
+    shown = traces()
+    assert shown and any(len(line.get_xdata()) == 392 for line in app.speed_ax.lines)
+
+    def retained():
+        assert app._last_result is result and app.driver_playback is playback
+        assert app._displayed_save_receipt is receipt and app._displayed_run_records == (("Lap result", receipt.run_id),)
+        assert app.canvas_widget.winfo_viewable() and traces() == shown and _edit_snapshot(runs) == snapshot
+
+    retained()
+    return {
+        "path": str(receipt.path), "run_id": receipt.run_id, "file_sha256": receipt.file_sha256,
+        "byte_count": receipt.byte_count, "mass_kg": profile.inputs["mass_kg"],
+        "lap_s": result.lap_times_s[0], "kwh": result.pack_energy_kwh,
+    }, retained
+
+
+def _current_saves(root, app, mode):
+    """Three real desktop launches, deliberately sequential under the same supervisor."""
+    from dataclasses import asdict, replace
+
+    from lapsim.experiments import default_run_directory
+    from lapsim.ui.garage import CAR_INPUT_KEYS, ProfileStore
+    from lapsim.ui.presets import VehicleSetup
+
+    home = _current_home()
+    path = app.profile_store.path
+    runs = default_run_directory()
+    assert path == path.resolve() == home / "local/LapSim/car_profiles.json"
+    assert runs == runs.resolve() == home / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
+    assert not app._profile_store_blocked and len(CAR_INPUT_KEYS) == 7
+    prior = app.profile_store.list_profiles()
+    assert app.saved_profiles == {p.profile_id: p for p in prior}
+    stock = VehicleSetup()
+    loaded = replace(stock, mass_kg=stock.mass_kg + 75)
+    first_values = _garage_values()
+    names = ("Current precision", "Current +75 kg", "Other writer")
+    setups = (VehicleSetup(**{k: float(v) for k, v in first_values.items()}), loaded, stock)
+    entries = app.entry_by_key
+
+    def fill(values):
+        for key, value in values.items():
+            widget = entries[key]
+            if key == "solver_step_m":
+                _fitted(widget, key, natural=False)
+            else:
+                _show_setting(app, {}, key, widget)
+            _edit(widget, value)
+        root.update()
+
+    def selected(profile):
+        assert app.profile_var.get() == app.profile_id_to_display[profile.profile_id]
+        assert {key: float(entries[key].get()) for key in CAR_INPUT_KEYS} == profile.inputs
+
+    def emit(**fields):
+        profiles = app.profile_store.list_profiles()
+        assert all(p.name == names[i] and p.setup() == setups[i] for i, p in enumerate(profiles))
+        state = _current_stamp(path)
+        assert state is not None
+        print("CURRENT=" + json.dumps({
+            "profiles": [asdict(p) for p in profiles], "digest": sha256(state[0]).hexdigest(),
+            "stamp": state[1], **fields,
+        }))
+
+    if mode == "--garage-current-first":
+        assert not prior and _current_stamp(path) is None and not _edit_snapshot(runs)
+        unfinished = {"solver_step_m": "1e-", "torque_request_percent": "8e-"}
+        fill({**first_values, **unfinished, "tire_radius_m": "3e-"})
+        radius = _current_prompt(root, app, None, error="radius")
+        assert "positive" in radius and entries["tire_radius_m"].get() == "3e-"
+        fill({"tire_radius_m": first_values["tire_radius_m"]})
+        _current_prompt(root, app, names[0], cancel=True)
+        assert not path.exists() and {k: entries[k].get() for k in CAR_INPUT_KEYS} == first_values
+        _current_prompt(root, app, names[0])
+        first, = app.profile_store.list_profiles()
+        selected(first)
+        assert all(entries[k].get() == value for k, value in unfinished.items())
+        assert not _edit_snapshot(runs)
+        emit(unfinished=unfinished, radius=radius)
+        return
+
+    for i, profile in enumerate(prior):
+        assert profile.name == names[i] and profile.setup() == setups[i]
+        _show_setting(app, {}, "profile", app.profile_menu)
+        _switch_profile(root, app, profile.profile_id, None)
+        selected(profile)
+    if mode == "--garage-current-reopen":
+        assert len(prior) == 3
+        emit(reloaded_fields=len(CAR_INPUT_KEYS))
+        return
+
+    assert mode == "--garage-current-second" and len(prior) == 1 and not _edit_snapshot(runs)
+    fill({k: repr(getattr(loaded, k)) for k in CAR_INPUT_KEYS})
+    # A second file handle in this process holds the real lock only for
+    # this attempt. The two successful Save current actions use distinct apps.
+    other = ProfileStore(path)
+    with other._writer_guard():
+        busy = _current_prompt(root, app, names[1], error="Garage is busy")
+    _current_prompt(root, app, names[1])
+    first, second = other.list_profiles()
+    assert first == prior[0] and second.setup() == loaded and first.profile_id != second.profile_id
+    selected(second)
+    lap, retained = _current_lap(root, app, runs, second)
+    original = path.read_bytes()
+    _current_prompt(root, app, "Cancelled", cancel=True)
+    retained()
+    duplicate = _current_prompt(root, app, first.name, error="already")
+    retained()
+
+    def substitute(raw):
+        assert _current_stamp(path) is not None and path.read_bytes() == original
+        path.write_bytes(raw)
+        assert path.read_bytes() == raw
+
+    def change_selected():
+        data = json.loads(original)
+        data["profiles"][1]["inputs"]["mass_kg"] += 1.0
+        substitute((json.dumps(data, indent=2) + "\n").encode())
+        same, changed = other.list_profiles()
+        assert same == first and changed.profile_id == second.profile_id and changed != second
+
+    messages = {"busy": busy, "duplicate": duplicate}
+    for key, change, reason in (
+        ("changed", change_selected, "changed on disk"),
+        ("malformed", lambda: substitute(b"[]"), "Cannot read the saved profiles"),
+    ):
+        messages[key] = _current_prompt(root, app, "Stale copy", error=reason, change=change)
+        retained()
+        # Refusal verified the injected bytes and stamp through dialog exit.
+        # Restore only this test's disposable file before the next attempt.
+        path.write_bytes(original)
+        assert other.list_profiles() == (first, second)
+
+    messages["external"] = _current_prompt(
+        root, app, "Late copy", error="changed on disk", change=lambda: other.save(names[2], stock),
+    )
+    retained()
+    selected(second)
+    previous, saved, external = other.list_profiles()
+    assert previous == first and saved == second and external.setup() == stock
+    assert app.saved_profiles == {p.profile_id: p for p in (first, second)}
+    emit(lap=lap, messages=messages, second_sha256=sha256(original).hexdigest())
 
 
 def _garage(root, mode):
@@ -2669,7 +2960,9 @@ def _garage(root, mode):
     loaded = replace(stock, mass_kg=stock.mass_kg + 75)
     name = "Prius +75 kg"
 
-    if mode == "--garage-delete-pair":
+    if mode.startswith("--garage-current-"):
+        _current_saves(root, app, mode)
+    elif mode == "--garage-delete-pair":
         saved, survivor, discard, clean = app.profile_store.list_profiles()
         assert saved.setup() == loaded and saved.name == name
         assert [p.name for p in (survivor, discard, clean)] == ["Untouched Prius", "Discard case", "Clean case"]
@@ -4397,8 +4690,48 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
     }, separators=(",", ":")))
 
 
+def _current_receipt(directory, run, script, payload, verify_lap):
+    assert directory.name.startswith("lapsim-current-") and not list(directory.iterdir())
+    path = directory / "local/LapSim/car_profiles.json"
+    runs = directory / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
+
+    def launch(role):
+        event = payload(run(script, "--garage-current-" + role), "CURRENT=")
+        state = _current_stamp(path)
+        assert state is not None and state[1] == event["stamp"] and sha256(state[0]).hexdigest() == event["digest"]
+        assert json.loads(state[0])["profiles"] == event["profiles"]
+        return event
+
+    start = launch("first")
+    first, = start["profiles"]
+    assert runs.resolve() == runs and not _edit_snapshot(runs)
+    saved = launch("second")
+    original, second, external = saved["profiles"]
+    assert original == first and len({p["profile_id"] for p in saved["profiles"]}) == 3
+    assert len({start["digest"], saved["second_sha256"], saved["digest"]}) == 3
+    lap = saved["lap"]
+    assert runs.resolve(strict=True) == runs and Path(lap["path"]) == runs / (lap["run_id"] + ".json")
+    records, store = _edit_snapshot(runs), _current_stamp(path)
+    assert set(records) == {Path(lap["path"])}
+    reopened = launch("reopen")
+    assert reopened["reloaded_fields"] == 7 and reopened["profiles"] == saved["profiles"]
+    assert _current_stamp(path) == store and _edit_snapshot(runs) == records
+    report, _ = verify_lap(lap, directory / "current-replay.json")
+    lap["replayed"], lap["metrics"] = report["replay"]["replayed_sample_count"], len(report["replay"]["metrics"])
+    del lap["path"]
+    assert _current_stamp(path) == store and _edit_snapshot(runs) == records
+    print("GARAGE_CURRENT=" + json.dumps({
+        "first": first, "second": second, "external": external, "first_sha256": start["digest"],
+        "second_sha256": saved["second_sha256"], "profile_sha256": reopened["digest"],
+        "unfinished": start["unfinished"], "messages": {"radius": start["radius"], **saved["messages"]},
+        "reloaded_fields": reopened["reloaded_fields"], "lap": lap, "cancelled": True,
+        "prior_preserved": True, "unchanged": True, "saved_separately": True, "reopened": True,
+    }, separators=(",", ":")))
+
+
 def _run(directory: Path, *, create_comparison: bool = False, protect_edits: bool = False,
-         garage_switch: bool = False, garage_close: bool = False, garage_delete: bool = False) -> None:
+         garage_switch: bool = False, garage_close: bool = False, garage_delete: bool = False,
+         garage_current: bool = False) -> None:
     # Windows may supply an 8.3 alias for the temp parent. Give both the
     # storage settings and the child cwd the same physical path.
     directory = directory.resolve(strict=True)
@@ -4420,7 +4753,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     assert not (garage_close and (create_comparison or protect_edits or garage_switch))
     assert not (garage_delete and (create_comparison or protect_edits or garage_switch or garage_close))
     short = create_comparison or protect_edits or garage_switch or garage_close or garage_delete
-    deadline = time.monotonic() + (60 if short else 160)
+    assert not (garage_current and short)
+    deadline = time.monotonic() + (60 if short or garage_current else 160)
     preview_phase = False
 
     def run(*args):
@@ -4438,6 +4772,9 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
             assert role in {"garage-close-save", "garage-close-reopen"}
         elif garage_delete:
             assert role in {"garage-delete-pair", "garage-delete-reopen", "replay-retained-lap"}
+        elif garage_current:
+            assert role in {"garage-current-first", "garage-current-second", "garage-current-reopen",
+                            "replay-retained-lap"}
         else:
             assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
                             "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
@@ -4570,6 +4907,9 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         return
     if garage_delete:
         _delete_receipt(directory, run, script, payload, verify_lap)
+        return
+    if garage_current:
+        _current_receipt(directory, run, script, payload, verify_lap)
         return
     stopped = payload(run(script, "--stop"), "STOP=")
     output = run(script, "--child")
@@ -4752,6 +5092,13 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--garage-delete"]:
         with TemporaryDirectory(prefix="lapsim-delete-", dir=Path.cwd()) as temp:
             _run(Path(temp), garage_delete=True)
+    elif sys.argv[1:] in (["--garage-current-first"], ["--garage-current-second"], ["--garage-current-reopen"]):
+        _current_home()
+        import tkinter as tk
+        _garage(tk.Tk(), sys.argv[1])
+    elif sys.argv[1:] == ["--garage-current"]:
+        with TemporaryDirectory(prefix="lapsim-current-", dir=Path.cwd()) as temp:
+            _run(Path(temp), garage_current=True)
     elif sys.argv[1:] == ["--read-pairs"]:
         _read_pairs()
     elif len(sys.argv) == 7 and sys.argv[1] == "--paired":

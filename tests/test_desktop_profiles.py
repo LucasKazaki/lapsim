@@ -222,7 +222,7 @@ class ProfileCopyTests(TestCase):
         self.store.path.write_text(json.dumps(document), encoding="utf-8")
         expected = {p.profile_id: p for p in self.store.list_profiles()}
         write = self.store._write
-        with patch.object(self.store, "_write", side_effect=lambda rows: write(rows[::-1])):
+        with patch.object(self.store, "_write", side_effect=lambda rows, **options: write(rows[::-1], **options)):
             loaded = save_profile_copy(self.store, expected, " New ", self.car)
         self.assertEqual(loaded, self.store.list_profiles())
         self.assertEqual([p.name for p in loaded], ["New", "Older", "Original"])
@@ -270,8 +270,8 @@ class ProfileCopyTests(TestCase):
         original = self.store.path.read_bytes()
         write = self.store._write
 
-        def changed(rows):
-            write(rows)
+        def changed(rows, **options):
+            write(rows, **options)
             document = json.loads(self.store.path.read_bytes())
             profiles = document["profiles"]
             if key == "missing":
@@ -299,8 +299,8 @@ class ProfileCopyTests(TestCase):
 
         write = self.store._write
 
-        def unreadable(rows):
-            write(rows)
+        def unreadable(rows, **options):
+            write(rows, **options)
             self.store.path.write_bytes(b"{")
 
         with patch.object(self.store, "_write", side_effect=unreadable) as writer:
@@ -333,10 +333,10 @@ class ProfileCopyTests(TestCase):
 
         write = self.store._write
 
-        def changed(rows):
+        def changed(rows, **options):
             # Simulate a writer rounding the returned profile and the file together.
             rows[-1].inputs["peak_power_kw"] = 144.7
-            write(rows)
+            write(rows, **options)
 
         with patch.object(self.store, "_write", side_effect=changed):
             with self.assertRaisesRegex(OSError, "written.*reload"):
@@ -418,3 +418,82 @@ class ProfileCopyTests(TestCase):
         kept, edited = self.store.list_profiles()
         self.assertEqual(kept, other)
         self.assertEqual(edited.inputs["peak_power_kw"], 144.7)
+
+    def test_all_profile_writers_refuse_contention_and_unlock_after_interrupt(self) -> None:
+        from lapsim.ui.garage import save_profile_copy
+
+        original = self.store.save("Original", self.car)
+        expected = {original.profile_id: original}
+        other = ProfileStore(self.store.path)
+        before = self.store.path.read_bytes(), self.store.path.stat().st_mtime_ns
+
+        with self.assertRaises(KeyboardInterrupt):
+            with other._writer_guard():
+                for op in (
+                    lambda: self.store.save("Direct", self.car),
+                    lambda: save_profile_copy(self.store, expected, "Copy", self.car),
+                    lambda: self.store.delete(original.profile_id),
+                    lambda: self.store.delete_selected(original.profile_id, expected, None),
+                    lambda: self.store.delete_selected(original.profile_id, expected, ("Edited", self.car)),
+                ):
+                    with self.assertRaisesRegex(OSError, "Garage is busy"):
+                        op()
+                    self.assertEqual((self.store.path.read_bytes(), self.store.path.stat().st_mtime_ns), before)
+                    self.assertEqual(list(self.store.path.parent.glob(".car_profiles_*")), [])
+                raise KeyboardInterrupt
+        saved = self.store.save("Retry", self.car)
+        self.assertEqual(other.list_profiles(), (original, saved))
+
+    def test_direct_save_and_delete_keep_intervening_profile(self) -> None:
+        original = self.store.save("Original", self.car)
+        other = ProfileStore(self.store.path)
+        write = self.store._write
+        expected = [original]
+
+        def intervene(rows, **options):
+            expected.append(other.save(f"Other {len(expected)}", self.car))
+            write(rows, **options)
+
+        with patch.object(self.store, "_write", side_effect=intervene):
+            with self.assertRaisesRegex(ValueError, "changed on disk"):
+                self.store.save("Stale", self.car)
+            self.assertEqual(self.store.list_profiles(), tuple(expected))
+            with self.assertRaisesRegex(ValueError, "changed on disk"):
+                self.store.delete(original.profile_id)
+            self.assertEqual(self.store.list_profiles(), tuple(expected))
+        self.assertEqual(list(self.store.path.parent.glob(".car_profiles_*")), [])
+
+    def test_bad_lock_target_refuses_without_replacing_the_garage(self) -> None:
+        lock = self.store.path.with_name(self.store.path.name + ".lock")
+        lock.mkdir()
+        with self.assertRaises(OSError):
+            self.store.save("New", self.car)
+        self.assertTrue(lock.is_dir())
+        self.assertFalse(self.store.path.exists())
+        self.assertEqual(list(self.store.path.parent.glob(".car_profiles_*")), [])
+
+    def test_verify_publication_under_lock_and_release_after_error(self) -> None:
+        first = self.store.save("Original", self.car)
+        other = ProfileStore(self.store.path)
+        read = Path.read_bytes
+        observed = []
+
+        def read_under_lock(path):
+            raw = read(path)
+            if path == self.store.path:
+                observed.append(json.loads(raw)["profiles"][-1]["name"])
+                with self.assertRaisesRegex(OSError, "Garage is busy"):
+                    # Use the real second handle without recursive publishing.
+                    with other._writer_guard():
+                        self.fail("Readback ran outside the Garage lock")
+                raise OSError("interrupted verification")
+            return raw
+
+        with patch.object(Path, "read_bytes", read_under_lock):
+            with self.assertRaisesRegex(OSError, "written.*verified"):
+                self.store.save("Committed", self.car)
+        self.assertEqual(observed, ["Committed"])
+        kept, committed = other.list_profiles()
+        self.assertEqual((kept, committed.name), (first, "Committed"))
+        after = other.save("After reload", self.car)
+        self.assertEqual(self.store.list_profiles(), (first, committed, after))

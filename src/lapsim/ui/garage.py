@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -128,8 +131,7 @@ class ProfileStore:
     ) -> SavedCarProfile:
         profiles, clean_name = self._prepare_copy(name, setup, expected)
         profile = self._new_profile(clean_name, setup, profiles)
-        profiles.append(profile)
-        self._write(profiles)
+        self._write([*profiles, profile], expected={p.profile_id: p for p in profiles})
         return profile
 
     @staticmethod
@@ -184,7 +186,7 @@ class ProfileStore:
         remaining = [profile for profile in profiles if profile.profile_id != profile_id]
         if len(remaining) == len(profiles):
             raise KeyError(profile_id)
-        self._write(remaining)
+        self._write(remaining, expected={p.profile_id: p for p in profiles})
 
     def delete_selected(
         self, profile_id: str, expected: dict[str, SavedCarProfile],
@@ -215,8 +217,39 @@ class ProfileStore:
             ) from error
         return reloaded, copy
 
+    @contextmanager
+    def _writer_guard(self) -> Iterator[None]:
+        """Hold a nonblocking, process-scoped file lock only during publication.
+
+        Keep the empty sidecar in place so that replacing the JSON cannot
+        give another LapSim writer a different lock.
+        """
+        lock = self.path.with_name(self.path.name + ".lock")
+        try:
+            handle = lock.open("x+b")
+        except FileExistsError:
+            if not S_ISREG(lock.lstat().st_mode):
+                raise OSError("Garage lock must be a regular file.") from None
+            handle = lock.open("r+b")
+        with handle:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    # Lock byte zero, even for an empty file. Closing releases it.
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise OSError("Garage is busy or cannot be locked. Try again later.") from error
+            if not os.path.samestat(os.fstat(handle.fileno()), lock.lstat()):
+                raise OSError("Garage lock changed on disk. Check the profile folder.")
+            yield
+
     def _write(
-        self, profiles: list[SavedCarProfile], *, expected: dict[str, SavedCarProfile] | None = None,
+        self, profiles: list[SavedCarProfile], *, expected: dict[str, SavedCarProfile],
     ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         document = {
@@ -234,16 +267,23 @@ class ProfileStore:
                 owner = os.fstat(file.fileno())
                 if file.write(raw) != len(raw):
                     raise OSError("Incomplete Garage write.")
-            if expected is not None:
-                # Recheck after staging. This detects observed changes, but
-                # cannot lock out a concurrent writer between check and replace.
+            with self._writer_guard():
+                # Detect a completed intervening edit while excluding new
+                # LapSim publications until replacement has finished.
                 self._current_profiles(expected)
-            if (
-                not os.path.samestat(owner, stage.lstat()) or stage.read_bytes() != raw
-                or not os.path.samestat(owner, stage.lstat())
-            ):
-                raise OSError("Could not verify the staged Garage.")
-            stage.replace(self.path)
+                if (
+                    not os.path.samestat(owner, stage.lstat()) or stage.read_bytes() != raw
+                    or not os.path.samestat(owner, stage.lstat())
+                ):
+                    raise OSError("Could not verify the staged Garage.")
+                stage.replace(self.path)
+                try:
+                    if self.path.read_bytes() != raw:
+                        raise ValueError("Published Garage bytes differ.")
+                except (OSError, ValueError) as error:
+                    raise OSError(
+                        "Garage written but could not be verified. Check the file before trying again."
+                    ) from error
         except BaseException as error:
             if owner is not None:
                 try:
@@ -261,8 +301,8 @@ def save_profile_copy(
 ) -> tuple[SavedCarProfile, ...]:
     """Save a separate car before switching and verify the entire reloaded Garage.
 
-    Match profiles by ID in any order. Another process can still write
-    between our read and the atomic replacement.
+    Match profiles by ID in any order. External editors and older versions
+    do not participate in the Garage writer lock.
     """
     saved = store._save(name, setup, expected=expected)
     requested = SavedCarProfile(
