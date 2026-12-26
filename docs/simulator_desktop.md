@@ -698,6 +698,13 @@ intact. Use **Copy ID** to reuse the ID in the entry. The two plotted paths
 show position in metres. The yaw-rate comparison uses degrees per second,
 with the final difference computed as B minus A.
 
+Choose **Wheel forces** to inspect both allocations. The slider and
+**Previous** and **Next** move through the saved samples. Wheel-frame
+forces are in newtons, with positive forward and left directions. Grip
+is a multiplier. The last state has no force evaluation. Step back once
+for the last interval start. A failed file selection keeps the previous
+cursor position, table and plots under their original run ID.
+
 The team course file is a 989 m fused GNSS/corrected-IMU recording registered
 to an earlier official centerline. It is not a surveyed ground-truth path or a
 confirmed 2026–27 competition layout. Its source stores centerline geometry,

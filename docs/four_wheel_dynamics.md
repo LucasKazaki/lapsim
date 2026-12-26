@@ -146,6 +146,30 @@ battery draw. Out-of-domain runs retain diagnostics with the difference withheld
 A missing domain means coverage is unknown. Runtime details describe provenance
 and a content hash alone cannot authenticate the author.
 
+### Inspect the saved wheel forces
+
+Open **Wheel forces** under the plots. Drag the time slider, or use
+**Previous** and **Next** for one saved sample at a time. The markers follow
+both cars on both plots. Sample 0 is the initial state. At sample i, the
+clock shows the recorded time in seconds and the table shows the forces at
+the **start** of interval i. The last sample has position and yaw rate only.
+Use **Previous** there to see the last recorded forces. No extra simulation
+step is taken to fill the final row.
+
+Each allocation has four rows in front-left, front-right, rear-left,
+rear-right order. Fx and Fy are signed wheel-frame forces in newtons, positive
+forward and left. Drive is the commanded wheel torque in N·m. Slip is the
+longitudinal slip ratio. Grip × is the road multiplier on tire friction.
+Cap is the limit on combined longitudinal and lateral force in newtons.
+A contact outside a declared domain carries a warning. The overall domain
+warning also covers queries between samples.
+
+For the 320 kg example above, leave the default 0.01 s output step. Open
+its save and compare samples 1 and 2, then 14 and 15. The front-right grip
+returns from 0.6 to 1 at 0.02 s and the rear-right at 0.15 s. At 0.20 s
+you reach the final state. Check the run ID in the table if a different
+selection is refused. The last verified comparison stays interactive.
+
 The desktop accepts bounded, constant-command lab runs with at most one
 grip patch, 2,000 intervals, 100,000 internal steps per side and a 64 MiB
 record. Early v1 comparisons omit both per-wheel radii and axle reactions.

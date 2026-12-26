@@ -295,6 +295,8 @@ def test_lab_reopens_exact_snapshot_with_one_replay_per_side(local_lab, monkeypa
 
 
 def test_lab_road_warning_withholds_delta(local_lab):
+    from lapsim.ui.lab_cursor import cursor_text
+
     verify, _, path = local_lab
     invalid = capture_dynamics_comparison(**_example(
         road=PlanarRoad(valid_domain=RoadDomain(-0.5, 0.5, -0.5, 0.5)),
@@ -304,10 +306,15 @@ def test_lab_road_warning_withholds_delta(local_lab):
     assert record == invalid.to_dict()
     assert "INVALID ROAD DOMAIN · A/B ranking withheld" in report
     assert "B − A:" not in report
+    _, details = cursor_text(record, 0)
+    assert details.count(" !") == 8 and "! Contact outside" in details
 
 
 def test_lab_legacy_defaults_only_for_consistently_older_records(local_lab):
+    from lapsim.ui.lab_cursor import cursor_text
+
     verify, payload, path = local_lab
+    _, current = verify(path.stem)
     for side in ("A", "B"):
         for control in payload["inputs"]["controls"][side]:
             del control["wheel_radii_m"]
@@ -316,6 +323,11 @@ def test_lab_legacy_defaults_only_for_consistently_older_records(local_lab):
     rid = _save_modified(path, payload)
     report, saved = verify(rid)
     assert "Legacy" in report and saved == payload | {"run_id": rid}
+    for i in (0, 1, 2):
+        clock, table = cursor_text(saved, i)
+        original_clock, original_table = cursor_text(current, i)
+        assert clock == original_clock
+        assert table.splitlines()[1:] == original_table.splitlines()[1:]
     payload["inputs"]["controls"]["B"][1]["wheel_radii_m"] = None
     with pytest.raises(ValueError, match="Incompatible"):
         verify(_save_modified(path, payload))
@@ -416,3 +428,60 @@ def test_lab_rejects_hard_link_without_touching_source(local_lab):
     with pytest.raises(ValueError, match="missing or damaged"):
         verify(path.stem)
     assert path.read_bytes() == original
+
+
+def test_cursor_uses_own_scenario_and_wheel_at_interval_start(local_lab):
+    from lapsim.ui.lab_cursor import cursor_text
+
+    verify, _, path = local_lab
+    _, saved = verify(path.stem)
+    clock, details = cursor_text(saved, 1)
+    assert clock == "Sample 1 / 2 · 0.01 s · interval start"
+    identity, axes, header, *rows = details.splitlines()
+    assert identity == "Run ID: " + path.stem
+    assert "+x forward, +y left" in axes and "slip is a ratio" in axes
+    assert " ".join(header.split()) == "Fx (N) Fy (N) Grip × Cap (N) Slip Drive (N·m)"
+    assert len(rows) == 8
+    for i, line in enumerate(rows):
+        side, label, fx, fy, grip, cap, slip, drive = line.split()
+        assert side == "AAAABBBB"[i] and label == ("FL", "FR", "RL", "RR")[i % 4]
+        wheel = saved["runs"][side]["evaluations"][1]["wheels"][i % 4]
+        assert fx == format(wheel["local_force_x_n"], "+.7g")
+        assert fy == format(wheel["local_force_y_n"], "+.7g")
+        assert slip == format(wheel["slip_ratio"], "+.7g")
+        assert float(grip) == 1 and float(cap) == pytest.approx(300 * 9.80665 * 1.5 / 4)
+        assert float(drive) == (0, 0, 10, 10, 0, 0, 8, 12)[i]
+    assert rows[2].split()[2] != rows[6].split()[2]
+    assert cursor_text(saved, 0)[1] != details
+    assert cursor_text(saved, 1)[1] == details
+
+
+def test_cursor_final_state_has_no_wheel_sample(local_lab):
+    from lapsim.ui.lab_cursor import cursor_text
+
+    verify, _, path = local_lab
+    _, saved = verify(path.stem)
+    clock, details = cursor_text(saved, 2)
+    assert clock == "Sample 2 / 2 · 0.02 s · final state"
+    assert "Final state only" in details and "Fx (N)" not in details and "Grip ×" not in details
+    for side in ("A", "B"):
+        state = saved["runs"][side]["states"][-1]
+        assert f"{side}   X {state['x_m']:.7g} m   Y {state['y_m']:.7g} m" in details
+
+
+def test_cursor_rejects_wrong_index_clock_and_order(local_lab):
+    from math import nextafter
+
+    from lapsim.ui.lab_cursor import cursor_text
+
+    verify, _, path = local_lab
+    _, saved = verify(path.stem)
+    for index in (-1, 3, True):
+        with pytest.raises(ValueError, match="boundary"):
+            cursor_text(saved, index)
+    saved["runs"]["B"]["times_s"][1] = nextafter(0.01, 0.0)
+    with pytest.raises(ValueError, match="clocks"):
+        cursor_text(saved, 1)
+    saved["wheel_order"].reverse()
+    with pytest.raises(ValueError, match="order"):
+        cursor_text(saved, 0)
