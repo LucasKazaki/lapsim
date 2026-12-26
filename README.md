@@ -295,7 +295,9 @@ studies. After restarting, choose **Four-wheel lab → Open saved A/B… → Lat
 and **Verify and plot** to replay both paths and compare their final yaw
 rates. Open **Wheel forces** and move the slider to inspect signed tire
 forces and grip at each recorded interval start. Switch to **Grip map**
-to see which tires are inside the patch at that same instant.
+to see which tires are inside the patch at that same instant. Use
+**Next change** or **Previous change** to jump to the samples where
+grip changed and see which tires gained or lost grip.
 See [saved comparisons](docs/four_wheel_dynamics.md#reopen-a-saved-comparison)
 for file selection, units and assumptions.
 

@@ -170,6 +170,24 @@ returns from 0.6 to 1 at 0.02 s and the rear-right at 0.15 s. At 0.20 s
 you reach the final state. Check the run ID in the table if a different
 selection is refused. The last verified comparison stays interactive.
 
+### Jump to a change in grip
+
+From sample 0 of the 320 kg example, press **Next change** twice to visit
+samples 2 and 15. **Previous change** takes you back to 2. A jump lands at
+the first recorded interval start with a different grip multiplier from
+the preceding interval. An edge crossing can occur between samples.
+The display uses the saved clock without estimating a crossing time.
+
+**Grip map** lists all the tires that changed at that sample for A and B.
+For example, “B RR · up · 0.6× → 1×” means the right rear tire on B
+returned to base grip. The arrow always follows time, even when you step
+back. A change in surface name alone is skipped. Readings outside the
+declared road do not count on either side of a change.
+
+Each button is disabled when there is no change in that direction.
+You can still move through any saved state with the slider, including
+the last state, and jump back to the last change from there.
+
 ### See where the tires meet the road
 
 Open **Grip map** at sample 14 in that example. FR (front right) has left
