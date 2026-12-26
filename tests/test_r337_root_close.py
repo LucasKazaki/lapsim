@@ -656,3 +656,189 @@ def test_root_close_during_child_finalizer_does_not_reenter(monkeypatch):
     c.tick()
     assert d._closed and not c.timers
     d.root.destroy.assert_called_once_with()
+
+
+def _with_edits(lab, decision="cancel"):
+    raw = {"config.mass_kg": "325.00", "equal_total": True}
+    lab._draft_baseline = {**raw, "config.mass_kg": "300"}
+    lab._draft_fields = Mock(side_effect=raw.copy)
+    lab._ask_draft = Mock(return_value=decision)
+    return raw
+
+
+@pytest.mark.parametrize("saved_lap", [False, True])
+@pytest.mark.parametrize("active", [False, True])
+def test_cancel_desktop_before_discarding_any_edits(monkeypatch, saved_lap, active):
+    c = _launch(monkeypatch) if saved_lap else _idle(monkeypatch)
+    d = c.d
+    d.progress_queue = ui.queue.Queue()
+    d.root.after_cancel.side_effect = c.timers.pop
+    b = _labs(monkeypatch, d)
+    first = b.open(busy=False)
+    _with_edits(first, "discard")
+    other = b.open(busy=active)
+    raw = _with_edits(other)
+    d._request_close()
+    if saved_lap:
+        c.worker.publish()
+        c.worker.live = False
+        c.tick()
+    if active:
+        assert d._root_close == "waiting" and other._close_requested
+        assert not first._ask_draft.called and not first._closed
+        worker, = b.workers
+        worker.publish()
+        worker.live = False
+        other.tick()
+        c.tick()
+    assert d._root_close is None and not d._closed and not d.run_in_progress
+    assert not first._closed and not other._closed
+    assert not first._close_requested and not other._close_requested
+    first._ask_draft.assert_called_once()
+    other._ask_draft.assert_called_once()
+    assert raw["config.mass_kg"] == "325.00" and len(c.timers) == 1
+    if saved_lap:
+        assert d._displayed_save_receipt is c.receipt
+        d._save_run_record.assert_called_once()
+    c.tick()
+    other._ask_draft.return_value = "discard"
+    d._request_close()
+    assert first._ask_draft.call_count == 2 and d._closed and not c.timers
+    assert len(b.workers) == int(active)
+
+
+def test_draft_save_failure_or_late_edit_keeps_all_labs(monkeypatch):
+    from lapsim.ui import lab_draft
+
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    first, later = b.open(busy=False), b.open(busy=False)
+    raw = _with_edits(first, "discard")
+    _with_edits(later, "save")
+    save = Mock(side_effect=OSError("Disk full"))
+    monkeypatch.setattr(lab_draft, "save_draft", save)
+    c.d._request_close()
+    assert not c.d._closed and not first._closed and not later._closed
+    assert c.d._root_close is None and len(c.timers) == 1
+    save.assert_called_once()
+    full.messagebox.showerror.assert_called_once()
+
+    def changed():
+        raw["config.mass_kg"] = "-"
+        return "discard"
+
+    later._ask_draft.side_effect = changed
+    c.d._request_close()
+    assert not first._closed and not later._closed and c.d._root_close is None
+    assert len(c.timers) == 1 and not b.workers
+
+
+def test_deferred_lab_close_cancel_restores_controls(monkeypatch):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    lab = b.open()
+    _with_edits(lab)
+    worker, = b.workers
+    assert lab._comparison.request_cancel()
+    lab.close()
+    assert lab._close_requested
+    worker.publish()
+    worker.live = False
+    lab.tick()
+    assert not lab._closed and not lab._close_requested
+    assert lab._comparison is None and not b.saves
+    lab.run_button.configure.assert_called_with(state="normal")
+    lab._ask_draft.assert_called_once()
+    lab._start_run()
+    assert len(b.workers) == 2
+
+
+@pytest.mark.parametrize("saved_lap", [False, True])
+def test_cancel_edit_after_root_teardown_failed(monkeypatch, saved_lap):
+    c = _launch(monkeypatch) if saved_lap else _idle(monkeypatch)
+    d = c.d
+    d.progress_queue = ui.queue.Queue()
+    d.root.after_cancel.side_effect = c.timers.pop
+    b = _labs(monkeypatch, d)
+    lab = b.open(busy=False)
+    raw = _with_edits(lab, "discard")
+    destroy = lab.window.destroy.side_effect
+    lab.window.destroy.side_effect = ui.tk.TclError("teardown interrupted")
+    d._request_close()
+    if saved_lap:
+        c.worker.publish()
+        c.worker.live = False
+        c.tick()
+    assert d._root_close == "waiting" and d._failed_lab_closes() == (lab,)
+    raw["config.mass_kg"] = "326"
+    lab._ask_draft.return_value = "cancel"
+    lab.window.destroy.side_effect = destroy
+    d._request_close()
+    c.tick()
+    assert lab._ask_draft.call_count == 2
+    assert not lab._closed and not lab._close_requested and d._root_close is None
+    assert not d.run_in_progress and len(c.timers) == 1
+    if saved_lap:
+        assert d._displayed_save_receipt is c.receipt
+        d._save_run_record.assert_called_once()
+    lab._ask_draft.return_value = "discard"
+    d._request_close()
+    assert lab._closed and d._closed and not c.timers
+
+
+def test_nested_history_verify_cannot_claim_lab_during_close_prompt(monkeypatch):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    lab = b.open(busy=False)
+    _with_edits(lab)
+    lab._history = Mock(choosing=False)
+    lab._history.window.winfo_exists.return_value = True
+
+    def nested():
+        lab._verify_history("a" * 64)
+        lab._start_run()
+        return "discard"
+
+    lab._ask_draft.side_effect = nested
+    lab.close()
+    assert lab._closed and lab._comparison is None and not b.workers
+
+
+def test_new_edits_after_local_teardown_failure_need_fresh_consent(monkeypatch):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    lab = b.open(busy=False)
+    raw = _with_edits(lab, "discard")
+    destroy = lab.window.destroy.side_effect
+    lab.window.destroy.side_effect = ui.tk.TclError("interrupted")
+    with pytest.raises(ui.tk.TclError):
+        lab.close()
+    lab.window.destroy.side_effect = destroy
+    raw["config.mass_kg"] = "301"
+    lab._ask_draft.return_value = "cancel"
+    lab.close()
+    assert not lab._closed and lab._ask_draft.call_count == 2 and not lab._close_requested
+    lab._ask_draft.return_value = "discard"
+    lab.close()
+    assert lab._closed and not b.workers
+
+
+def test_failed_deferred_lab_close_restores_compare_and_history(monkeypatch):
+    c = _idle(monkeypatch)
+    b = _labs(monkeypatch, c.d)
+    lab = b.open()
+    worker, = b.workers
+    lab.history_button = Mock()
+    lab.close()
+    lab.window.destroy.side_effect = ui.tk.TclError("interrupted")
+    worker.publish()
+    worker.live = False
+    with pytest.raises(ui.tk.TclError, match="interrupted"):
+        lab.tick()
+    assert lab._comparison is None and not lab._closed and not lab._close_requested
+    lab.run_button.configure.assert_called_with(state="normal")
+    lab.cancel_button.grid_remove.assert_called_once()
+    lab.run_button.grid.assert_called_once()
+    lab.history_button.configure.assert_called_once_with(state="normal")
+    lab.tick()
+    assert len(b.workers) == len(b.saves) == 1

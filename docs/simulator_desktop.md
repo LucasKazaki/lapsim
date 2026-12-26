@@ -753,6 +753,20 @@ stay in place, and you can retry with your current edits. During **Saving**,
 let the save finish and check the reported ID or error. Closing the window
 waits for the current operation, so use **Cancel** to stop it first.
 
+If you close a lab or exit LapSim with unsaved inputs, choose **Save draft**
+to keep editing later, **Discard** to leave those edits behind, or **Cancel**
+to stay open. Close waits for any active comparison to finish first. If you
+cancelled a comparison, your edits still need a decision. When several labs
+are open, cancelling the exit keeps them all open. Drafts already saved
+during that exit remain on disk.
+
+To continue, open **Four-wheel lab → Drafts…**. Select a snapshot by its
+UTC time, newest first, and choose **Resume in new lab**. The separate
+window restores even unfinished input text and inactive grip settings.
+Check the entries and choose **Compare A and B** to validate and run them.
+The saved draft stays available. **Open saved A/B…** lists calculated
+results separately.
+
 After comparing, choose A or B under **Inspect car**
 and move the time slider. Match the wheel labels to the car diagram. Resizing
 the window keeps the selected car and sample. If you edit the inputs, the
@@ -786,8 +800,8 @@ the lab reports that outcome.
 
 To try a variation, check the full ID in the verified summary and choose
 **New comparison**. A separate lab opens with a copy of the verified
-settings. Your first lab keeps its edits. Close the copy before running
-to discard it without saving. To keep a new result, choose **Compare A
+settings. Your first lab keeps its edits. An untouched copy closes
+without a prompt. To keep a new result, choose **Compare A
 and B** in the copy. Even unchanged inputs get a new record with its own
 ID. Its summary shows **Settings copied from** and the original ID.
 

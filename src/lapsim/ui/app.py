@@ -521,6 +521,8 @@ class LapSimDesktop:
     _handling_result = False
     _root_close: str | None = None
     _lab_close_retry: tuple[Any, ...] = ()
+    _checking_drafts = False
+    _held_lap: tuple[_LapJob, tuple[str, Any, BaseException | None]] | None = None
     _profile_store_blocked = False
 
     def __init__(self, root: tk.Tk) -> None:
@@ -772,11 +774,59 @@ class LapSimDesktop:
             and lab._comparison is None and lab._poll_id is not None
         )
 
+    def _resolve_lab_edits(self) -> bool:
+        """Collect consent for all current forms before destroying any lab."""
+        labs = tuple(lab for lab in self._dynamics_labs if not lab._closed)
+        self._root_close = "requesting"
+        for lab in labs:
+            lab._root_review = lab._close_requested = True
+        # Do not ask about edits already on their way to a complete save.
+        # The lab polls own terminal handling, including worker exit and errors.
+        if any(lab._comparison is not None or lab._poll_id is None for lab in labs):
+            self._root_close = "waiting"
+            self.status_text.set("Waiting for four-wheel results before reviewing edits…")
+            return False
+        approved = False
+        try:
+            approved = all(lab._resolve_edits() for lab in labs) and all(
+                not lab._closed and lab._comparison is None
+                and (lab._draft_baseline is None or lab._draft_fields() == lab._approved_draft)
+                for lab in labs
+            )
+            return approved
+        except (tk.TclError, OSError, ValueError):
+            return False
+        finally:
+            self._checking_drafts = False
+            for lab in labs:
+                lab._root_review = False
+                if not approved:
+                    lab._desktop_disposing = False
+                    lab._approved_draft = None
+                    lab._close_requested = False
+                    if not lab._closed and lab._comparison is None:
+                        lab._resume_controls()
+            if not approved:
+                self._lab_close_retry = ()
+                self._root_close = None
+                self.status_text.set("Close cancelled. Your four-wheel labs are still open.")
+
     def _advance_root_close(self) -> None:
         """Only the first request and an explicit retry may call a lab's close."""
         if self._closed or self._root_close in ("requesting", "destroying"):
             return
         first = self._root_close is None
+        if first or self._lab_close_retry:
+            if any(lab._draft_prompting for lab in self._dynamics_labs):
+                return
+            self._checking_drafts = any(
+                not lab._closed and lab._draft_baseline is not None
+                for lab in self._dynamics_labs
+            )
+        if self._checking_drafts:
+            if not self._resolve_lab_edits():
+                return
+            first = True
         targets = self._dynamics_labs if first else self._lab_close_retry
         self._lab_close_retry = ()
         self._root_close = "requesting"
@@ -786,6 +836,7 @@ class LapSimDesktop:
             live = tuple((lab, lab._comparison) for lab in targets if not lab._closed)
             if first:
                 for lab, _ in live:
+                    lab._desktop_disposing = True
                     lab._close_requested = True
             for lab, owner in live:
                 # Full handles its own deferred close. If it failed, only a new
@@ -814,11 +865,14 @@ class LapSimDesktop:
             self._root_close = "waiting"
         if not self._closed:
             self._root_close = "destroying"
+            self._held_lap = None
             self.root.destroy()
 
     def _request_close(self) -> None:
         """A normal window close never interrupts or restarts a lap."""
         if self._root_close == "waiting":
+            if self._checking_drafts:
+                return
             # A saved lap is already retired but still busy. Let the existing
             # tick consume one explicit request after child callbacks unwind.
             if not self._handling_result and not any(
@@ -4146,7 +4200,9 @@ class LapSimDesktop:
     def _open_dynamics_lab(self) -> None:
         self._new_lab()
 
-    def _new_lab(self, draft: tuple[str, ManeuverSettings] | None = None) -> bool:
+    def _new_lab(
+        self, draft: tuple[str, ManeuverSettings] | tuple[str | None, dict[str, str | bool]] | None = None,
+    ) -> bool:
         if self._launch_or_close_blocked():
             return False
         from .dynamics_lab import DynamicsLab
@@ -4160,8 +4216,16 @@ class LapSimDesktop:
             lab.open_draft = self._new_lab
             if draft is not None:
                 try:
-                    lab.populate_draft(*draft)
+                    source, setup = draft
+                    if isinstance(setup, dict):
+                        lab.restore_draft(source, setup)
+                    elif source is not None:
+                        lab.populate_draft(source, setup)
+                    else:
+                        raise ValueError("Missing comparison source.")
                 except Exception:
+                    # An incomplete new window has no user edits.
+                    lab._draft_baseline = None
                     lab.close()
                     raise
             return True
@@ -5306,6 +5370,16 @@ class LapSimDesktop:
                 self._process_result()
             else:
                 self._advance_root_close()
+                if self._root_close is None:
+                    # A draft prompt aborted shutdown after an earlier tick
+                    # retired the worker. Present its saved result exactly once.
+                    held, self._held_lap = self._held_lap, None
+                    if held is not None:
+                        job, event = held
+                        job.closing = False
+                        self._dispatch_result(job, event)
+                    else:
+                        self._schedule_after(100, self._poll_result)
             # Successful lap closure returns before the usual reschedule.
             # Keep the same single Tk chain while a lab still owns a result.
             if not self._closed and self._root_close in ("requesting", "waiting"):
@@ -5653,7 +5727,6 @@ class LapSimDesktop:
             self._schedule_after(100, self._poll_result)
             return
 
-        self._result_generation += 1
         completed_input_signature = self._active_run_input_signature
         closing = job is not None and job.closing
         stale_inputs = (
@@ -5668,8 +5741,16 @@ class LapSimDesktop:
             else:
                 if complete:
                     self._advance_root_close()
-                    return
+                    if self._root_close is not None:
+                        if self._root_close == "waiting" and job is not None:
+                            self._held_lap = job, event
+                        return
+                    # Cancel during the same tick. A modal dialog may have
+                    # changed the active lap inputs before returning.
+                    closing = False
+                    stale_inputs = completed_input_signature != self._run_input_signature()
                 # Keep diagnostic and incomplete records available for inspection.
+        self._result_generation += 1
         self._set_busy(False)
         self._active_run_input_signature = None
         if job is not None and job.stop_requested and isinstance(error, _LapStopped):

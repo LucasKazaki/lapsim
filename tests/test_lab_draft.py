@@ -167,3 +167,222 @@ def test_integer_api_inputs_verified_but_not_silently_retyped(setup, key):
     assert type(raw) is int
     with pytest.raises(ValueError):
         draft_settings(data)
+
+
+@pytest.fixture
+def edits(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    return {
+        "config.mass_kg": " 310.000 ", "maneuver.duration_s": "1e-",
+        "environment.x_min_m": "", "torque.A.0": "-0.0", "torque.B.3": "−",
+        "patch_enabled": False, "equal_total": True,
+    }
+
+
+def test_drafts_keep_raw_edits_separate_from_results(edits, monkeypatch):
+    import json
+    from lapsim.ui import lab_draft as store
+
+    runs = default_dynamics_run_directory()
+    folder = store.default_draft_directory()
+    assert folder == runs.with_name("dynamics_drafts")
+    assert store.list_drafts() == [] and not runs.exists() and not folder.exists()
+    old = edits.copy()
+    names = iter(["Draft-2026-12-25_130000.000001Z-ffffffffffff.json",
+                  "Draft-2026-12-25_130000.000002Z-000000000000.json"])
+    monkeypatch.setattr(store, "_draft_name", lambda: next(names))
+    first = store.save_draft(edits, None)
+    before = first.read_bytes(), first.stat().st_mtime_ns
+    document = json.loads(before[0])
+    assert document["record_type"] == "four_wheel_settings_draft"
+    assert document["fields"] == old and "runs" not in document and "run_id" not in document
+    edits["config.mass_kg"] = "not a number"
+    second = store.save_draft(edits, "d" * 64)
+    assert first.parent == second.parent == folder and not runs.exists()
+    assert store.list_drafts() == [second, first]
+    assert store.load_draft(first, edits) == (old, None)
+    restored, source = store.load_draft(second, old)
+    assert restored == edits and source == "d" * 64
+    restored.clear()
+    assert store.load_draft(second, old) == (edits, source)
+    assert (first.read_bytes(), first.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("change", [
+    {"equal_total": 1}, {"patch_enabled": "false"}, {"config.mass_kg": 300.0},
+    {"torque.B.3": None}, {"torque.A.0": ["1"]}, {"config.mass_kg": "x" * 513},
+    {"": "0"}, {"config.mass_kg": "\x00"}, {"config.mass_kg": "\ud800"},
+    {str(i): "" for i in range(129)}, {str(i): "±" * 512 for i in range(100)},
+], ids=["integer", "flag", "number", "null", "list", "long", "empty key",
+        "nul", "surrogate", "many", "oversize"])
+def test_draft_refuses_unrepresentable_edits(edits, change):
+    from lapsim.ui import lab_draft as store
+
+    with pytest.raises(ValueError):
+        store.save_draft(edits | change, None)
+    assert store.list_drafts() == []
+
+
+@pytest.mark.parametrize("source", ["", "f" * 63, "A" * 64, "../other", 1, False])
+def test_draft_refuses_ambiguous_source(edits, source):
+    from lapsim.ui import lab_draft as store
+
+    with pytest.raises(ValueError):
+        store.save_draft(edits, source)
+    assert store.list_drafts() == []
+
+
+def test_draft_rejects_changed_template_corruption_and_foreign_name(edits, tmp_path):
+    from lapsim.ui import lab_draft as store
+
+    path = store.save_draft(edits, None)
+    raw = path.read_bytes()
+    for template in (edits | {"extra": ""}, {"equal_total": False}, edits | {"equal_total": ""}):
+        with pytest.raises(ValueError):
+            store.load_draft(path, template)
+    other = tmp_path / path.name
+    other.write_bytes(raw)
+    alias = path.with_name("Draft-2026-12-26_120000.123456Z-abcdef123456.json")
+    alias.write_bytes(raw)
+    for foreign in (other, alias, path.parent / ".." / path.parent.name / path.name):
+        with pytest.raises(ValueError):
+            store.load_draft(foreign, edits)
+    for changed in (raw[:-10], raw.replace(b"310.000", b"311.000"),
+                    b'{"fields":{},' + raw[1:], b"\xff", b"[" * 2000, b"0" * 65537):
+        path.write_bytes(changed)
+        with pytest.raises(ValueError):
+            store.load_draft(path, edits)
+    assert edits["config.mass_kg"] == " 310.000 "
+
+
+def test_draft_rejects_aliased_entries_and_directory(edits, tmp_path):
+    from lapsim.ui import lab_draft as store
+
+    path = store.save_draft(edits, None)
+    hidden = tmp_path / "original"
+    hidden.hardlink_to(path)
+    assert store.list_drafts() == []
+    with pytest.raises(ValueError):
+        store.load_draft(path, edits)
+    path.unlink()
+    try:
+        path.symlink_to(hidden)
+    except OSError:
+        return  # Windows can deny creation of symbolic links.
+    assert store.list_drafts() == []
+    with pytest.raises(ValueError):
+        store.load_draft(path, edits)
+    path.unlink()
+    path.parent.rmdir()
+    path.parent.symlink_to(tmp_path, target_is_directory=True)
+    for action in (store.list_drafts, lambda: store.save_draft(edits, None),
+                   lambda: store.load_draft(path, edits)):
+        with pytest.raises(ValueError):
+            action()
+    assert hidden.is_file()
+
+
+def test_draft_publish_never_clobbers_prior_file(edits, monkeypatch):
+    from lapsim.ui import lab_draft as store
+
+    path = store.save_draft(edits, None)
+    prior = path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino
+    monkeypatch.setattr(store, "_draft_name", lambda: path.name)
+    with pytest.raises(FileExistsError):
+        store.save_draft(edits | {"config.mass_kg": "500"}, "a" * 64)
+    assert list(path.parent.iterdir()) == [path]
+    assert (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino) == prior
+
+
+def test_draft_refuses_staging_error_without_publication(edits, monkeypatch):
+    from lapsim.ui import lab_draft as store
+
+    prior = store.save_draft(edits, None)
+    before = prior.read_bytes()
+
+    def fail(_fd):
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(store.os, "fsync", fail)
+    with pytest.raises(OSError, match="flush failed"):
+        store.save_draft(edits, None)
+    assert list(prior.parent.iterdir()) == [prior] and prior.read_bytes() == before
+
+
+def test_draft_stage_substitution_retains_the_foreign_entry(edits, tmp_path, monkeypatch):
+    from lapsim.ui import lab_draft as store
+
+    replacement = tmp_path / "untouched"
+    replacement.write_bytes(b"someone else's file")
+    snapshot = store._snapshot
+
+    def swap(stage):
+        data = snapshot(stage)
+        replacement.replace(stage)
+        return data
+
+    monkeypatch.setattr(store, "_snapshot", swap)
+    with pytest.raises(OSError, match="verify the draft"):
+        store.save_draft(edits, None)
+    foreign, = store.default_draft_directory().iterdir()
+    assert foreign.read_bytes() == b"someone else's file" and not store.list_drafts()
+
+
+def test_draft_publication_failure_reports_committed_file(edits, monkeypatch):
+    from lapsim.ui import lab_draft as store
+
+    prior = store.save_draft(edits, None)
+    before = prior.read_bytes()
+    snapshot = store._snapshot
+
+    def reject_published(path):
+        if path.suffix == ".json":
+            raise PermissionError("final read denied")
+        return snapshot(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_snapshot", reject_published)
+        with pytest.raises(OSError, match="Draft written, but access could not be verified"):
+            store.save_draft(edits, None)
+    written, = [p for p in store.list_drafts() if p != prior]
+    assert store.load_draft(written, edits) == (edits, None)
+    assert prior.read_bytes() == before
+
+
+def test_draft_stage_cleanup_distinguishes_readable_from_unusable_save(edits, monkeypatch):
+    import warnings
+    from lapsim.ui import lab_draft as store
+
+    def failed_removal(stage, owner):
+        raise OSError("could not remove staging name")
+
+    cleanup = store._remove_stage
+    monkeypatch.setattr(store, "_remove_stage", failed_removal)
+    if store.os.name == "nt":
+        # Windows no-replace rename consumes the stage without a second link.
+        saved = store.save_draft(edits, None)
+        assert list(saved.parent.iterdir()) == [saved]
+        assert store.load_draft(saved, edits) == (edits, None)
+        return
+
+    with pytest.raises(OSError, match="Draft written, but access could not be verified"):
+        store.save_draft(edits, None)
+    assert store.list_drafts() == []
+    folder = store.default_draft_directory()
+    remaining, = folder.glob("*.json")
+    assert remaining.stat().st_nlink == 2
+
+    def failed_after_removal(stage, owner):
+        cleanup(stage, owner)
+        raise OSError("removed but reported failure")
+
+    monkeypatch.setattr(store, "_remove_stage", failed_after_removal)
+    with pytest.warns(store.DraftCleanupWarning):
+        saved = store.save_draft(edits, None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        second = store.save_draft(edits, None)
+    assert set(store.list_drafts()) == {saved, second}
+    for draft in (saved, second):
+        assert store.load_draft(draft, edits) == (edits, None)

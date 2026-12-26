@@ -244,6 +244,7 @@ class _ComparisonJob(_LabJob):
         self.committing = False
         self.published = False
         self.save_warning: str | None = None
+        self.fields: dict[str, str | bool] | None = None
 
     @property
     def progress(self) -> tuple[str, int, int] | None:
@@ -300,7 +301,16 @@ class DynamicsLab:
     _history: LabHistory | None = None
     history_button: tk.Button | None = None
     source_run_id: str | None = None
-    open_draft: Callable[[tuple[str, ManeuverSettings]], bool] | None = None
+    open_draft: Callable[[
+        tuple[str, ManeuverSettings] | tuple[str | None, dict[str, str | bool]],
+    ], bool] | None = None
+    _draft_baseline: dict[str, str | bool] | None = None
+    _approved_draft: dict[str, str | bool] | None = None
+    _root_review = False
+    _desktop_disposing = False
+    _draft_prompting = False
+    close_dialog: tk.Toplevel | None = None
+    draft_dialog: tk.Toplevel | None = None
 
     def __init__(self, parent: tk.Tk, *, dark: bool = False, study_host=None) -> None:
         self.window = tk.Toplevel(parent)
@@ -361,6 +371,7 @@ class DynamicsLab:
         self.canvas: FigureCanvasTkAgg | None = None
         self.view_note = tk.StringVar(master=self.window)
         self._study_host = study_host
+        self._draft_baseline = self._draft_fields()
         self._build_window()
         self._prepare_layout(width, height)
         self._watch_inputs()
@@ -415,6 +426,10 @@ class DynamicsLab:
             font=FONT, padx=8, pady=4,
         )
         self.native_record_button.grid(row=0, column=1)
+        self.drafts_button = tk.Button(
+            saved_actions, text="Drafts…", command=self._open_drafts, font=FONT, padx=8, pady=4,
+        )
+        self.drafts_button.grid(row=0, column=4, padx=(6, 0))
         self.native_note = tk.Label(
             saved_actions, font=FONT, anchor="w", justify="left", wraplength=290,
             text=("View saved records only · Chrono unavailable here"
@@ -681,8 +696,173 @@ class DynamicsLab:
                 self.window.after_cancel(self._poll_id)
                 self._poll_id = None
 
+    def _draft_variables(self) -> dict[str, tk.Variable]:
+        return {
+            **{f"config.{k}": v for k, v in self.config_vars.items()},
+            **{f"maneuver.{k}": v for k, v in self.maneuver_vars.items()},
+            **{f"environment.{k}": v for k, v in self.environment_vars.items()},
+            **{f"torque.{side}.{i}": v for side, variables in self.torque_vars.items()
+               for i, v in enumerate(variables)},
+            "equal_total": self.equal_total,
+            "patch_enabled": self.patch_enabled,
+        }
+
+    def _draft_fields(self) -> dict[str, str | bool]:
+        # Preserve unfinished edits, significant digits and inactive patch fields.
+        return {key: variable.get() for key, variable in self._draft_variables().items()}
+
+    def _record_saved_inputs(self, job: _ComparisonJob) -> None:
+        if job.fields is None or self._draft_baseline is None:
+            return
+        baseline = job.fields.copy()
+        # Disabled rectangle bounds never entered the record. They still need
+        # saving if the user edited them since opening this lab or draft.
+        if not baseline["patch_enabled"]:
+            for key in ("x_min_m", "x_max_m", "y_min_m", "y_max_m", "patch_friction_multiplier"):
+                name = "environment." + key
+                baseline[name] = self._draft_baseline[name]
+        self._draft_baseline = baseline
+
+    def _ask_draft(self) -> str:
+        answer = "cancel"
+        dialog = self.close_dialog = tk.Toplevel(self.window)
+        dialog.withdraw()
+        try:
+            dialog.title("Unsaved Four-wheel settings")
+            if self.window.winfo_viewable():
+                dialog.transient(self.window)
+            panel = tk.Frame(dialog, padx=18, pady=16)
+            panel.pack(fill="both", expand=True)
+            tk.Label(panel, text="Save these edits before closing?", font=FONT_BOLD).pack(anchor="w")
+            tk.Label(
+                panel, text="Save draft keeps the input fields, even unfinished values. "
+                "It won’t run a comparison. Open Drafts… in the lab to resume. "
+                "Discard leaves saved drafts and comparison results untouched.",
+                wraplength=390, justify="left", font=FONT,
+            ).pack(anchor="w", pady=(6, 16))
+            row = tk.Frame(panel)
+            row.pack(fill="x")
+
+            def finish(choice: str) -> None:
+                nonlocal answer
+                answer = choice
+                dialog.destroy()
+
+            self.close_buttons = {}
+            for choice, text in (("save", "Save draft"), ("discard", "Discard"), ("cancel", "Cancel")):
+                button = tk.Button(row, text=text, command=partial(finish, choice), font=FONT, padx=10)
+                button.pack(side="left", padx=4)
+                self.close_buttons[choice] = button
+            dialog.protocol("WM_DELETE_WINDOW", partial(finish, "cancel"))
+            dialog.bind("<Escape>", lambda _: finish("cancel"))
+            dialog.deiconify()
+            dialog.wait_visibility()
+            dialog.grab_set()
+            self.close_buttons["cancel"].focus_set()
+            dialog.wait_window()
+            return answer
+        finally:
+            self.close_dialog = None
+            self.close_buttons = {}
+            if not self._closed and dialog.winfo_exists():
+                dialog.destroy()
+
+    def _resolve_edits(self) -> bool:
+        """Approve one exact form snapshot. Discard does not change the baseline."""
+        from .lab_draft import save_draft
+
+        if self._draft_baseline is None:
+            return True
+        if self._draft_prompting:
+            return False
+        self._draft_prompting = True
+        try:
+            fields = self._draft_fields()
+            if fields != self._draft_baseline and fields != self._approved_draft:
+                decision = self._ask_draft()
+                if decision not in ("save", "discard") or self._closed:
+                    return False
+                if fields != self._draft_fields():
+                    return False
+                if decision == "save":
+                    save_draft(fields, self.source_run_id)
+                    self._draft_baseline = fields
+            self._approved_draft = fields
+            return True
+        except (OSError, ValueError, tk.TclError) as error:
+            if not self._closed:
+                messagebox.showerror("Lab stayed open", f"Your edits are still open. {error}",
+                                     parent=self.window)
+            return False
+        finally:
+            self._draft_prompting = False
+
+    def _open_drafts(self) -> None:
+        from .lab_draft import list_drafts, load_draft
+
+        if (self._closed or self._close_requested or self._draft_prompting
+                or self._comparison is not None or self.open_draft is None):
+            return
+        if self.draft_dialog is not None and self.draft_dialog.winfo_exists():
+            self.draft_dialog.lift()
+            return
+        try:
+            paths = list_drafts()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Cannot list drafts", str(error), parent=self.window)
+            return
+        dialog = self.draft_dialog = tk.Toplevel(self.window)
+        dialog.title("Four-wheel drafts")
+        container = tk.Frame(dialog, padx=12, pady=12)
+        container.pack(fill="both", expand=True)
+        text = ("Input snapshots · newest first (UTC) · select one to resume"
+                if paths else "No saved drafts. Edit settings and choose Save draft when closing.")
+        tk.Label(container, text=text, font=FONT).pack(anchor="w", pady=(0, 8))
+        frame = tk.Frame(container)
+        frame.pack(fill="both", expand=True)
+        scrollbar = tk.Scrollbar(frame)
+        scrollbar.pack(side="right", fill="y")
+        rows = self.draft_list = tk.Listbox(
+            frame, width=58, height=9, exportselection=False, yscrollcommand=scrollbar.set,
+        )
+        rows.pack(side="left", fill="both", expand=True)
+        scrollbar.configure(command=rows.yview)
+        for path in paths:
+            rows.insert("end", path.stem)
+
+        def resume() -> None:
+            selection = rows.curselection()
+            if not selection or self._closed or self._close_requested or self._draft_prompting:
+                return
+            try:
+                fields, source = load_draft(paths[selection[0]], self._draft_fields())
+                if self.open_draft is not None and self.open_draft((source, fields)):
+                    dialog.destroy()
+            except (OSError, ValueError, tk.TclError) as error:
+                messagebox.showerror("Cannot open draft", str(error), parent=dialog)
+
+        self.resume_button = tk.Button(
+            container, text="Resume in new lab", font=FONT, command=resume,
+            state="normal" if paths else "disabled",
+        )
+        self.resume_button.pack(side="left", pady=(10, 0))
+        tk.Button(container, text="Close", font=FONT, command=dialog.destroy).pack(
+            side="right", pady=(10, 0),
+        )
+
+    def restore_draft(self, source: str | None, fields: dict[str, str | bool]) -> None:
+        for key, variable in self._draft_variables().items():
+            variable.set(fields[key])
+        if self._draft_fields() != fields:
+            raise ValueError("Could not restore the exact draft inputs.")
+        self.source_run_id = source
+        self._draft_baseline = fields.copy()
+        self.window.title("LapSim · Four-wheel lab · Resumed draft")
+        self.status.set("Draft restored · inputs only. Compare to validate and save a result.")
+        self.window.lift()
+
     def close(self):
-        if self._closed:
+        if self._closed or self._draft_prompting or self._root_review:
             return
         if self._comparison is not None:
             if not self._close_requested:
@@ -692,8 +872,27 @@ class DynamicsLab:
                 else:
                     self.status.set("Waiting for the comparison and save to finish before closing…")
             return
-        self._cancel_canvas_callbacks()
-        self.window.destroy()
+        # The desktop approved a specific snapshot. A failed teardown can
+        # leave a live window. Further changes need another desktop decision.
+        if self._desktop_disposing and self._approved_draft is not None:
+            if self._draft_fields() != self._approved_draft:
+                self.status.set("Edits changed. Close LapSim again to review them.")
+                return
+        else:
+            if not self._resolve_edits():
+                self._close_requested = False
+                self._approved_draft = None
+                return
+        if self._comparison is not None or self._closed:
+            return
+        self._close_requested = True
+        try:
+            self._cancel_canvas_callbacks()
+            self.window.destroy()
+        finally:
+            if not self._desktop_disposing and not self._closed:
+                self._close_requested = False
+                self._approved_draft = None
 
     def _build_inputs(self, parent: tk.Widget) -> None:
         maneuver = tk.LabelFrame(
@@ -904,6 +1103,7 @@ class DynamicsLab:
         if self._read_settings() != settings:
             raise ValueError("This setup cannot be copied exactly.")
         self.source_run_id = run_id
+        self._draft_baseline = self._draft_fields()
         self.window.title(f"LapSim · Four-wheel lab · Copy of {run_id[:12]}")
         self.status.set(
             f"Unsaved copy of {run_id[:12]} · Edit inputs or compare as is. "
@@ -912,12 +1112,12 @@ class DynamicsLab:
         self.window.lift()
 
     def _new_from_history(self, draft: tuple[str, ManeuverSettings]) -> bool:
-        if self._closed or self._close_requested or self._comparison is not None:
+        if self._closed or self._close_requested or self._draft_prompting or self._comparison is not None:
             return False
         return self.open_draft is not None and self.open_draft(draft)
 
     def _open_history(self) -> None:
-        if self._closed or self._close_requested or self._comparison is not None:
+        if self._closed or self._close_requested or self._draft_prompting or self._comparison is not None:
             return
         if self._history is None or not self._history.window.winfo_exists():
             from .lab_history import LabHistory
@@ -932,7 +1132,8 @@ class DynamicsLab:
     def _verify_history(self, run_id: str) -> None:
         view = self._history
         if (
-            self._closed or self._close_requested or view is None or view.choosing
+            self._closed or self._close_requested or self._draft_prompting
+            or view is None or view.choosing
             or not view.window.winfo_exists()
         ):
             return
@@ -943,14 +1144,17 @@ class DynamicsLab:
         self._launch_job(_HistoryJob(run_id))
 
     def _start_run(self) -> None:
-        if self._closed or self._comparison is not None or self._close_requested:
+        if self._closed or self._comparison is not None or self._close_requested or self._draft_prompting:
             return
         try:
             settings = self._read_settings()
         except ValueError as error:
             messagebox.showerror("Check dynamics inputs", str(error), parent=self.window)
             return
-        self._launch_job(_ComparisonJob(settings, self.status.get(), self.source_run_id))
+        job = _ComparisonJob(settings, self.status.get(), self.source_run_id)
+        if self._draft_baseline is not None:
+            job.fields = self._draft_fields()
+        self._launch_job(job)
 
     def _cancel_comparison(self) -> None:
         job = self._comparison
@@ -1047,6 +1251,13 @@ class DynamicsLab:
         except Exception as error:
             return None, None, None, error
 
+    def _resume_controls(self) -> None:
+        self.cancel_button.grid_remove()
+        self.run_button.grid()
+        self.run_button.configure(state="normal")
+        if self.history_button is not None:
+            self.history_button.configure(state="normal")
+
     def _poll_result(self) -> None:
         if self._closed or self._poll_id is None:
             return
@@ -1081,22 +1292,19 @@ class DynamicsLab:
             finally:
                 self._comparison = None
                 if not self._closed:
-                    if self._close_requested:
-                        self.close()
-                    else:
-                        if isinstance(job, _ComparisonJob):
-                            self.cancel_button.grid_remove()
-                            self.run_button.grid()
-                        self.run_button.configure(state="normal")
-                        if self.history_button is not None:
-                            self.history_button.configure(state="normal")
+                    try:
+                        if self._close_requested and not self._root_review:
+                            self.close()
+                    finally:
+                        if not self._closed and not self._close_requested:
+                            self._resume_controls()
         finally:
             if not self._closed:
                 self._poll_id = self.window.after(100, self._poll_result)
 
     def _present_history(self, job: _HistoryJob) -> None:
         view = self._history
-        if self._close_requested or view is None or not view.window.winfo_exists():
+        if view is None or not view.window.winfo_exists():
             return
         view.busy(False)
         if job.cancelled:
@@ -1138,6 +1346,7 @@ class DynamicsLab:
         elif settings is None or runs is None or record_id is None:
             self.status.set("Incomplete comparison result · save outcome unknown")
         else:
+            self._record_saved_inputs(job)
             previous = self.settings, self.runs, self.time_index.get(), self.time_scale.cget("to")
             previous_metrics = {key: value.get() for key, value in self.metric_values.items()}
             try:

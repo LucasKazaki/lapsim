@@ -139,6 +139,21 @@ and keep the 0.6 multiplier. At time zero both cars have 17 m/s air speed.
 The right tires start on the patch. Inspect the four grip labels, then move
 the cursor to see the tires leave the patch.
 
+## Keep a setup for later
+
+When you close a lab with edited settings, **Save draft** records the
+35 input fields in the per-user `LapSim/dynamics_drafts` folder. It preserves
+the exact text, including incomplete values, and both checkboxes. No
+trajectory is computed. Drafts are separate from `dynamics_runs`.
+**Discard** drops only the unsaved changes. **Cancel** keeps the lab open.
+
+Choose **Drafts… → Resume in new lab** to open the selected snapshot in
+a separate window. Saving again creates a new snapshot. The filename and
+content checksum help detect damaged files. A copied source ID is a lineage
+label, not authentication. Use **Open saved A/B…** to verify a result.
+A draft write or readback error keeps the form open. Check the draft folder
+before retrying if the error says the file was already written.
+
 ## Reopen a saved comparison
 
 Run **Compare A and B** and let the lab finish saving. Reopen **Four-wheel lab**
@@ -170,8 +185,8 @@ and a content hash alone cannot authenticate the author.
 Choose **New comparison** after **Verify and plot**. Check the short
 source ID in the new window title against the full ID in the verified
 report. The new lab uses the settings that were verified in memory.
-It starts with empty plots. Closing this window before comparing discards
-only the copy. The original file and the first lab's unsaved inputs stay
+It starts with empty plots. An untouched copy closes without a prompt.
+An edited copy offers to save a draft. The original file and the first lab's unsaved inputs stay
 where they were.
 
 For a controlled comparison, first run **Compare A and B** without

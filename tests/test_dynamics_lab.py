@@ -398,8 +398,31 @@ def test_lab_compact_replay_and_configuration(
         assert view.cursor is cursor and cursor.scale.get() == 14
         assert before == (path.read_bytes(), path.stat().st_mtime_ns)
         assert lab.config_vars["mass_kg"].get() == "325"
-        lab.close()
-        root.update()
+        fits(lab.drafts_button)
+        for choice in ("cancel", "discard"):
+            deadline = time.monotonic() + 5
+
+            def answer(action=choice):
+                dialog = lab.close_dialog
+                try:
+                    if dialog is None or dialog.grab_current() != dialog:
+                        assert time.monotonic() < deadline, "Draft prompt did not become ready"
+                        root.after(30, answer)
+                        return
+                    for button in lab.close_buttons.values():
+                        fits(button)
+                    lab.close_buttons[action].invoke()
+                except Exception:
+                    if dialog is not None and dialog.winfo_exists():
+                        dialog.destroy()
+                    raise
+
+            root.after(30, answer)
+            lab.close()
+            root.update()
+            if choice == "cancel":
+                assert not lab._closed and lab.config_vars["mass_kg"].get() == "325"
+                assert before == (path.read_bytes(), path.stat().st_mtime_ns)
         assert not errors and lab._closed, errors
         record_testsuite_property(f"lab_layout_{dpi}", json.dumps(dict(
             pixels_per_point=scale, chart=chart, grip=grip, table=table, id_px=id_px,

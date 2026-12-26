@@ -863,8 +863,12 @@ Double-click launch_lapsim.cmd to open the simulator and for later launches.
 To compare two torque allocations on one synthetic car, open Four-wheel
 lab and choose Compare A and B. Watch the step count while the lab runs
 and checks each trajectory. Cancel keeps your draft and the previous plot.
-Once saving starts, wait for the result. After a successful save, restart.
-In Four-wheel lab, choose Open saved A/B… and select Latest. For another
+Once saving starts, wait for the result. To keep unfinished inputs, close
+the lab and choose Save draft. Later, open Four-wheel lab, choose Drafts…,
+select a snapshot and click Resume in new lab. Compare to run it.
+
+To check a saved comparison after a restart, open Four-wheel lab.
+Choose Open saved A/B… and select Latest. For another
 file, choose Recent…, select a row and press Use ID. For older files,
 use Browse…. Choose Verify and plot to check the ID and replay both
 paths. A failed verification leaves the previous plots in place.
@@ -1167,6 +1171,13 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 output / "desktop-create.log",
                 timeout=80,
             )
+            run(
+                [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
+                 "--protect-edits"],
+                outside,
+                output / "desktop-edits.log",
+                timeout=80,
+            )
         marker = source / ".venv/.lapsim-ready.json"
         previous = (marker.read_bytes(), marker.stat().st_mtime_ns)
         run(
@@ -1195,6 +1206,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
         "windows_command_checks": True if desktop and os.name == "nt" else None,
         "desktop_switch_checked": True if desktop else None,
         "comparison_creation_checked": True if desktop else None,
+        "lab_edits_checked": True if desktop else None,
         "recipient_grid_inputs_match": True if desktop else None,
         "catalog_grid_inputs_match": True if desktop else None,
         "fused_grid_declared_inputs_match": True if desktop else None,

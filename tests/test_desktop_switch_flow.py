@@ -840,7 +840,7 @@ def _lab_pair(root, app, errors):
     change(lab.environment_vars["wind_world_x_mps"], "-")
     assert lab.view_note.get() and lab.settings is job.settings
     assert lab.metric_values["airspeed"].get() == "17.000"
-    lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
+    _choose_lab_close(root, lab, "discard")
     assert lab._closed and not lab._view_traces and not lab.window.winfo_exists()
 
     # One longer comparison with both patch edges inside the saved trajectory.
@@ -1952,7 +1952,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         "source_preserved": True, "draft_button": draft_button, "compact_draft_button": compact_button,
         "workers_drained": 2, "records": records,
     }))
-    lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
+    _choose_lab_close(root, lab, "discard")
     assert lab._closed and not lab.window.winfo_exists()
     print("LAB_LAYOUT_HISTORY=" + json.dumps(dict(layout, closed=True)))
     print("LAB_CANCEL=" + json.dumps({
@@ -2883,35 +2883,12 @@ def _reopen_creation():
     print("CREATE_REOPEN=" + json.dumps({**records, "stamps": stamps, "files_unchanged": True}))
 
 
-def _create_comparison(root):
-    """Exercise real mid-run, pre-commit and post-publication Cancel actions on one edited draft."""
+def _creation_controls(root, lab, directory):
+    """Use the actual scrolled entries and match the worker's displayed result to saved content."""
     import tkinter as tk
-    from concurrent.futures import CancelledError
-    from dataclasses import asdict, replace
+    from dataclasses import asdict
 
-    from lapsim.experiments.dynamics_record import (
-        _run_payload,
-        default_dynamics_run_directory,
-    )
-    from lapsim.ui.app import LapSimDesktop
-
-    errors = []
-
-    def failed(*exc):
-        errors.append("".join(traceback.format_exception(*exc)))
-
-    root.report_callback_exception = failed
-    directory = default_dynamics_run_directory().resolve()
-    assert directory.is_relative_to(Path.cwd().resolve()) and not list(directory.glob("*"))
-    app = LapSimDesktop(root)
-    root.update()
-    button, = (w for w in app._walk_widgets(root)
-               if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
-    _fitted(button, "Four-wheel lab")
-    button.invoke()
-    root.update()
-    lab, = app._dynamics_labs
-    assert lab.runs is None and lab.source_run_id is None and not lab.patch_enabled.get()
+    from lapsim.experiments.dynamics_record import _run_payload
 
     def edit(variable, value, fraction):
         field, = (w for w in _descendants(lab.settings_canvas)
@@ -2943,6 +2920,36 @@ def _create_comparison(root):
             assert _draft_hash(data["runs"][side]) == _draft_hash(_run_payload(settings.config, run))
         return identity
 
+    return edit, saved
+
+
+def _create_comparison(root):
+    """Exercise real mid-run, pre-commit and post-publication Cancel actions on one edited draft."""
+    import tkinter as tk
+    from concurrent.futures import CancelledError
+    from dataclasses import replace
+
+    from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+    from lapsim.ui.app import LapSimDesktop
+
+    errors = []
+
+    def failed(*exc):
+        errors.append("".join(traceback.format_exception(*exc)))
+
+    root.report_callback_exception = failed
+    directory = default_dynamics_run_directory().resolve()
+    assert directory.is_relative_to(Path.cwd().resolve()) and not list(directory.glob("*"))
+    app = LapSimDesktop(root)
+    root.update()
+    button, = (w for w in app._walk_widgets(root)
+               if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
+    _fitted(button, "Four-wheel lab")
+    button.invoke()
+    root.update()
+    lab, = app._dynamics_labs
+    assert lab.runs is None and lab.source_run_id is None and not lab.patch_enabled.get()
+    edit, saved = _creation_controls(root, lab, directory)
     edit(lab.maneuver_vars["duration_s"], "0.2", 0)
     first = _draft_job(root, lab, lab.run_button, errors)
     prior = saved(first)
@@ -3087,7 +3094,273 @@ def _create_comparison(root):
     }, separators=(",", ":")))
 
 
-def _run(directory: Path, *, create_comparison: bool = False) -> None:
+def _choose_lab_close(root, lab, action, *, desktop=False):
+    """Answer the lab's real modal prompt from its own nested Tk event loop."""
+    import tkinter as tk
+
+    replies, failures = [], []
+    target = root if desktop else lab.window
+    deadline = time.monotonic() + 5
+
+    def cancel_stalled():
+        dialog = getattr(lab, "close_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            failures.append("Edit-protection prompt did not close")
+            dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    def answer():
+        dialog = getattr(lab, "close_dialog", None)
+        try:
+            # wait_visibility also pumps Tk. Wait until the lab owns the
+            # modal grab so a timer cannot dismiss it during construction.
+            if dialog is None or not dialog.winfo_viewable() or dialog.grab_current() is not dialog:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("No mapped edit-protection prompt")
+                root.after(15, answer)
+                return
+            for choice, label in (("save", "Save draft"), ("discard", "Discard"), ("cancel", "Cancel")):
+                button = lab.close_buttons[choice]
+                assert button.winfo_toplevel() is dialog and button.cget("text") == label
+                assert button.cget("state") == "normal"
+                _fitted(button, ("edit protection", choice))
+            lab.close_buttons[action].invoke()
+            replies.append(action)
+        except (AssertionError, AttributeError, KeyError, TimeoutError, tk.TclError) as error:
+            failures.append(error)
+            # A failed observation must also release a blocking wait_window.
+            cancel_stalled()
+
+    root.after(15, answer)
+    guard = root.after(5500, cancel_stalled)
+    target.tk.call(target.protocol("WM_DELETE_WINDOW"))
+    if not desktop or action == "cancel":
+        root.after_cancel(guard)
+    assert replies == [action] and not failures, (action, replies, failures)
+
+
+def _edit_snapshot(folder):
+    files = set(folder.glob("*"))
+    assert all(p.is_file() and not p.is_symlink() for p in files)
+    return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
+
+
+def _draft_identity(path, fields):
+    from lapsim.ui.lab_draft import load_draft
+
+    raw = path.read_bytes()
+    loaded, source_id = load_draft(path, fields)
+    assert source_id is None and loaded == fields and len(fields) == 35
+    assert all(type(value) in (str, bool) for value in fields.values())
+    return {
+        "sha256": sha256(raw).hexdigest(), "bytes": len(raw),
+        "fields_sha256": _draft_hash(loaded), "fields": len(fields),
+        "mass_kg": float(loaded["config.mass_kg"]),
+    }
+
+
+def _protect_stopped(root, app, open_lab, records, drafts, errors):
+    from concurrent.futures import CancelledError
+
+    from lapsim.ui.lab_draft import list_drafts
+
+    assert not _edit_snapshot(records) and not _edit_snapshot(drafts)
+    # Register the clean sibling first. A root close must not retire it
+    # before the later, dirty sibling has answered the prompt.
+    sibling, lab = open_lab(), open_lab()
+    clean = sibling._draft_fields()
+    edit, saved = _creation_controls(root, lab, records)
+    edit(lab.maneuver_vars["duration_s"], "0.2", 0)
+    first = _draft_job(root, lab, lab.run_button, errors)
+    prior = saved(first)
+    before = _edit_snapshot(records)
+    original, = before
+    assert prior["mass_kg"] == 300 and original.stem == prior["run_id"]
+    lab.time_scale.set(3)
+    _select(lab.scenario_menu, "B")
+    edit(lab.maneuver_vars["duration_s"], "0.60", 0)
+    edit(lab.config_vars["mass_kg"], "310.00", 1)
+    root.update()
+    fields = lab._draft_fields()
+    assert fields["config.mass_kg"] == "310.00" and fields["maneuver.duration_s"] == "0.60"
+    assert "Inputs changed" in lab.view_note.get() and lab._read_settings().step_count == 60
+    metrics = {k: v.get() for k, v in lab.metric_values.items()}
+    assert metrics["time"] == "0.030"
+    lines = [line.get_xydata().tobytes() for axis in lab.figure.axes for line in axis.lines]
+    assert lines
+    with _hold_creation(lab, "B") as reached:
+        lab.run_button.invoke()
+        job = lab._comparison
+        assert job is not None and job.worker is not None and job.worker is not first.worker
+        assert reached.wait(15), (job.progress, errors)
+        expected = "Comparing B · 20/60 steps"
+        until = time.monotonic() + 3
+        while lab.status.get() != expected and not errors and time.monotonic() < until:
+            root.update()
+            time.sleep(0.01)
+        assert lab.status_label.cget("text") == expected and job.progress == ("B", 20, 60)
+        _fitted(lab.cancel_button, "Cancel before protecting edits")
+        assert lab.cancel_button.cget("state") == "normal" and job.worker.is_alive()
+        lab.cancel_button.invoke()
+        assert job.cancel_requested and lab.status.get() == "Cancelling comparison…"
+    until = time.monotonic() + 15
+    while lab._comparison is job and not errors and time.monotonic() < until:
+        root.update()
+        time.sleep(0.01)
+    root.update()
+    assert not errors and lab._comparison is None and not job.worker.is_alive(), errors
+    assert job.cancelled and isinstance(job.result[3], CancelledError)
+    assert job.progress == ("B", 21, 60) and not job.committing and not job.published
+    status = lab.status.get()
+    assert status.startswith("Comparison cancelled · nothing saved") and prior["run_id"][:12] in status
+
+    def preserved():
+        assert not errors and not app._closed and app._root_close is None, errors
+        assert app._dynamics_labs == (sibling, lab) and sibling._draft_fields() == clean
+        for child in (sibling, lab):
+            assert child.window.winfo_viewable() and not child._closed and not child._close_requested
+            assert child._comparison is None and child.run_button.cget("state") == "normal"
+        assert lab._draft_fields() == fields and lab.status_label.cget("text") == lab.status.get() == status
+        assert lab.settings is first.settings and lab.runs is first.result[1]
+        assert lab.inspected_scenario.get() == "B" and lab.time_index.get() == lab.time_scale.get() == 3
+        assert metrics == {k: v.get() for k, v in lab.metric_values.items()}
+        assert lab.canvas.get_tk_widget().winfo_viewable() and "Inputs changed" in lab.view_note.get()
+        assert lines == [line.get_xydata().tobytes() for axis in lab.figure.axes for line in axis.lines]
+        assert _edit_snapshot(records) == before and not _edit_snapshot(drafts)
+
+    preserved()
+    for desktop in (False, True):
+        _choose_lab_close(root, lab, "cancel", desktop=desktop)
+        root.update()
+        preserved()
+    _choose_lab_close(root, lab, "save", desktop=True)
+    assert app._closed and sibling._closed and lab._closed and not errors, errors
+    assert not app._owned_after_ids and not app._dynamics_labs and _edit_snapshot(records) == before
+    path, = list_drafts()
+    snapshot = _edit_snapshot(drafts)
+    assert set(snapshot) == {path}
+    print("EDITS_STOPPED=" + json.dumps({
+        "prior": prior, "first_draft": _draft_identity(path, fields),
+        "stamps": [before[original][1], snapshot[path][1]],
+        "stopped": {"side": "B", "observed": 20, "acknowledged": job.progress[1],
+                    "total": 60, "worker_exited": True, "cursor": 3},
+        "individual_cancel": True, "root_cancel": True, "sibling_preserved": True, "root_saved": True,
+    }))
+
+
+def _resume_edits(root, app, owner, fields, count):
+    from lapsim.ui.lab_draft import list_drafts
+
+    assert owner.drafts_button.cget("text") == "Drafts…" and owner.drafts_button.cget("state") == "normal"
+    _fitted(owner.drafts_button, "Drafts")
+    owner.drafts_button.invoke()
+    root.update()
+    dialog = owner.draft_dialog
+    assert dialog.winfo_viewable() and owner.draft_list.size() == count and not owner.draft_list.curselection()
+    assert owner.draft_list.get(0, "end") == tuple(path.stem for path in list_drafts())
+    _fitted(owner.draft_list, "Saved draft list", natural=False)
+    owner.draft_list.selection_set(0)
+    assert owner.draft_list.curselection() == (0,)
+    assert owner.resume_button.cget("text") == "Resume in new lab"
+    assert owner.resume_button.cget("state") == "normal"
+    _fitted(owner.resume_button, "Resume in new lab")
+    owner.resume_button.invoke()
+    root.update()
+    assert not dialog.winfo_exists()
+    sibling = app._dynamics_labs[-1]
+    assert sibling is not owner and sibling.window.winfo_viewable() and owner.window.winfo_viewable()
+    assert sibling._draft_fields() == fields and sibling.source_run_id is None
+    assert sibling._comparison is sibling.settings is sibling.runs is None
+    return sibling
+
+
+def _protect_reopened(root, app, open_lab, records, drafts, errors):
+    from lapsim.ui.lab_draft import list_drafts, load_draft
+
+    before, archive = _edit_snapshot(records), _edit_snapshot(drafts)
+    original, = before
+    first, = list_drafts()
+    assert set(archive) == {first}
+    owner = open_lab()
+    template = owner._draft_fields()
+    fields, source = load_draft(first, template)
+    assert source is None and fields["config.mass_kg"] == "310.00" and fields["maneuver.duration_s"] == "0.60"
+    identity = _draft_identity(first, fields)
+    lab = _resume_edits(root, app, owner, fields, 1)
+    assert _edit_snapshot(records) == before and _edit_snapshot(drafts) == archive
+    assert owner._draft_fields() == template and lab._read_settings().step_count == 60
+    edit, saved = _creation_controls(root, lab, records)
+    job = _draft_job(root, lab, lab.run_button, errors)
+    result = saved(job)
+    assert result["mass_kg"] == 310 and job.committing and job.published and not job.cancelled
+    assert not lab.view_note.get() and lab._draft_fields() == fields
+    retained = _edit_snapshot(records)
+    assert retained[original] == before[original] and set(retained) == {
+        original, records / (result["run_id"] + ".json"),
+    }
+    edit(lab.config_vars["mass_kg"], "315.00", 1)
+    changed = lab._draft_fields()
+    assert changed == {**fields, "config.mass_kg": "315.00"} and "Inputs changed" in lab.view_note.get()
+    _choose_lab_close(root, lab, "save")
+    root.update()
+    assert lab._closed and not lab.window.winfo_exists() and not errors, errors
+    second, old = list_drafts()
+    both = _edit_snapshot(drafts)
+    assert old == first and first != second and set(both) == {first, second}
+    assert both[first] == archive[first] and _edit_snapshot(records) == retained
+    next_identity = _draft_identity(second, changed)
+    assert identity["sha256"] != next_identity["sha256"]
+    latest = _resume_edits(root, app, owner, changed, 2)
+    edit_latest, _ = _creation_controls(root, latest, records)
+    edit_latest(latest.config_vars["mass_kg"], "325", 1)
+    assert latest._draft_fields() == {**changed, "config.mass_kg": "325"}
+    _choose_lab_close(root, latest, "discard", desktop=True)
+    assert app._closed and owner._closed and latest._closed and not errors, errors
+    assert not app._owned_after_ids and not app._dynamics_labs
+    assert _edit_snapshot(records) == retained and _edit_snapshot(drafts) == both
+    _reopen_creation()
+    assert _edit_snapshot(records) == retained and _edit_snapshot(drafts) == both
+    print("EDITS_REOPENED=" + json.dumps({
+        "saved": result, "drafts": [identity, next_identity],
+        "stamps": [before[original][1], archive[first][1]],
+        "prior_unchanged": True, "drafts_unchanged": True, "individual_saved": True,
+        "root_discard": True, "closed": True,
+    }))
+
+
+def _protect_edits(root, *, reopen):
+    import tkinter as tk
+
+    from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+    from lapsim.ui.app import LapSimDesktop
+    from lapsim.ui.lab_draft import default_draft_directory
+
+    errors = []
+
+    def failed(*exc):
+        errors.append("".join(traceback.format_exception(*exc)))
+
+    root.report_callback_exception = failed
+    records = default_dynamics_run_directory().resolve()
+    drafts = default_draft_directory().resolve()
+    assert records != drafts and all(path.is_relative_to(Path.cwd().resolve()) for path in (records, drafts))
+    app = LapSimDesktop(root)
+    root.update()
+
+    def open_lab():
+        button, = (w for w in app._walk_widgets(root)
+                   if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
+        _fitted(button, "Four-wheel lab")
+        button.invoke()
+        root.update()
+        lab = app._dynamics_labs[-1]
+        assert lab.window.winfo_viewable() and lab.runs is None and not errors, errors
+        return lab
+
+    exercise = _protect_reopened if reopen else _protect_stopped
+    exercise(root, app, open_lab, records, drafts, errors)
+
+
+def _run(directory: Path, *, create_comparison: bool = False, protect_edits: bool = False) -> None:
     # Windows may supply an 8.3 alias for the temp parent. Give both the
     # storage settings and the child cwd the same physical path.
     directory = directory.resolve(strict=True)
@@ -3104,11 +3377,14 @@ def _run(directory: Path, *, create_comparison: bool = False) -> None:
     verify_job, after_launch = (
         _windows_supervisor() if os.name == "nt" and __name__ == "__main__" else (None, None)
     )
-    deadline = time.monotonic() + (60 if create_comparison else 160)
+    assert not (create_comparison and protect_edits)
+    deadline = time.monotonic() + (60 if create_comparison or protect_edits else 160)
 
     def run(*args):
         role = "replay-retained-lap" if args[0] == "-m" else args[1].removeprefix("--")
-        if create_comparison:
+        if protect_edits:
+            assert role in {"edits-child", "edits-reopen"}
+        elif create_comparison:
             assert role in {"create-child", "create-reopen"}
         else:
             assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
@@ -3165,6 +3441,17 @@ def _run(directory: Path, *, create_comparison: bool = False) -> None:
         return json.loads(row.removeprefix(prefix))
 
     script = str(Path(__file__).resolve())
+    if protect_edits:
+        stopped = payload(run(script, "--edits-child"), "EDITS_STOPPED=")
+        output = run(script, "--edits-reopen")
+        resumed = payload(output, "EDITS_REOPENED=")
+        replay = payload(output, "CREATE_REOPEN=")
+        assert stopped.pop("stamps") == resumed.pop("stamps")
+        assert stopped.pop("first_draft") == resumed["drafts"][0]
+        assert stopped["prior"] == replay["prior"] and resumed["saved"] == replay["saved"]
+        assert replay["files_unchanged"]
+        print("LAB_EDITS=" + json.dumps({**stopped, **resumed, "replayed": True}, separators=(",", ":")))
+        return
     if create_comparison:
         creation = payload(run(script, "--create-child"), "CREATE_SAVED=")
         reopened = payload(run(script, "--create-reopen"), "CREATE_REOPEN=")
@@ -3391,6 +3678,20 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--create-comparison"]:
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp), create_comparison=True)
+    elif sys.argv[1:] in (["--edits-child"], ["--edits-reopen"]):
+        import tkinter as tk
+        desktop = tk.Tk()
+        try:
+            _protect_edits(desktop, reopen=sys.argv[1] == "--edits-reopen")
+        except BaseException:
+            try:
+                desktop.destroy()
+            except tk.TclError:
+                pass
+            raise
+    elif sys.argv[1:] == ["--protect-edits"]:
+        with TemporaryDirectory(dir=Path.cwd()) as temp:
+            _run(Path(temp), protect_edits=True)
     elif len(sys.argv) == 1:
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp))
