@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -29,6 +30,62 @@ def _edit(entry, value: str) -> None:
     assert entry.get() == value
 
 
+@contextmanager
+def _observe_stop_checkpoint(checkpoint, observed, ready, clicked, errors):
+    """Observe only entry to the real Stop check when local events are available."""
+    def synchronize(frame, *, profiling=False):
+        if ready.is_set() or frame.f_code is not checkpoint:
+            return
+        owner = frame.f_locals["self"]
+        if owner.accepted is not None and owner.worker is threading.current_thread():
+            observed.append(owner.accepted)
+            if len(observed) == 2:
+                if profiling:
+                    sys.setprofile(None)
+                ready.set()
+                if not clicked.wait(20):
+                    errors.append("Stop was never dispatched during the live lap")
+
+    # Avoid profiling all solver calls before the first accepted cell. Claim
+    # only a free profiler slot and never change another tool's callbacks.
+    monitor = getattr(sys, "monitoring", None)
+    if monitor is not None and hasattr(sys, "_getframe"):
+        tool = monitor.PROFILER_ID
+        event = monitor.events.PY_START
+
+        def started(code, offset):
+            if code is checkpoint:
+                synchronize(sys._getframe(1))
+
+        try:
+            monitor.use_tool_id(tool, "LapSim Stop checkpoint")
+        except ValueError:
+            pass  # Profiler slot in use. Keep the original thread observer.
+        else:
+            try:
+                monitor.register_callback(tool, event, started)
+                monitor.set_local_events(tool, checkpoint, event)
+                yield
+            finally:
+                clicked.set()
+                monitor.set_local_events(tool, checkpoint, 0)
+                monitor.register_callback(tool, event, None)
+                monitor.free_tool_id(tool)
+            return
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code is checkpoint:
+            synchronize(frame, profiling=True)
+
+    previous = threading.getprofile()
+    threading.setprofile(profile)
+    try:
+        yield
+    finally:
+        clicked.set()
+        threading.setprofile(previous)
+
+
 def _stop_active_lap(root, app, runs, errors):
     from lapsim.ui.app import _LapJob, _LapStopped
 
@@ -44,17 +101,6 @@ def _stop_active_lap(root, app, runs, errors):
     ready = threading.Event()
     clicked = threading.Event()
     checkpoint = _LapJob.check_stop.__code__
-
-    def synchronize(frame, event, arg):
-        if event == "call" and frame.f_code is checkpoint:
-            owner = frame.f_locals["self"]
-            if owner.accepted is not None and owner.worker is threading.current_thread():
-                observed.append(owner.accepted)
-                if len(observed) == 2:
-                    sys.setprofile(None)
-                    ready.set()
-                    if not clicked.wait(20):
-                        errors.append("Stop was never dispatched during the live lap")
 
     def observe():
         if not app.run_in_progress:
@@ -73,9 +119,7 @@ def _stop_active_lap(root, app, runs, errors):
             clicked.set()
         root.after(10, observe)
 
-    previous = threading.getprofile()
-    threading.setprofile(synchronize)
-    try:
+    with _observe_stop_checkpoint(checkpoint, observed, ready, clicked, errors):
         app.run_button.invoke()
         job = app._lap_job
         assert job and job.kind == "single" and app.run_in_progress
@@ -83,9 +127,6 @@ def _stop_active_lap(root, app, runs, errors):
         assert stop.cget("state") == "normal"
         root.after(10, observe)
         root.mainloop()
-    finally:
-        clicked.set()
-        threading.setprofile(previous)
     assert not errors, errors
     assert len(observed) == 2 and 0 < observed[0].elapsed_time_s
     assert not worker.is_alive() and worker.ident is not None
