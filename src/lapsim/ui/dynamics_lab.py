@@ -8,7 +8,7 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from math import degrees, isfinite, radians
 from tkinter import messagebox
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -28,6 +28,11 @@ from lapsim.experiments.dynamics_record import (
     capture_dynamics_comparison,
     default_dynamics_run_directory,
 )
+
+from .lab_replay import verify_lab_record
+
+if TYPE_CHECKING:
+    from .lab_history import LabHistory
 
 
 SYNTHETIC_CONFIG = {
@@ -135,17 +140,15 @@ def run_maneuver_pair(settings: ManeuverSettings) -> tuple[PlanarRun, PlanarRun]
     return runs[0], runs[1]
 
 
-class _ComparisonJob:
-    """One worker ticket and its private terminal slot, scoped to one Compare."""
+class _LabJob:
+    """One worker ticket with a private terminal slot for this lab only."""
 
-    def __init__(self, settings: ManeuverSettings, previous_status: str) -> None:
-        self.settings = settings
-        self.previous_status = previous_status
+    def __init__(self) -> None:
         self.worker: threading.Thread | None = None
         self.starting = True
         self.start_error: Exception | None = None
         self._token = object()
-        self._terminal = None
+        self._terminal: tuple[object, Any] | None = None
         self._lock = threading.Lock()
         self._pending = True
 
@@ -164,6 +167,27 @@ class _ComparisonJob:
             self._pending = False
             return True
 
+
+class _HistoryJob(_LabJob):
+    def __init__(self, run_id: str) -> None:
+        super().__init__()
+        self.run_id = run_id
+        self.error: Exception | None = None
+
+    def run(self) -> None:
+        if self.claim():
+            try:
+                self._terminal = (self._token, verify_lab_record(self.run_id))
+            except Exception as error:
+                self.error = error
+
+
+class _ComparisonJob(_LabJob):
+    def __init__(self, settings: ManeuverSettings, previous_status: str) -> None:
+        super().__init__()
+        self.settings = settings
+        self.previous_status = previous_status
+
     def run(self) -> None:
         if not self.claim():
             return
@@ -177,6 +201,9 @@ class _ComparisonJob:
 
 class DynamicsLab:
     """A small desktop workspace for inspectable four-wheel dynamics studies."""
+
+    _history: LabHistory | None = None
+    history_button: tk.Button | None = None
 
     def __init__(self, parent: tk.Tk, *, dark: bool = False, study_host=None) -> None:
         self.window = tk.Toplevel(parent)
@@ -226,7 +253,7 @@ class DynamicsLab:
                 BaseException | None,
             ]
         ] = queue.Queue()
-        self._comparison: _ComparisonJob | None = None
+        self._comparison: _ComparisonJob | _HistoryJob | None = None
         self._close_requested = False
         self.settings: ManeuverSettings | None = None
         self.runs: tuple[PlanarRun, PlanarRun] | None = None
@@ -272,6 +299,11 @@ class DynamicsLab:
 
         saved_actions = tk.Frame(self.window, padx=10, pady=4)
         saved_actions.pack(fill="x")
+        self.history_button = tk.Button(
+            saved_actions, text="Open saved A/B…", command=self._open_history,
+            font=FONT, padx=8, pady=4,
+        )
+        self.history_button.pack(side="left", padx=(0, 6))
         self.native_record_button = tk.Button(
             saved_actions, text="Open native record…", command=self._open_native_record,
             font=FONT, padx=8, pady=4,
@@ -465,7 +497,10 @@ class DynamicsLab:
         if self._comparison is not None:
             if not self._close_requested:
                 self._close_requested = True
-                self.status.set("Waiting for the comparison and save to finish before closing…")
+                if isinstance(self._comparison, _HistoryJob):
+                    self.status.set("Waiting for the saved comparison replay to finish before closing…")
+                else:
+                    self.status.set("Waiting for the comparison and save to finish before closing…")
             return
         self._cancel_canvas_callbacks()
         self.window.destroy()
@@ -657,6 +692,29 @@ class DynamicsLab:
             environment=environment,
         )
 
+    def _open_history(self) -> None:
+        if self._closed or self._close_requested or self._comparison is not None:
+            return
+        if self._history is None or not self._history.window.winfo_exists():
+            from .lab_history import LabHistory
+
+            self._history = LabHistory(self.window, self._verify_history)
+        if not self._history.choosing:
+            self._history.present()
+
+    def _verify_history(self, run_id: str) -> None:
+        view = self._history
+        if (
+            self._closed or self._close_requested or view is None or view.choosing
+            or not view.window.winfo_exists()
+        ):
+            return
+        if self._comparison is not None:
+            if not isinstance(self._comparison, _HistoryJob):
+                view.finish(None, "Wait for the current comparison to finish.")
+            return
+        self._launch_job(_HistoryJob(run_id))
+
     def _start_run(self) -> None:
         if self._closed or self._comparison is not None or self._close_requested:
             return
@@ -665,10 +723,19 @@ class DynamicsLab:
         except ValueError as error:
             messagebox.showerror("Check dynamics inputs", str(error), parent=self.window)
             return
-        job = _ComparisonJob(settings, self.status.get())
+        self._launch_job(_ComparisonJob(settings, self.status.get()))
+
+    def _launch_job(self, job: _ComparisonJob | _HistoryJob) -> None:
+        # Root and lab shutdown both wait on this owner until Thread.run exits.
         self._comparison = job
         self.run_button.configure(state="disabled")
-        self.status.set("Calculating two four-wheel maneuvers…")
+        if self.history_button is not None:
+            self.history_button.configure(state="disabled")
+        if isinstance(job, _HistoryJob):
+            if self._history is not None:
+                self._history.busy(True)
+        else:
+            self.status.set("Calculating two four-wheel maneuvers…")
         try:
             job.worker = threading.Thread(target=job.run, daemon=True)
             job.worker.start()
@@ -715,7 +782,7 @@ class DynamicsLab:
                 return
             if job.worker is not None and job.worker.is_alive():
                 return
-            if job.start_error is None and (
+            if isinstance(job, _ComparisonJob) and job.start_error is None and (
                 job.result is None
                 or (job.result[3] is None and job.result[0] is not job.settings)
             ):
@@ -723,7 +790,10 @@ class DynamicsLab:
                 return
             # Keep the owner through any nested Tk loop in a result dialog.
             try:
-                self._present_comparison(job)
+                if isinstance(job, _HistoryJob):
+                    self._present_history(job)
+                else:
+                    self._present_comparison(job)
             finally:
                 self._comparison = None
                 if not self._closed:
@@ -731,9 +801,26 @@ class DynamicsLab:
                         self.close()
                     else:
                         self.run_button.configure(state="normal")
+                        if self.history_button is not None:
+                            self.history_button.configure(state="normal")
         finally:
             if not self._closed:
                 self._poll_id = self.window.after(100, self._poll_result)
+
+    def _present_history(self, job: _HistoryJob) -> None:
+        view = self._history
+        if self._close_requested or view is None or not view.window.winfo_exists():
+            return
+        view.busy(False)
+        if job.start_error is not None:
+            view.finish(None, "Could not start verification. Try again.")
+        elif job.error is not None:
+            message = str(job.error) if isinstance(job.error, ValueError) else "Could not replay this file."
+            view.finish(None, message)
+        elif job.result is None or job.result[1].get("run_id") != job.run_id:
+            view.finish(None, "The worker returned no matching run.")
+        else:
+            view.finish(job.result, None)
 
     def _present_comparison(self, job: _ComparisonJob) -> None:
         if job.start_error is not None:

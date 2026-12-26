@@ -129,6 +129,29 @@ and keep the 0.6 multiplier. At time zero both cars have 17 m/s air speed.
 The right tires start on the patch. Inspect the four grip labels, then move
 the cursor to see the tires leave the patch.
 
+## Reopen a saved comparison
+
+Run **Compare A and B** and let the lab finish saving. Reopen **Four-wheel lab**
+after a restart, choose **Open saved A/B…** and select **Latest** by file
+modification time. To revisit another experiment, choose **Browse…** for a
+JSON record inside the local dynamics folder or enter its 64-character run ID.
+Select **Verify and plot**. The lab checks the content ID and recomputes both
+trajectories from their saved controls. No new save is made. A failure keeps
+the last verified plots under their original ID and leaves your edits alone.
+
+The blue solid and orange dashed lines show the two paths and yaw rates.
+Read the final B minus A in °/s alongside the setup, wind and road coverage.
+The power residual in watts checks mechanical consistency. It does not measure
+battery draw. Out-of-domain runs retain diagnostics with the difference withheld.
+A missing domain means coverage is unknown. Runtime details describe provenance
+and a content hash alone cannot authenticate the author.
+
+The desktop accepts bounded, constant-command lab runs with at most one
+grip patch, 2,000 intervals, 100,000 internal steps per side and a 64 MiB
+record. Early v1 comparisons omit both per-wheel radii and axle reactions.
+When both omissions are consistent throughout, the report discloses the
+common vehicle radius and zero axle reactions. Mixed layouts are refused.
+
 To check a trusted comparison in another Python process, use the same
 installation and select its JSON file from the per-user dynamics directory.
 The reader repeats the integration and rejects a disagreement.

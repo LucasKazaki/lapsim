@@ -33,6 +33,29 @@ def example_settings() -> ManeuverSettings:
     )
 
 
+def test_history_worker_starts_once_even_if_entry_is_late(monkeypatch) -> None:
+    from lapsim.ui import dynamics_lab
+
+    calls = []
+
+    def read(run_id):
+        calls.append(run_id)
+        return "verified", {"run_id": run_id}
+
+    monkeypatch.setattr(dynamics_lab, "verify_lab_record", read)
+    first = dynamics_lab._HistoryJob("a" * 64)
+    assert first.claim()  # launch failed and revoked ownership
+    first.run()
+    assert not calls and first.result is None
+
+    retry = dynamics_lab._HistoryJob("b" * 64)
+    retry.run()
+    assert not retry.claim()
+    retry.run()
+    assert calls == ["b" * 64]
+    assert retry.result == ("verified", {"run_id": "b" * 64})
+
+
 def test_default_pair_uses_same_total_request_and_initial_state() -> None:
     settings = example_settings()
     assert sum(settings.torque_a_nm) == sum(settings.torque_b_nm)

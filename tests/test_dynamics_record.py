@@ -9,6 +9,7 @@ import json
 from math import pi
 from pathlib import Path
 import platform
+from typing import TypedDict
 
 import pytest
 
@@ -16,6 +17,7 @@ from lapsim.dynamics import (
     PlanarControls,
     PlanarEnvironment,
     PlanarRoad,
+    PlanarRun,
     PlanarState,
     PlanarVehicleConfig,
     RoadDomain,
@@ -29,7 +31,19 @@ from lapsim.experiments.dynamics_record import (
 )
 
 
-def _example(*, road: PlanarRoad | None = None):
+class _Inputs(TypedDict):
+    config: PlanarVehicleConfig
+    environment: PlanarEnvironment
+    initial_state: PlanarState
+    controls_a: tuple[PlanarControls, ...]
+    controls_b: tuple[PlanarControls, ...]
+    output_step_s: float
+    run_a: PlanarRun
+    run_b: PlanarRun
+    equal_total_required: bool
+
+
+def _example(*, road: PlanarRoad | None = None) -> _Inputs:
     config = PlanarVehicleConfig(
         mass_kg=300.0,
         yaw_inertia_kgm2=160.0,
@@ -50,7 +64,7 @@ def _example(*, road: PlanarRoad | None = None):
     step = 0.01
     run_a = run_planar_dynamics(config, initial, controls_a, step, environment=environment)
     run_b = run_planar_dynamics(config, initial, controls_b, step, environment=environment)
-    return dict(
+    return _Inputs(
         config=config, environment=environment, initial_state=initial,
         controls_a=controls_a, controls_b=controls_b, output_step_s=step,
         run_a=run_a, run_b=run_b, equal_total_required=True,
@@ -96,11 +110,13 @@ def test_equal_total_and_alignment_are_checked() -> None:
     bad_commands = list(example["controls_b"])
     bad_commands[1] = replace(bad_commands[1], drive_torques_nm=(0.0, 0.0, 8.0, 13.0))
     with pytest.raises(ValueError, match="equal total wheel torque"):
-        capture_dynamics_comparison(**(example | {"controls_b": tuple(bad_commands)}))
+        changed = example.copy()
+        changed["controls_b"] = tuple(bad_commands)
+        capture_dynamics_comparison(**changed)
     with pytest.raises(ValueError, match="aligned"):
-        capture_dynamics_comparison(**(
-            example | {"initial_state": PlanarState()}
-        ))
+        changed = example.copy()
+        changed["initial_state"] = PlanarState()
+        capture_dynamics_comparison(**changed)
 
 
 def test_outside_road_domain_remains_visible_and_unvalidated() -> None:
@@ -116,24 +132,26 @@ def test_outside_road_domain_remains_visible_and_unvalidated() -> None:
 def test_capture_rejects_outputs_from_different_inputs_and_false_road_summary() -> None:
     example = _example()
     with pytest.raises(ValueError, match="disagrees with its frozen inputs"):
-        capture_dynamics_comparison(**(
-            example | {"environment": PlanarEnvironment(drag_area_m2=10.0)}
-        ))
+        changed = example.copy()
+        changed["environment"] = PlanarEnvironment(drag_area_m2=10.0)
+        capture_dynamics_comparison(**changed)
     changed_controls = (
         replace(example["controls_a"][0], drive_torques_nm=(0.0, 0.0, 11.0, 9.0)),
         example["controls_a"][1],
     )
     with pytest.raises(ValueError, match="disagrees with its frozen inputs"):
-        capture_dynamics_comparison(**(
-            example | {"controls_a": changed_controls}
-        ))
+        changed = example.copy()
+        changed["controls_a"] = changed_controls
+        capture_dynamics_comparison(**changed)
     outside = _example(road=PlanarRoad(
         valid_domain=RoadDomain(-0.5, 0.5, -0.5, 0.5),
     ))
     assert outside["run_a"].invalid_road_queries > 0
     forged_run = replace(outside["run_a"], road_valid=True, invalid_road_queries=0)
     with pytest.raises(ValueError, match="omits invalid road queries"):
-        capture_dynamics_comparison(**(outside | {"run_a": forged_run}))
+        changed = outside.copy()
+        changed["run_a"] = forged_run
+        capture_dynamics_comparison(**changed)
 
 
 def test_rk_stage_only_road_violation_cannot_be_marked_valid(tmp_path: Path) -> None:
@@ -148,7 +166,7 @@ def test_rk_stage_only_road_violation_cannot_be_marked_valid(tmp_path: Path) -> 
     )
     assert run.evaluations[0].road_valid
     assert not run.road_valid
-    inputs = dict(
+    inputs = _Inputs(
         config=config, environment=environment, initial_state=initial,
         controls_a=controls, controls_b=controls, output_step_s=0.01,
         run_a=run, run_b=run, equal_total_required=True,
@@ -156,7 +174,9 @@ def test_rk_stage_only_road_violation_cannot_be_marked_valid(tmp_path: Path) -> 
     record = capture_dynamics_comparison(**inputs)
     forged_run = replace(run, road_valid=True, invalid_road_queries=0)
     with pytest.raises(ValueError, match="deterministic replay"):
-        capture_dynamics_comparison(**(inputs | {"run_a": forged_run}))
+        changed = inputs.copy()
+        changed["run_a"] = forged_run
+        capture_dynamics_comparison(**changed)
     payload = record.to_dict()
     for label in ("A", "B"):
         payload["runs"][label]["road_valid"] = True
@@ -201,3 +221,198 @@ def test_load_detects_tampering_and_inconsistent_rehashed_payload(tmp_path: Path
 def test_default_storage_is_outside_checkout() -> None:
     destination = default_dynamics_run_directory()
     assert destination.parts[-2:] == ("LapSim", "dynamics_runs")
+
+
+@pytest.fixture
+def local_lab(tmp_path, monkeypatch):
+    from lapsim.ui import lab_replay
+
+    monkeypatch.setattr(lab_replay, "default_dynamics_run_directory", lambda: tmp_path)
+    record = capture_dynamics_comparison(**_example())
+    path = record.save(tmp_path / f"{record.run_id}.json")
+    return lab_replay.verify_lab_record, record.to_dict(), path
+
+
+def _save_modified(path, payload):
+    other = path.with_name("modified.json")
+    _write_rehashed(other, payload)
+    rid = json.loads(other.read_bytes())["run_id"]
+    other.rename(path.with_name(f"{rid}.json"))
+    return rid
+
+
+def test_lab_reopens_ten_second_boundary_without_clipping_step_count(local_lab, monkeypatch):
+    from lapsim.ui import dynamics_lab, lab_replay
+
+    verify, _, path = local_lab
+    monkeypatch.setattr(dynamics_lab, "default_dynamics_run_directory", lambda: path.parent)
+    config = replace(_example()["config"], longitudinal_stiffness_n_per_slip=200.0,
+                     maximum_integration_step_s=0.01)
+    coast = (0.0, 0.0, 0.0, 0.0)
+    settings = dynamics_lab.ManeuverSettings(
+        config, 5.0, 0.0, 10.0, 10.0 / 147, coast, coast,
+    )
+    assert settings.step_count == 147 and settings.step_count * settings.output_step_s > 10.0
+    _, _, rid, error = dynamics_lab.DynamicsLab._compare_and_save(settings)
+    assert error is None and rid is not None
+    _, original = verify(rid)
+    assert original["runs"]["B"]["times_s"][-1] == 147 * settings.output_step_s
+    # A longer clock outside the writer's ratio tolerance and a whole
+    # extra interval must both fail before either numerical replay.
+    for step in (settings.output_step_s + 1e-9, 10.0 / 146):
+        original["inputs"]["output_step_s"] = step
+        for run in original["runs"].values():
+            run["times_s"] = [i * step for i in range(148)]
+        with pytest.raises(ValueError):
+            lab_replay._check_inputs(original)
+
+
+def test_lab_reopens_exact_snapshot_with_one_replay_per_side(local_lab, monkeypatch):
+    from lapsim.experiments import dynamics_record
+
+    verify, payload, path = local_lab
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    calls = []
+
+    def count_run(config, initial, controls, step, **kwargs):
+        calls.append(tuple(tuple(control.drive_torques_nm) for control in controls))
+        return run_planar_dynamics(config, initial, controls, step, **kwargs)
+
+    monkeypatch.setattr(dynamics_record, "run_planar_dynamics", count_run)
+    report, reopened = verify(path.stem)
+    assert reopened == payload
+    assert calls == [tuple(tuple(c["drive_torques_nm"]) for c in payload["inputs"]["controls"][side])
+                     for side in ("A", "B")]
+    assert report.startswith(f"Four-wheel replay verified\nRun ID: {path.stem}\n")
+    assert f"File SHA-256: {sha256(before[0]).hexdigest()}" in report
+    assert "2 intervals · 3 states per run" in report
+    assert "Step: 0.010000 s · Duration: 0.020000 s" in report
+    assert "B − A:" in report and "°/s" in report
+    assert "Road: no domain boundary declared" in report
+    assert "Synthetic model only" in report and "Provenance:" in report
+    assert list(path.parent.iterdir()) == [path]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+def test_lab_road_warning_withholds_delta(local_lab):
+    verify, _, path = local_lab
+    invalid = capture_dynamics_comparison(**_example(
+        road=PlanarRoad(valid_domain=RoadDomain(-0.5, 0.5, -0.5, 0.5)),
+    ))
+    invalid.save(path.with_name(f"{invalid.run_id}.json"))
+    report, record = verify(invalid.run_id)
+    assert record == invalid.to_dict()
+    assert "INVALID ROAD DOMAIN · A/B ranking withheld" in report
+    assert "B − A:" not in report
+
+
+def test_lab_legacy_defaults_only_for_consistently_older_records(local_lab):
+    verify, payload, path = local_lab
+    for side in ("A", "B"):
+        for control in payload["inputs"]["controls"][side]:
+            del control["wheel_radii_m"]
+        for evaluation in payload["runs"][side]["evaluations"]:
+            del evaluation["axle_constraint_reactions_nm"]
+    rid = _save_modified(path, payload)
+    report, saved = verify(rid)
+    assert "Legacy" in report and saved == payload | {"run_id": rid}
+    payload["inputs"]["controls"]["B"][1]["wheel_radii_m"] = None
+    with pytest.raises(ValueError, match="Incompatible"):
+        verify(_save_modified(path, payload))
+
+
+@pytest.mark.parametrize("fault", (
+    "id", "path", "missing", "duplicate", "digest", "mode", "wheel_order", "clock",
+    "duration", "substeps", "shifted", "boolean", "varying", "external", "patches",
+    "alignment", "incomplete", "assumptions", "nonfinite",
+))
+def test_lab_invalid_input_stops_before_solver(local_lab, monkeypatch, fault):
+    from lapsim.experiments import dynamics_record
+
+    verify, payload, path = local_lab
+    monkeypatch.setattr(dynamics_record, "run_planar_dynamics", lambda *a, **k: pytest.fail("replayed"))
+    rid = path.stem
+    inputs = payload["inputs"]
+    if fault == "id":
+        rid = rid.upper()
+    elif fault == "path":
+        rid = "../" + rid
+    elif fault == "missing":
+        rid = "0" * 64
+    elif fault == "duplicate":
+        path.write_bytes(b'{"schema_version":1,' + path.read_bytes()[1:])
+    elif fault == "digest":
+        path.write_bytes(path.read_bytes().replace(b'"mass_kg": 300.0', b'"mass_kg": 303.0'))
+    else:
+        if fault == "alignment":
+            payload["alignment"] = "end-of-step force evaluations"
+        elif fault == "incomplete":
+            del inputs["vehicle_config"]["gravity_mps2"]
+        elif fault == "assumptions":
+            payload["validity"]["limitations"] = []
+        elif fault == "nonfinite":
+            inputs["environment"]["wind_world_x_mps"] = 10**400
+        elif fault == "mode":
+            payload["simulation_mode"] = "other"
+        elif fault == "wheel_order":
+            payload["wheel_order"].reverse()
+        elif fault == "clock":
+            inputs["output_step_s"] = 0.001
+        elif fault == "duration":
+            inputs["controls"]["A"] *= 1001
+        elif fault == "substeps":
+            inputs["vehicle_config"]["maximum_integration_step_s"] = 1e-9
+        elif fault == "shifted":
+            payload["runs"]["B"]["times_s"][1] += 1e-15
+        elif fault == "boolean":
+            inputs["equal_total_required"] = 1
+        elif fault == "varying":
+            inputs["controls"]["B"][1]["drive_torques_nm"][2:] = [7.0, 13.0]
+        elif fault == "external":
+            inputs["controls"]["B"][0]["external_force_x_n"] = 1.0
+        elif fault == "patches":
+            inputs["environment"]["road"]["patches"] = [{}, {}]
+        rid = _save_modified(path, payload)
+    with pytest.raises(ValueError):
+        verify(rid)
+
+
+@pytest.mark.parametrize("fault", ("state", "residual", "road"))
+def test_lab_rejects_rehashed_numerical_disagreement(local_lab, fault):
+    verify, payload, path = local_lab
+    run = payload["runs"]["B"]
+    if fault == "state":
+        run["states"][-1]["x_m"] += 0.25
+    elif fault == "residual":
+        run["equation_residuals"]["mechanical_power_w"][0] = 1.0
+        run["max_abs_equation_residuals"]["mechanical_power_w"] = 1.0
+    else:
+        run["road_valid"] = False
+        run["invalid_road_queries"] = 1
+        payload["validity"]["both_runs_within_declared_road_domain"] = False
+    with pytest.raises(ValueError, match="numerical replay failed"):
+        verify(_save_modified(path, payload))
+
+
+def test_lab_rejects_change_during_replay(local_lab, monkeypatch):
+    from lapsim.experiments import dynamics_record
+
+    verify, _, path = local_lab
+    validate = dynamics_record._validate_serialized_payload
+
+    def changed(payload):
+        validate(payload)
+        path.write_bytes(path.read_bytes() + b" ")
+
+    monkeypatch.setattr(dynamics_record, "_validate_serialized_payload", changed)
+    with pytest.raises(ValueError, match="changed during verification"):
+        verify(path.stem)
+
+
+def test_lab_rejects_hard_link_without_touching_source(local_lab):
+    verify, _, path = local_lab
+    original = path.read_bytes()
+    path.with_name("second.json").hardlink_to(path)
+    with pytest.raises(ValueError, match="missing or damaged"):
+        verify(path.stem)
+    assert path.read_bytes() == original

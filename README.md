@@ -291,7 +291,12 @@ rolling-start speed for both cars. The **Four-wheel lab**
 opens a separate top-down torque-allocation comparison with individual wheel
 slip and force displays. It exposes world-frame wind, air density, drag area,
 base grip, and an optional fixed low-grip rectangle for paired sensitivity
-studies. Completed and interrupted lap runs save local JSON records of inputs
+studies. After restarting, choose **Four-wheel lab → Open saved A/B… → Latest**
+and **Verify and plot** to replay both paths and compare their final yaw
+rates. See [saved comparisons](docs/four_wheel_dynamics.md#reopen-a-saved-comparison)
+for file selection, units and assumptions.
+
+Completed and interrupted lap runs save local JSON records of inputs
 and telemetry. The lap desktop also has an **Assumed road grip** input, default
 100%, that uniformly scales the selected tire model's lateral and longitudinal
 force capacities for a sensitivity run. It applies to centerline, AI, and

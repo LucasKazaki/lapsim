@@ -1,0 +1,341 @@
+"""Read-only history for a saved, replayed four-wheel experiment."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from math import degrees, isfinite
+from pathlib import Path
+import re
+import stat
+import tkinter as tk
+from tkinter import filedialog, font
+
+from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+
+
+_ID = re.compile(r"[0-9a-f]{64}")
+_SERIES = (("A", "#125d99", ()), ("B", "#b34200", (7, 4)))
+
+
+def _directory() -> Path:
+    directory = default_dynamics_run_directory().absolute()
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError("Not a local run directory")
+    return directory
+
+
+def _stamp(path: Path) -> int | None:
+    """Filter names without opening any records. The reader checks again."""
+    if path.suffix != ".json" or not _ID.fullmatch(path.stem):
+        return None
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None
+    return info.st_mtime_ns
+
+
+def _limits(values: list[float]) -> tuple[float, float]:
+    if not all(isfinite(v) for v in values):
+        raise ValueError("Nonfinite plot coordinates")
+    lo, hi = min(values), max(values)
+    if lo == hi:
+        pad = max(0.001, abs(lo) * 0.05)
+        lo, hi = lo - pad, hi + pad
+    if not isfinite(hi - lo):
+        raise ValueError("Plot span is too large")
+    return lo, hi
+
+
+def _traces(data: dict, tag: str) -> dict[str, list[tuple[float, float]]]:
+    """Use all saved boundaries, including t=0 and both final states."""
+    series = {}
+    for side in ("A", "B"):
+        run = data["runs"][side]
+        points = [
+            (state["x_m"], state["y_m"]) if tag == "path"
+            else (time_s, degrees(state["yaw_rate_rad_s"]))
+            for time_s, state in zip(run["times_s"], run["states"], strict=True)
+        ]
+        if len(points) < 2:
+            raise ValueError("Not enough saved states")
+        series[side] = points
+    return series
+
+
+def _plot(canvas: tk.Canvas, data: dict, unit: int) -> None:
+    canvas.create_rectangle(0, 0, 46 * unit, 13 * unit, fill="#f3f7fb", outline="")
+    for column, (tag, title) in enumerate((
+        ("path", "Trajectory · Y (m) vs X (m)"),
+        ("yaw", "Yaw rate (°/s) vs time (s)"),
+    )):
+        series = _traces(data, tag)
+        x0, x1 = _limits([x for points in series.values() for x, _ in points])
+        y0, y1 = _limits([y for points in series.values() for _, y in points])
+        left = (4.5 + column * 23) * unit
+        right = left + 17 * unit
+        top, bottom = 2.3 * unit, 10.8 * unit
+        canvas.create_text(
+            left, unit, text=title, anchor="w", fill="#132f47", font="TkHeadingFont",
+        )
+        for y, label in ((top, y1), ((top + bottom) / 2, y0 + (y1 - y0) / 2), (bottom, y0)):
+            canvas.create_line(left, y, right, y, fill="#ccd9e3")
+            canvas.create_text(
+                left - 6, y, text=f"{label:.4g}", anchor="e",
+                fill="#405668", font="TkSmallCaptionFont",
+            )
+        for x, label in ((left, x0), (right, x1)):
+            canvas.create_line(x, top, x, bottom, fill="#ccd9e3")
+            canvas.create_text(
+                x, bottom + unit, text=f"{label:.4g}", anchor="w" if x == left else "e",
+                fill="#405668", font="TkSmallCaptionFont",
+            )
+        for side, color, dash in _SERIES:
+            coords = [
+                (left + (x - x0) / (x1 - x0) * (right - left),
+                 bottom - (y - y0) / (y1 - y0) * (bottom - top))
+                for x, y in series[side]
+            ]
+            canvas.create_line(
+                *coords, fill=color, width=2, dash=dash, tags=(f"{tag}_{side}",),
+            )
+
+
+class LabHistory:
+    """The lab owns the worker. Choosing a filename only fills in the run ID."""
+
+    def __init__(self, parent: tk.Toplevel, submit: Callable[[str], None]) -> None:
+        self._submit = submit
+        self._busy = False
+        self.choosing = False
+        self._shown = ""
+        self.window = tk.Toplevel(parent)
+        self.window.title("LapSim · Verify four-wheel history")
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self._unit = max(16, font.nametofont("TkDefaultFont", root=parent).metrics("linespace"))
+        self.window.minsize(46 * self._unit + 32, 27 * self._unit)
+        panel = tk.Frame(self.window, padx=16, pady=12)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(1, weight=1)
+        panel.rowconfigure(4, weight=1)
+        tk.Label(panel, text="Run ID").grid(row=0, column=0, sticky="w")
+        self.entry = tk.Entry(
+            panel, width=65, font="TkFixedFont", validate="key", validatecommand=self._edit,
+        )
+        self.entry.grid(row=0, column=1, sticky="ew", padx=8)
+        self.latest_button = tk.Button(panel, text="Latest", command=self._latest)
+        self.latest_button.grid(row=0, column=2, padx=(0, 6))
+        self.browse_button = tk.Button(panel, text="Browse…", command=self._browse)
+        self.browse_button.grid(row=0, column=3)
+        actions = tk.Frame(panel)
+        actions.grid(row=1, column=0, columnspan=4, sticky="ew", pady=10)
+        self.verify_button = tk.Button(actions, text="Verify and plot", command=self._verify)
+        self.verify_button.pack(side="left")
+        self.copy_button = tk.Button(actions, text="Copy ID", command=self._copy)
+        self.copy_button.pack(side="left", padx=8)
+        self.status = tk.StringVar(self.window, "Choose a saved comparison or paste its full ID.")
+        tk.Label(
+            actions, textvariable=self.status, anchor="w", justify="left",
+            wraplength=32 * self._unit,
+        ).pack(side="left", fill="x", expand=True)
+        self.report_title = tk.StringVar(self.window, "Four-wheel comparison")
+        tk.Label(
+            panel, textvariable=self.report_title, anchor="w", font="TkHeadingFont",
+        ).grid(row=2, column=0, columnspan=4, sticky="ew")
+        tk.Label(
+            panel, text="A · solid blue     B · dashed orange     Independent axis scales · synthetic model",
+            anchor="w",
+        ).grid(row=3, column=0, columnspan=4, sticky="ew", pady=(2, 6))
+        self._holder = tk.Frame(panel)
+        self._holder.grid(row=4, column=0, columnspan=4, sticky="nsew")
+        self._holder.columnconfigure(0, weight=1)
+        self._holder.rowconfigure(0, weight=1)
+        self._page = tk.Frame(self._holder)
+        self.canvas, self.report = self._render(self._page, "", None)
+        self._page.grid(row=0, column=0, sticky="nsew")
+
+    def _render(self, page: tk.Frame, text: str, data: dict | None) -> tuple[tk.Canvas, tk.Text]:
+        canvas = tk.Canvas(
+            page, width=46 * self._unit, height=13 * self._unit, highlightthickness=0,
+        )
+        canvas.pack(pady=(0, 8))
+        if data is None:
+            canvas.create_rectangle(
+                0, 0, 46 * self._unit, 13 * self._unit, fill="#f3f7fb", outline="",
+            )
+            canvas.create_text(
+                23 * self._unit, 6 * self._unit, fill="#405668",
+                text="Verify a saved run to see both trajectories and yaw rates.",
+                font="TkHeadingFont",
+            )
+        else:
+            _plot(canvas, data, self._unit)
+        report = tk.Text(
+            page, width=74, height=12, wrap="word", font="TkFixedFont",
+            padx=8, pady=6, exportselection=False,
+        )
+        report.insert("1.0", text)
+        report.configure(state="disabled")
+        scroll = tk.Scrollbar(page, command=report.yview)
+        report.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        report.pack(fill="both", expand=True)
+        return canvas, report
+
+    def present(self) -> None:
+        if not self.choosing:
+            self.window.deiconify()
+            self.window.lift()
+            if not self._busy:
+                self.entry.focus_set()
+
+    def close(self) -> None:
+        if not self._busy and not self.choosing:
+            self.window.destroy()
+
+    def _controls(self) -> None:
+        state = "disabled" if self._busy or self.choosing else "normal"
+        for widget in (self.entry, self.latest_button, self.browse_button,
+                       self.verify_button, self.copy_button):
+            widget.configure(state=state)
+
+    def _previous(self, message: str) -> None:
+        if self._shown:
+            self.report_title.set(f"Previous verified comparison · {self._shown}")
+        self.status.set(message)
+
+    def _edit(self) -> bool:
+        if self.choosing or self._busy:
+            return False
+        self._previous("Verify this ID to update the plots and report.")
+        return True
+
+    def _select(self, run_id: str) -> None:
+        self.entry.delete(0, "end")
+        self.entry.insert(0, run_id)
+        self.entry.xview_moveto(0)
+
+    def _latest(self) -> None:
+        if self._busy or self.choosing:
+            return
+        try:
+            newest = max(
+                ((stamp, p.stem) for p in _directory().iterdir()
+                 if (stamp := _stamp(p)) is not None),
+                default=None,
+            )
+        except FileNotFoundError:
+            newest = None
+        except (OSError, ValueError):
+            self._previous("Cannot list local comparisons. Check the saved runs folder.")
+            return
+        if newest is None:
+            self._previous("No saved comparisons found. Run A/B in the lab first.")
+        else:
+            self._select(newest[1])
+            self._previous("Latest file by modification time. Verify to view it.")
+
+    def _live(self) -> bool:
+        try:
+            return bool(self.window.winfo_exists())
+        except tk.TclError:  # The parent closed while a native dialog was active.
+            return False
+
+    def _browse(self) -> None:
+        if self._busy or self.choosing:
+            return
+        self.choosing = True
+        try:
+            self._controls()
+            directory = _directory()
+            name = filedialog.askopenfilename(
+                parent=self.window, initialdir=str(directory), title="Choose a four-wheel comparison",
+                filetypes=(("Saved comparisons", "*.json"),),
+            )
+            if not name or not self._live():
+                return
+            # Reject foreign paths before checking metadata. Only the ID leaves this window.
+            chosen = Path(name)
+            if (chosen.parent != directory or _directory() != directory
+                    or _stamp(directory / chosen.name) is None):
+                self._previous("Choose a local JSON file named with its full run ID.")
+                return
+        except (OSError, ValueError, tk.TclError):
+            if self._live():
+                self._previous("Cannot browse saved comparisons. Check the folder or paste the full ID.")
+            return
+        finally:
+            self.choosing = False
+            if self._live():
+                self._controls()
+        if self._live():
+            self._select(chosen.stem)
+
+    def _id(self) -> str | None:
+        if self._busy or self.choosing:
+            return None
+        run_id = self.entry.get()
+        if not _ID.fullmatch(run_id):
+            self._previous("Enter the full run ID using 64 lowercase hexadecimal characters.")
+            return None
+        return run_id
+
+    def _verify(self) -> None:
+        if run_id := self._id():
+            self._submit(run_id)
+
+    def _copy(self) -> None:
+        if run_id := self._id():
+            try:
+                self.window.clipboard_clear()
+                self.window.clipboard_append(run_id)
+            except tk.TclError:
+                self.status.set("Could not copy. Select the ID in its field to copy it manually.")
+            else:
+                self.status.set("Copied the run ID from the entry.")
+
+    def busy(self, active: bool) -> None:
+        self._busy = active
+        self._controls()
+        if active:
+            self._previous("Verifying the saved comparison and replaying A and B…")
+
+    def finish(self, result: tuple[str, dict] | None, error: str | None) -> bool:
+        if not self._live():
+            return False
+        if self._busy:
+            self.busy(False)
+        if error is not None or result is None:
+            self._previous("Verification failed. " + (error or "No record returned."))
+            return False
+        # Build a hidden result page synchronously. A plotting or text failure
+        # must never pair new statistics with a previous comparison's paths.
+        page = None
+        try:
+            text, data = result
+            run_id = data["run_id"]
+            if (
+                not run_id or run_id != self._id()
+                or not text.startswith(f"Four-wheel replay verified\nRun ID: {run_id}\n")
+            ):
+                raise ValueError("Wrong replay identity")
+            page = tk.Frame(self._holder)
+            canvas, report = self._render(page, text, data)
+            covered = data["validity"]["both_runs_within_declared_road_domain"]
+            page.grid(row=0, column=0, sticky="nsew")
+        except (ArithmeticError, AttributeError, LookupError, RuntimeError, TypeError,
+                ValueError, tk.TclError):
+            if page is not None:
+                page.destroy()
+            self._previous("Could not display this replay. Check the ID and retry.")
+            return False
+        self._page.destroy()
+        self._page, self.canvas, self.report = page, canvas, report
+        self._shown = run_id[:12] if covered else f"{run_id[:12]} · INVALID ROAD DOMAIN"
+        self.report_title.set(f"Verified comparison · {self._shown}")
+        self.status.set("Four-wheel replay verified." if covered else
+                        "Invalid road domain. Replay verified, ranking withheld.")
+        return True
