@@ -145,7 +145,9 @@ to stop and close again. The A/B selectors compare stored cars.
 
 **Save current** needs only the seven car values and a new name. Finish
 run settings later. Use one Garage editor at a time. If another editor
-has saved, note your edits before restarting to load its changes.
+has saved, choose **Review saved cars…** and then **Reload list**.
+Your inputs stay in the window. If your selected car changed or disappeared,
+save the draft under a new name and reselect any affected comparison car.
 
 **Delete saved** confirms the selected car by name. For an edited car, first
 choose **Save copy** under a new name or **Discard**. Cancel either prompt

@@ -2907,6 +2907,244 @@ def _current_saves(root, app, mode):
     emit(lap=lap, messages=messages, second_sha256=sha256(original).hexdigest())
 
 
+def _review_home():
+    home = Path.cwd().resolve(strict=True)
+    assert home.name.startswith("lapsim-review-")
+    _check_garage_environment(home)
+    return home
+
+
+def _review_reload(root, app, case, heading=None, names=(), intervene=None):
+    """Use the mapped review dialog. Never accept a preview of different bytes."""
+    import tkinter as tk
+
+    button = app.reload_profile_button
+    _show_setting(app, {}, "review", button)
+    assert button.cget("text") == "Review saved cars…" and button.cget("state") == "normal"
+    path = app.profile_store.path
+    stamp = _current_stamp(path)
+    inputs, baseline = app._run_input_signature(), app._car_baseline
+    previous, profiles = app.status_text.get(), app.saved_profiles.copy()
+    action = "Cancel" if case == "cancel" else "Reload list"
+    replies, errors = [], []
+
+    def dialogs():
+        return [w for w in root.winfo_children()
+                if isinstance(w, tk.Toplevel) and w.title() == "Review saved cars"]
+
+    def dismiss():
+        for dialog in dialogs():
+            if not errors:
+                errors.append("Garage review did not close after the requested action")
+            dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    def answer():
+        nonlocal pending, stamp
+        try:
+            if time.monotonic() >= limit:
+                raise TimeoutError("Garage review did not map and fit")
+            windows = dialogs()
+            if windows:
+                dialog, = windows
+                assert case != "damaged"
+                if dialog.winfo_viewable() and dialog.grab_current() is dialog:
+                    body, = (w for w in _descendants(dialog) if isinstance(w, tk.Text))
+                    buttons = {w.cget("text"): w for w in _descendants(dialog) if isinstance(w, tk.Button)}
+                    assert {"Reload list", "Cancel"} <= buttons.keys()
+                    if (body.winfo_viewable() and min(body.winfo_width(), body.winfo_height()) > 1
+                            and all(w.winfo_viewable() and w.winfo_width() >= w.winfo_reqwidth()
+                                    and w.winfo_height() >= w.winfo_reqheight() for w in buttons.values())):
+                        _fitted(body, "Garage changes", natural=False)
+                        assert body.cget("state") == "disabled"
+                        for label in ("Reload list", "Cancel"):
+                            _fitted(buttons[label], label)
+                            assert buttons[label].cget("state") == "normal"
+                        text = body.get("1.0", "end-1c")
+                        assert heading and all(f"{heading}: {n!r}" in text for n in names), text
+                        if case in ("changed", "removed"):
+                            slot = "B" if case == "changed" else "A"
+                            assert f"Choose comparison car {slot} again" in text and "unsaved Prius draft" in text
+                            if case == "changed":
+                                key = app.profile_display_to_id[app.profile_var.get()]
+                                prior = profiles[key].inputs["mass_kg"]
+                                assert f"{prior} → {prior + 1.0} kg" in text
+                        assert app._run_input_signature() == inputs and app._car_baseline == baseline
+                        assert app.saved_profiles == profiles and _current_stamp(path) == stamp
+                        if intervene is not None:
+                            intervene()
+                            updated = _current_stamp(path)
+                            assert updated != stamp
+                            stamp = updated
+                        replies.append({"heading": heading, "names": names, "action": action})
+                        buttons[action].invoke()
+                        return
+            pending = root.after(15, answer)
+        except (AssertionError, AttributeError, KeyError, OSError, ValueError, tk.TclError) as exc:
+            errors.append(exc)
+            dismiss()
+
+    limit = time.monotonic() + 5
+    pending = root.after(15, answer)
+    guard = root.after(5500, dismiss)
+    try:
+        button.invoke()
+    finally:
+        root.after_cancel(pending)
+        root.after_cancel(guard)
+    root.update()
+    assert not errors and not dialogs() and len(replies) == int(case != "damaged"), (case, errors, replies)
+    assert not app._closed and app._lap_job is None and not app.run_in_progress
+    assert _current_stamp(path) == stamp
+    status = app.status_text.get()
+    assert app.status_label.cget("text") == status and button.cget("state") == "normal"
+    if case not in ("changed", "removed"):
+        assert app._run_input_signature() == inputs and app._car_baseline == baseline
+    if case in ("damaged", "cancel", "stale"):
+        assert app.saved_profiles == profiles
+        if case == "cancel":
+            assert status == previous
+        else:
+            assert status.startswith("Garage reload:") and status != previous, status
+            if case == "stale":
+                assert "changed" in status.casefold(), status
+    else:
+        assert status.startswith("Garage reloaded"), status
+        assert app.saved_profiles == {p.profile_id: p for p in app.profile_store.list_profiles()}
+    if case != "cancel":
+        _fitted(app.status_label, "Garage reload feedback")
+    return status, replies[0] if replies else None
+
+
+def _review_live(root, app):
+    import tkinter as tk
+    from dataclasses import asdict, replace
+
+    from lapsim.experiments import default_run_directory
+    from lapsim.ui.garage import CAR_INPUT_KEYS, ProfileStore
+    from lapsim.ui.presets import VehicleSetup
+
+    path, runs = app.profile_store.path, default_run_directory()
+    other = ProfileStore(path)
+    source, = other.list_profiles()
+    stock = VehicleSetup()
+    assert source.setup() == replace(stock, mass_kg=stock.mass_kg + 75)
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, source.profile_id, None)
+    factory = app.profile_id_to_display["prius_2026_le"]
+    _select(app.compare_a_menu, factory)
+    _select(app.compare_b_menu, app.profile_id_to_display[source.profile_id])
+    lap, retained = _current_lap(root, app, runs, source)
+    records = _edit_snapshot(runs)
+    app.saved_runs_button.invoke()
+    root.update()
+    window = app._evidence_window
+    details, = (w for w in _descendants(window) if isinstance(w, tk.Text))
+    evidence = details.get("1.0", "end")
+    assert lap["run_id"] in evidence
+    notices, reviewed = {}, {}
+
+    def review(case, heading=None, names=(), intervene=None):
+        status, observed = _review_reload(root, app, case, heading, names, intervene)
+        if case != "cancel":
+            notices[case] = status
+        if observed:
+            reviewed[case] = observed
+        assert _edit_snapshot(runs) == records
+        if case not in ("changed", "removed"):
+            retained()
+            assert window is app._evidence_window and window.winfo_viewable()
+            assert details.get("1.0", "end") == evidence
+
+    # Change only the disposable store, including once between preview and consent.
+    initial = _current_stamp(path)
+    assert initial is not None
+    path.write_bytes(b"[]")
+    review("damaged")
+    assert path.read_bytes() == b"[]"
+    path.write_bytes(initial[0])
+    external = other.save("External Prius", stock)
+    review("cancel", "Added", [external.name])
+    review("stale", "Added", [external.name], lambda: other.save("During review", replace(stock, mass_kg=1500)))
+    old, added, later = other.list_profiles()
+    assert old == source and added == external and later.name == "During review"
+    review("added", "Added", [external.name, later.name])
+    assert app.profile_var.get() == app.profile_id_to_display[source.profile_id]
+    for menu in (app.profile_menu, app.compare_a_menu, app.compare_b_menu):
+        choices = menu["menu"]
+        labels = [choices.entrycget(i, "label") for i in range(choices.index("end") + 1)]
+        assert all(labels.count(app.profile_id_to_display[p.profile_id]) == 1 for p in (external, later))
+
+    # Editing a vehicle retires the old plot normally. The reload must retain
+    # every raw character, even when a field is not yet a number.
+    entries = app.entry_by_key
+    raw = {**_garage_values(), "tire_radius_m": "3e-"}
+    unfinished = {"solver_step_m": "1e-", "torque_request_percent": "8e-"}
+    for key, value in {**raw, **unfinished}.items():
+        if key != "solver_step_m":
+            _show_setting(app, {}, key, entries[key])
+        _edit(entries[key], value)
+    root.update()
+    assert app._last_result is app._evidence_window is None and not window.winfo_exists()
+
+    def protected(fields):
+        assert app.profile_var.get() == factory and app._car_baseline == ()
+        assert app.profile_display_to_id[factory] not in app.saved_profiles
+        assert app.vehicle_label_var.get() == "Unsaved Prius inputs"
+        assert {k: entries[k].get() for k in CAR_INPUT_KEYS} == fields
+        assert all(entries[k].get() == v for k, v in unfinished.items())
+
+    state = _current_stamp(path)
+    assert state is not None
+    data = json.loads(state[0])
+    row, = (p for p in data["profiles"] if p["profile_id"] == source.profile_id)
+    row["inputs"]["mass_kg"] += 1.0
+    path.write_bytes((json.dumps(data, indent=2) + "\n").encode())
+    changed, _, _ = other.list_profiles()
+    assert changed.profile_id == source.profile_id and changed != source
+    review("changed", "Changed", [source.name])
+    protected(raw)
+    assert app.compare_a_var.get() == factory and app.compare_b_var.get() == "Choose car again"
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, external.profile_id, "cancel")
+    protected(raw)
+    _show_setting(app, {}, "radius", entries["tire_radius_m"])
+    _edit(entries["tire_radius_m"], _garage_values()["tire_radius_m"])
+    root.update()
+    _current_prompt(root, app, "Recovered draft")
+    first, second, third, recovered = other.list_profiles()
+    assert (first, second, third) == (changed, external, later)
+    assert recovered.inputs == {k: float(v) for k, v in _garage_values().items()}
+    assert app.profile_var.get() == app.profile_id_to_display[recovered.profile_id]
+    assert app.compare_b_var.get() == "Choose car again"
+    assert all(entries[k].get() == v for k, v in unfinished.items())
+
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, changed.profile_id, None)
+    _select(app.compare_a_menu, app.profile_id_to_display[changed.profile_id])
+    _select(app.compare_b_menu, app.profile_id_to_display[external.profile_id])
+    root.update()
+    clean = {k: entries[k].get() for k in CAR_INPUT_KEYS}
+    assert app._car_baseline == app._car_text() and {k: float(v) for k, v in clean.items()} == changed.inputs
+    other.delete(changed.profile_id)
+    review("removed", "Removed", [changed.name])
+    protected(clean)
+    assert app.compare_a_var.get() == "Choose car again"
+    assert app.compare_b_var.get() == app.profile_id_to_display[external.profile_id]
+    assert changed.profile_id not in app.profile_id_to_display
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, recovered.profile_id, "discard")
+    assert app._car_text() == app._car_baseline and _edit_snapshot(runs) == records
+    assert other.list_profiles() == (external, later, recovered)
+    print("REVIEW_LIVE=" + json.dumps({
+        "source": asdict(source), "changed": asdict(changed), "external": asdict(external),
+        "later": asdict(later), "recovered": asdict(recovered), "lap": lap, "raw": raw,
+        "unfinished": unfinished, "notices": notices, "reviewed": reviewed,
+        "profile_sha256": sha256(path.read_bytes()).hexdigest(), "stamp": path.stat().st_mtime_ns,
+        "prior_preserved": True, "protected": True, "changed_unbound": True, "removed_unbound": True,
+        "saved_protected": True,
+    }))
+
+
 def _garage(root, mode):
     """Run each phase with a new interpreter and a real Tk root."""
     from dataclasses import replace
@@ -2921,6 +3159,19 @@ def _garage(root, mode):
     assert store.is_relative_to(Path.cwd().resolve(strict=True))
     assert default_profile_path().is_absolute()
     original = None
+    if mode in ("--garage-review-live", "--garage-review-reopen"):
+        from lapsim.experiments import default_run_directory
+
+        home = _review_home()
+        runs = default_run_directory()
+        assert store == default_profile_path() == home / "local/LapSim/car_profiles.json"
+        assert runs == runs.resolve() == home / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
+        if mode == "--garage-review-live":
+            assert _current_stamp(store) is None and not _edit_snapshot(runs)
+            seed = VehicleSetup()
+            ProfileStore(store).save("Review +75 kg", replace(seed, mass_kg=seed.mass_kg + 75))
+        else:
+            assert _current_stamp(store) is not None
     if mode in ("--garage-delete-pair", "--garage-delete-reopen"):
         from lapsim.experiments import default_run_directory
 
@@ -2960,7 +3211,19 @@ def _garage(root, mode):
     loaded = replace(stock, mass_kg=stock.mass_kg + 75)
     name = "Prius +75 kg"
 
-    if mode.startswith("--garage-current-"):
+    if mode == "--garage-review-live":
+        _review_live(root, app)
+    elif mode == "--garage-review-reopen":
+        from dataclasses import asdict
+
+        restored = app.profile_store.list_profiles()
+        assert len(restored) == 3 and app.saved_profiles == {p.profile_id: p for p in restored}
+        for profile in restored:
+            _show_setting(app, {}, "profile", app.profile_menu)
+            _switch_profile(root, app, profile.profile_id, None)
+            assert {k: float(app.entry_by_key[k].get()) for k in CAR_INPUT_KEYS} == profile.inputs
+        print("REVIEW_OPEN=" + json.dumps([asdict(p) for p in restored]))
+    elif mode.startswith("--garage-current-"):
         _current_saves(root, app, mode)
     elif mode == "--garage-delete-pair":
         saved, survivor, discard, clean = app.profile_store.list_profiles()
@@ -4729,9 +4992,36 @@ def _current_receipt(directory, run, script, payload, verify_lap):
     }, separators=(",", ":")))
 
 
+def _review_receipt(directory, run, script, payload, verify_lap):
+    """Reload from a clean launch, then replay the lap without its former Garage source."""
+    assert directory.name.startswith("lapsim-review-") and not list(directory.iterdir())
+    data = payload(run(script, "--garage-review-live"), "REVIEW_LIVE=")
+    path = directory / "local/LapSim/car_profiles.json"
+    store = _current_stamp(path)
+    assert store is not None and store[1] == data.pop("stamp")
+    assert sha256(store[0]).hexdigest() == data["profile_sha256"]
+    profiles = [data[key] for key in ("external", "later", "recovered")]
+    assert json.loads(store[0])["profiles"] == profiles
+    assert len({p["profile_id"] for p in [data["source"], *profiles]}) == 4
+    runs = directory / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
+    lap = data["lap"]
+    assert runs.resolve(strict=True) == runs and Path(lap["path"]) == runs / (lap["run_id"] + ".json")
+    before = _edit_snapshot(runs)
+    assert set(before) == {Path(lap["path"])}
+    assert payload(run(script, "--garage-review-reopen"), "REVIEW_OPEN=") == profiles
+    assert _current_stamp(path) == store and _edit_snapshot(runs) == before
+    report, _ = verify_lap(lap, directory / "review-replay.json")
+    lap["replayed"], lap["metrics"] = report["replay"]["replayed_sample_count"], len(report["replay"]["metrics"])
+    del lap["path"]
+    assert _current_stamp(path) == store and _edit_snapshot(runs) == before
+    print("GARAGE_RELOAD=" + json.dumps({
+        **data, "reloaded_fields": 7, "unchanged": True, "reopened": True,
+    }, separators=(",", ":")))
+
+
 def _run(directory: Path, *, create_comparison: bool = False, protect_edits: bool = False,
          garage_switch: bool = False, garage_close: bool = False, garage_delete: bool = False,
-         garage_current: bool = False) -> None:
+         garage_current: bool = False, garage_review: bool = False) -> None:
     # Windows may supply an 8.3 alias for the temp parent. Give both the
     # storage settings and the child cwd the same physical path.
     directory = directory.resolve(strict=True)
@@ -4754,7 +5044,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     assert not (garage_delete and (create_comparison or protect_edits or garage_switch or garage_close))
     short = create_comparison or protect_edits or garage_switch or garage_close or garage_delete
     assert not (garage_current and short)
-    deadline = time.monotonic() + (60 if short or garage_current else 160)
+    assert not (garage_review and (short or garage_current))
+    deadline = time.monotonic() + (60 if short or garage_current or garage_review else 160)
     preview_phase = False
 
     def run(*args):
@@ -4775,6 +5066,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         elif garage_current:
             assert role in {"garage-current-first", "garage-current-second", "garage-current-reopen",
                             "replay-retained-lap"}
+        elif garage_review:
+            assert role in {"garage-review-live", "garage-review-reopen", "replay-retained-lap"}
         else:
             assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
                             "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
@@ -4910,6 +5203,9 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         return
     if garage_current:
         _current_receipt(directory, run, script, payload, verify_lap)
+        return
+    if garage_review:
+        _review_receipt(directory, run, script, payload, verify_lap)
         return
     stopped = payload(run(script, "--stop"), "STOP=")
     output = run(script, "--child")
@@ -5099,6 +5395,13 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--garage-current"]:
         with TemporaryDirectory(prefix="lapsim-current-", dir=Path.cwd()) as temp:
             _run(Path(temp), garage_current=True)
+    elif sys.argv[1:] in (["--garage-review-live"], ["--garage-review-reopen"]):
+        _review_home()
+        import tkinter as tk
+        _garage(tk.Tk(), sys.argv[1])
+    elif sys.argv[1:] == ["--garage-review"]:
+        with TemporaryDirectory(prefix="lapsim-review-", dir=Path.cwd()) as temp:
+            _run(Path(temp), garage_review=True)
     elif sys.argv[1:] == ["--read-pairs"]:
         _read_pairs()
     elif len(sys.argv) == 7 and sys.argv[1] == "--paired":

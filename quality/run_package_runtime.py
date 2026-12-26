@@ -1206,6 +1206,13 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 output / "desktop-garage-current.log",
                 timeout=80,
             )
+            run(
+                [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
+                 "--garage-review"],
+                outside,
+                output / "desktop-garage-reload.log",
+                timeout=80,
+            )
         marker = source / ".venv/.lapsim-ready.json"
         previous = (marker.read_bytes(), marker.stat().st_mtime_ns)
         run(
@@ -1239,6 +1246,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
         "garage_close_checked": True if desktop else None,
         "garage_delete_checked": True if desktop else None,
         "garage_current_checked": True if desktop else None,
+        "garage_reload_checked": True if desktop else None,
         "recipient_grid_inputs_match": True if desktop else None,
         "catalog_grid_inputs_match": True if desktop else None,
         "fused_grid_declared_inputs_match": True if desktop else None,

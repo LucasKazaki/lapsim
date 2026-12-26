@@ -104,13 +104,25 @@ window and are checked before a run.
 
 Use **one Garage editor at a time**. Windows opened in the same user account
 can share the same saved cars. If a save reports that the Garage is busy,
-wait for the other save to finish. If the list has changed, note your edits,
-restart LapSim to reload the saved cars and reapply your edits. The empty
-file beside the profiles with a `.lock` suffix is normal. Leave it in place.
-Older versions and external file editors do not use this lock.
+wait for the other save to finish. The empty `.lock` file beside the saved
+profiles is normal. Leave it in place. Older versions and external file
+editors do not use this lock.
 
-When you close
-LapSim with unsaved Garage inputs, **Save copy** keeps all seven under a
+If another window changed the Garage, choose **Review saved cars…**.
+Inspect the names added or removed and the old and new values for changed
+cars. **Cancel** keeps the current list. **Reload list** checks for further
+changes, updates the menus and keeps your typed inputs, even incomplete
+numbers. Neither action writes the file. Review again if the list changed
+while the dialog was open.
+
+If your selected car changed or disappeared, its inputs become an unsaved
+Prius draft. Use **Save current** with a new name to keep them. To load the
+stored version instead, select it and review the unsaved edits prompt.
+Choose any affected A/B car again, even if another car has the same name.
+Changes to selected cars clear the current plots. An unrelated addition
+leaves the plots in place. Saved laps stay on disk.
+
+When you close LapSim with unsaved Garage inputs, **Save copy** keeps all seven under a
 new name. **Discard** lets you exit without saving them. **Cancel** keeps
 the desktop open, including unfinished text. After stopping a lap, wait for
 the worker to exit and close again to see these choices.
@@ -127,10 +139,10 @@ Only the final **Delete** button writes the change. **Cancel** at either step
 keeps the original and your edits. Saved laps stay on disk.
 
 If the desktop reports **Saved profiles unavailable**, the built-in profiles
-still work. Save and Delete are disabled to protect the file. Close LapSim,
-back up the file at the displayed location and restore a known good copy.
-To start with an empty Garage, move the original to a safe place before
-restarting. A fresh Garage does not recover missing profiles.
+still work. Save and Delete are disabled to protect the file. Back up the
+file at the displayed location, then restore a known good copy. Choose
+**Review saved cars…** and confirm **Reload list** to use it. Moving the
+original aside without restoring a copy leaves an empty Garage.
 
 Driver request applies to every run. **Cell size (max)** is an editable
 upper bound for the generated physics cells in centerline, two-car comparison,

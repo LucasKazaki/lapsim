@@ -173,11 +173,11 @@ class ProfileStore:
             if expected is None:
                 raise
             raise ValueError(
-                "Cannot read the saved profiles. Check the profile file and restart LapSim."
+                "Cannot read the saved profiles. Check the file and choose Review saved cars."
             ) from error
         if expected is not None and {p.profile_id: p for p in profiles} != expected:
             raise ValueError(
-                "Saved profiles changed on disk. Restart LapSim to reload them before continuing."
+                "Saved profiles changed on disk. Choose Review saved cars before continuing."
             )
         return profiles
 
@@ -311,7 +311,7 @@ def save_profile_copy(
     )
     warning = (
         "Profile written, but the Garage could not verify it on reload. "
-        "Check the profile file and restart LapSim before trying again to avoid duplicates."
+        "Check the file and choose Review saved cars before retrying to avoid duplicates."
     )
     try:
         reloaded = store.list_profiles()
