@@ -8,9 +8,10 @@ from pathlib import Path
 import re
 import stat
 import tkinter as tk
-from tkinter import filedialog, font
+from tkinter import filedialog, font, ttk
 
 from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+from .lab_cursor import cursor_text
 
 
 _ID = re.compile(r"[0-9a-f]{64}")
@@ -104,6 +105,98 @@ def _plot(canvas: tk.Canvas, data: dict, unit: int) -> None:
             )
 
 
+def _readout(parent: tk.Frame, text: str, *, table: bool = False) -> tk.Text:
+    view = tk.Text(
+        parent, width=74, height=12, wrap="none" if table else "word", font="TkFixedFont",
+        padx=8, pady=6, exportselection=False,
+    )
+    view.insert("1.0", text)
+    view.configure(state="disabled")
+    if table:
+        across = tk.Scrollbar(parent, orient="horizontal", command=view.xview)
+        view.configure(xscrollcommand=across.set)
+        across.pack(side="bottom", fill="x")
+    scroll = tk.Scrollbar(parent, command=view.yview)
+    view.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    view.pack(fill="both", expand=True)
+    return view
+
+
+class _Cursor:
+    """Inspect the exact state boundaries on one verified page."""
+
+    def __init__(self, page: tk.Frame, canvas: tk.Canvas, text: str, data: dict) -> None:
+        # Freeze just the readouts and rendered points. A replacement page is
+        # still hidden here, so a bad boundary cannot displace the old results.
+        count = len(data["runs"]["A"]["states"])
+        self._rows = tuple(cursor_text(data, i) for i in range(count))
+        self._canvas = canvas
+        self._tracks = []
+        for plot in ("path", "yaw"):
+            for side, color, _ in _SERIES:
+                tag = f"{plot}_{side}"
+                points = tuple(canvas.coords(tag))
+                if len(points) != 2 * count:
+                    raise ValueError("Saved plots do not share the same sample count")
+                marker = canvas.create_oval(
+                    0, 0, 0, 0, fill=color, outline="white", tags=(f"cursor_{tag}",),
+                )
+                # Concentric markers keep both runs visible at a shared state.
+                self._tracks.append((marker, 6 if side == "A" else 3, points))
+
+        bar = tk.Frame(page)
+        bar.pack(fill="x", pady=(0, 6))
+        self.clock = tk.StringVar(page)
+        tk.Label(
+            bar, textvariable=self.clock, font="TkFixedFont", anchor="e",
+            width=max(len(label) for label, _ in self._rows) + 1,
+        ).pack(side="right", padx=(6, 0))
+        self._index = tk.IntVar(page, 0)
+        self.previous_button = tk.Button(bar, text="Previous", command=lambda: self._step(-1))
+        self.previous_button.pack(side="left")
+        self.next_button = tk.Button(bar, text="Next", command=lambda: self._step(1))
+        self.next_button.pack(side="right")
+        self.scale = tk.Scale(
+            bar, orient="horizontal", from_=0, to=count - 1, resolution=1,
+            variable=self._index, showvalue=False, takefocus=True,
+        )
+        self.scale.pack(side="left", fill="x", expand=True, padx=8)
+
+        self.tabs = ttk.Notebook(page)
+        summary = tk.Frame(self.tabs)
+        forces = tk.Frame(self.tabs)
+        self.tabs.add(summary, text="Summary")
+        self.tabs.add(forces, text="Wheel forces")
+        self.report = _readout(summary, text)
+        self.details = _readout(forces, "", table=True)
+        self.tabs.select(0)
+        self.tabs.pack(fill="both", expand=True)
+        self._refresh()
+        # Synchronous changes avoid queued slider commands outliving a page.
+        self._trace = self._index.trace_add("write", self._refresh)
+        self.scale.bind("<Destroy>", self._disconnect, add="+")
+
+    def _disconnect(self, _event: tk.Event) -> None:
+        self._index.trace_remove("write", self._trace)
+
+    def _step(self, delta: int) -> None:
+        self.scale.set(self.scale.get() + delta)
+
+    def _refresh(self, *_args: str) -> None:
+        index = self._index.get()
+        clock, text = self._rows[index]
+        for marker, radius, points in self._tracks:
+            x, y = points[2 * index:2 * index + 2]
+            self._canvas.coords(marker, x - radius, y - radius, x + radius, y + radius)
+        self.clock.set(clock)
+        self.previous_button.configure(state="normal" if index else "disabled")
+        self.next_button.configure(state="normal" if index + 1 < len(self._rows) else "disabled")
+        self.details.configure(state="normal")
+        self.details.replace("1.0", "end", text)
+        self.details.configure(state="disabled")
+
+
 class LabHistory:
     """The lab owns the worker. Choosing a filename only fills in the run ID."""
 
@@ -115,8 +208,10 @@ class LabHistory:
         self.window = tk.Toplevel(parent)
         self.window.title("LapSim · Verify four-wheel history")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        self._unit = max(16, font.nametofont("TkDefaultFont", root=parent).metrics("linespace"))
-        self.window.minsize(46 * self._unit + 32, 27 * self._unit)
+        linespace = font.nametofont("TkDefaultFont", root=parent).metrics("linespace")
+        self._unit = min(19, max(16, linespace))
+        self.window.geometry("960x650")
+        self.window.minsize(46 * self._unit + 32, 29 * self._unit)
         panel = tk.Frame(self.window, padx=16, pady=12)
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(1, weight=1)
@@ -154,10 +249,12 @@ class LabHistory:
         self._holder.columnconfigure(0, weight=1)
         self._holder.rowconfigure(0, weight=1)
         self._page = tk.Frame(self._holder)
-        self.canvas, self.report = self._render(self._page, "", None)
+        self.canvas, self.report, self.cursor = self._render(self._page, "", None)
         self._page.grid(row=0, column=0, sticky="nsew")
 
-    def _render(self, page: tk.Frame, text: str, data: dict | None) -> tuple[tk.Canvas, tk.Text]:
+    def _render(
+        self, page: tk.Frame, text: str, data: dict | None,
+    ) -> tuple[tk.Canvas, tk.Text, _Cursor | None]:
         canvas = tk.Canvas(
             page, width=46 * self._unit, height=13 * self._unit, highlightthickness=0,
         )
@@ -171,19 +268,10 @@ class LabHistory:
                 text="Verify a saved run to see both trajectories and yaw rates.",
                 font="TkHeadingFont",
             )
-        else:
-            _plot(canvas, data, self._unit)
-        report = tk.Text(
-            page, width=74, height=12, wrap="word", font="TkFixedFont",
-            padx=8, pady=6, exportselection=False,
-        )
-        report.insert("1.0", text)
-        report.configure(state="disabled")
-        scroll = tk.Scrollbar(page, command=report.yview)
-        report.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        report.pack(fill="both", expand=True)
-        return canvas, report
+            return canvas, _readout(page, text), None
+        _plot(canvas, data, self._unit)
+        cursor = _Cursor(page, canvas, text, data)
+        return canvas, cursor.report, cursor
 
     def present(self) -> None:
         if not self.choosing:
@@ -323,7 +411,7 @@ class LabHistory:
             ):
                 raise ValueError("Wrong replay identity")
             page = tk.Frame(self._holder)
-            canvas, report = self._render(page, text, data)
+            canvas, report, cursor = self._render(page, text, data)
             covered = data["validity"]["both_runs_within_declared_road_domain"]
             page.grid(row=0, column=0, sticky="nsew")
         except (ArithmeticError, AttributeError, LookupError, RuntimeError, TypeError,
@@ -333,7 +421,7 @@ class LabHistory:
             self._previous("Could not display this replay. Check the ID and retry.")
             return False
         self._page.destroy()
-        self._page, self.canvas, self.report = page, canvas, report
+        self._page, self.canvas, self.report, self.cursor = page, canvas, report, cursor
         self._shown = run_id[:12] if covered else f"{run_id[:12]} · INVALID ROAD DOMAIN"
         self.report_title.set(f"Verified comparison · {self._shown}")
         self.status.set("Four-wheel replay verified." if covered else

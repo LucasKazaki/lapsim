@@ -273,6 +273,82 @@ def _inspect_history(view, path):
                 report_sha256=sha256(report.encode()).hexdigest(), yaw_deg_s=rates)
 
 
+def _inspect_wheels(root, view, path):
+    """Exercise the installed widgets and read their displayed values independently."""
+    data = json.loads(path.read_bytes())
+    cursor = view.cursor
+    assert cursor is not None and cursor.scale.winfo_viewable()
+    assert cursor.tabs.index("current") == 0 and cursor.scale.get() == 0
+    cursor.tabs.select(1)
+    root.update()
+    assert cursor.details.winfo_viewable() and cursor.details.cget("state") == "disabled"
+    samples = []
+
+    def inspect(index):
+        root.update()
+        assert cursor.scale.get() == index
+        assert (cursor.previous_button.cget("state") == "disabled") == (index == 0)
+        assert (cursor.next_button.cget("state") == "disabled") == (index == 20)
+        stamp = data["runs"]["A"]["times_s"][index]
+        kind = "final state" if index == 20 else "interval start"
+        assert cursor.clock.get() == f"Sample {index} / 20 · {stamp} s · {kind}"
+        for side in "AB":
+            assert data["runs"][side]["times_s"][index] == stamp
+            for plot in ("path", "yaw"):
+                tag = f"{plot}_{side}"
+                points = view.canvas.coords(tag)
+                marker, = view.canvas.find_withtag("cursor_" + tag)
+                x0, y0, x1, y1 = view.canvas.coords(marker)
+                assert x1 > x0 and y1 > y0
+                assert abs((x0 + x1) / 2 - points[index * 2]) < 1e-6
+                assert abs((y0 + y1) / 2 - points[index * 2 + 1]) < 1e-6
+        text = cursor.details.get("1.0", "end-1c")
+        lines = text.splitlines()
+        assert lines[0] == "Run ID: " + path.stem
+        if index == 20:
+            assert "Final state only" in text and "Fx (N)" not in text and "Grip ×" not in text
+            for side in "AB":
+                state = data["runs"][side]["states"][-1]
+                assert f"{side}   X {state['x_m']:.7g} m   Y {state['y_m']:.7g} m" in text
+            return
+        assert "+x forward, +y left" in lines[1]
+        assert lines[2].split() == "Fx (N) Fy (N) Grip × Cap (N) Slip Drive (N·m)".split()
+        rows = []
+        for line, (side, i) in zip(lines[3:], [(s, i) for s in "AB" for i in range(4)], strict=True):
+            prefix, label, *fields = line.split()
+            assert prefix == side and label == ("FL", "FR", "RL", "RR")[i]
+            wheel = data["runs"][side]["evaluations"][index]["wheels"][i]
+            torque = data["inputs"]["controls"][side][index]["drive_torques_nm"][i]
+            assert fields == [
+                format(wheel["local_force_x_n"], "+.7g"), format(wheel["local_force_y_n"], "+.7g"),
+                format(wheel["road_friction_multiplier"], ".7g"), format(wheel["friction_limit_n"], ".7g"),
+                format(wheel["slip_ratio"], "+.7g"), format(torque, "+.7g"),
+            ]
+            rows.append([float(f) for f in fields])
+        samples.append(dict(index=index, time_s=stamp, rows=rows))
+
+    inspect(0)
+    cursor.next_button.invoke()
+    inspect(1)
+    cursor.next_button.invoke()
+    inspect(2)
+    cursor.scale.set(14)
+    inspect(14)
+    cursor.next_button.invoke()
+    inspect(15)
+    cursor.scale.set(20)
+    inspect(20)
+    cursor.previous_button.invoke()
+    inspect(19)
+    patch = data["inputs"]["environment"]["road"]["patches"]
+    for start in (0, 4):
+        for i, cutoff in ((1, 2), (3, 15)):
+            for sample in samples:
+                grip = sample["rows"][start + i][2]
+                assert grip == (0.6 if patch and sample["index"] < cutoff else 1.0)
+    return samples
+
+
 def _lab_history(root, app, errors):
     """Reopen both actual records in the new desktop without touching current settings."""
     import tkinter as tk
@@ -302,21 +378,84 @@ def _lab_history(root, app, errors):
     assert view.entry.get() == max((p.stat().st_mtime_ns, p.stem) for p in files)[1]
     assert lab._comparison is None
 
-    # Exercise only the private GUI display created by the installed Linux CI job.
-    hosted_x11 = (
-        sys.platform == "linux" and bool(sys.flags.isolated)
+    # No clipboard access in regular pytest or on a local desktop.
+    hosted = (
+        bool(sys.flags.isolated)
         and os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    )
+    hosted_x11 = (
+        hosted and sys.platform == "linux"
         and root.tk.call("tk", "windowingsystem") == "x11"
         and Path(os.environ.get("XAUTHORITY", "")).parent.name.startswith("xvfb-run.")
     )
+    kit = Path.cwd().parent / "recipient/LapSim"
+    hosted_windows = (
+        hosted and sys.platform == "win32"
+        and os.environ.get("RUNNER_OS") == "Windows"
+        and os.environ.get("GITHUB_JOB") == "installed"
+        and os.environ.get("GITHUB_RUN_ID", "").isdigit()
+        and os.environ.get("GITHUB_REPOSITORY", "").casefold() == "lucaskazaki/lapsim"
+        and root.tk.call("tk", "windowingsystem") == "win32"
+        and Path.cwd().parent.name.startswith("lapsim package λ ")
+        and Path(sys.prefix).resolve() == kit / ".venv"
+        and Path(__file__).resolve() == kit / "tests/test_desktop_switch_flow.py"
+    )
+
+    def windows_copy():
+        if sys.platform != "win32" or not hosted_windows:
+            raise RuntimeError("The Windows clipboard check requires an isolated installed job")
+        # Only the disposable hosted Windows VM qualifies. An emptiness check
+        # alone cannot make a shared clipboard safe across Tk's own open/close.
+        import ctypes as ct
+        from ctypes import wintypes as wt
+
+        assert view.entry.get() == a.stem and view.copy_button.winfo_viewable()
+        user = ct.WinDLL("user32", use_last_error=True)
+        user.GetClipboardOwner.restype = wt.HWND
+        user.GetClipboardSequenceNumber.restype = wt.DWORD
+        user.GetWindowThreadProcessId.argtypes = (wt.HWND, ct.POINTER(wt.DWORD))
+        if not user.OpenClipboard(None):
+            return "skipped-unavailable"
+        try:
+            # Check metadata only. Never fetch, store or restore prior data.
+            ct.set_last_error(0)
+            if user.CountClipboardFormats() or ct.get_last_error() or user.GetClipboardOwner():
+                return "skipped-not-empty"
+            before = user.GetClipboardSequenceNumber()
+        finally:
+            if not user.CloseClipboard():
+                raise RuntimeError("Could not release clipboard after empty check")
+        if not before or user.GetClipboardSequenceNumber() != before:
+            return "skipped-unstable"
+        view.copy_button.invoke()
+        assert view.status.get() == "Copied the run ID from the entry."
+        root.update_idletasks()
+        owner = user.GetClipboardOwner()
+        pid = wt.DWORD()
+        if (not owner or not user.GetWindowThreadProcessId(owner, ct.byref(pid))
+                or pid.value != os.getpid() or user.GetClipboardOwner() != owner):
+            return "skipped-owner-unconfirmed"
+        matched = root.clipboard_get() == a.stem
+        after = user.GetClipboardSequenceNumber()
+        if not after or after == before or user.GetClipboardOwner() != owner:
+            return "skipped-owner-unconfirmed"
+        if not matched:
+            raise AssertionError("Hosted Copy ID round trip failed")
+        return "windows-tk"
+
+    clipboard = "skipped-environment"
     if hosted_x11:
         _pick_lab_file(root, view, a)
         view.copy_button.invoke()
         assert view.status.get().startswith("Copied")
         assert root.clipboard_get() == a.stem
+        clipboard = "x11-tk"
     else:
+        # The native Windows file picker has no Tk field or Open widget.
         _edit(view.entry, a.stem)
+        if hosted_windows:
+            clipboard = windows_copy()
 
     def write_copy(payload):
         payload.pop("run_id")
@@ -335,6 +474,12 @@ def _lab_history(root, app, errors):
     altered = json.loads(a.read_bytes())
     altered["runs"]["B"]["states"][-1]["x_m"] += 1.0
     resealed = write_copy(altered)
+    force_change = json.loads(a.read_bytes())
+    force_change["runs"]["B"]["evaluations"][14]["wheels"][3]["local_force_x_n"] *= -1
+    reversed_force = write_copy(force_change)
+    grip_change = json.loads(a.read_bytes())
+    grip_change["runs"]["A"]["evaluations"][14]["wheels"][3]["road_friction_multiplier"] = 1.0
+    changed_grip = write_copy(grip_change)
 
     def snapshot():
         return {p.stem: (p.read_bytes(), p.stat().st_mtime_ns) for p in directory.iterdir()}
@@ -362,19 +507,38 @@ def _lab_history(root, app, errors):
 
     verify()
     first = _inspect_history(view, a)
+    first["cursor"] = _inspect_wheels(root, view, a)
+    first_cursor = view.cursor
+    first_cursor.scale.set(14)
+    root.update()
+    clock = first_cursor.clock.get()
+    details = first_cursor.details.get("1.0", "end-1c")
+    assert "Sample 14 / 20" in clock and a.stem in details
     canvas = view.canvas
     previous = view.report.get("1.0", "end-1c")
     for rid, expected in ((damaged, "missing or damaged"), (other, "Incompatible"),
-                          (resealed, "numerical replay failed")):
+                          (resealed, "numerical replay failed"),
+                          (reversed_force, "numerical replay failed"),
+                          (changed_grip, "numerical replay failed")):
         _edit(view.entry, rid)
         verify()
         assert expected in view.status.get(), view.status.get()
         assert "Previous" in view.report_title.get() and view.canvas is canvas
         assert view.report.get("1.0", "end-1c") == previous
+        assert view.cursor is first_cursor and first_cursor.scale.get() == 14
+        assert first_cursor.details.winfo_viewable() and first_cursor.clock.get() == clock
+        assert first_cursor.details.get("1.0", "end-1c") == details
+    first_cursor.next_button.invoke()
+    root.update()
+    assert first_cursor.clock.get().startswith("Sample 15 / 20")
+    assert first_cursor.details.get("1.0", "end-1c").startswith("Run ID: " + a.stem)
     _edit(view.entry, b.stem)
     verify()
     second = _inspect_history(view, b)
-    assert view.canvas is not canvas and len(set(workers)) == 5
+    assert view.canvas is not canvas and len(set(workers)) == 7
+    assert view.cursor is not first_cursor and not first_cursor.scale.winfo_exists()
+    second["cursor"] = _inspect_wheels(root, view, b)
+    assert lab._comparison is None and entry.get() == "325" and snapshot() == before
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
@@ -382,7 +546,10 @@ def _lab_history(root, app, errors):
     print("LAB_HISTORY=" + json.dumps(dict(
         records=[first, second], boundaries=21, plotted_lines=8, drained=len(workers),
         preserved=True, incompatible=True, damaged=True, resealed_refused=True,
-        file_picker=hosted_x11, clipboard=hosted_x11,
+        cursor_preserved=True, reversed_force_refused=True, changed_grip_refused=True,
+        terminal_state_only=True, marker_indices=[0, 1, 2, 14, 15, 20, 19],
+        file_picker=hosted_x11, clipboard=clipboard in ("x11-tk", "windows-tk"),
+        clipboard_result=clipboard,
     )))
 
 
