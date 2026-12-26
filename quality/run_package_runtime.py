@@ -865,6 +865,8 @@ lab and choose Compare A and B. When the save finishes, restart the app.
 In Four-wheel lab, choose Open saved A/B…, select Latest or Browse… and
 choose Verify and plot. Check the run ID, both paths and final yaw rates.
 Open Wheel forces and drag the time slider or press Next or Previous.
+Switch to Grip map to see the wheel positions for A and B at that time.
+With a grip patch, step through the front and rear tires crossing its edge.
 The last state has no force sample. Step back once for the last forces.
 Review any source or runtime warning separately. These are simulated data.
 

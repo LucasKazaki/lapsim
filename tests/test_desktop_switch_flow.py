@@ -349,6 +349,166 @@ def _inspect_wheels(root, view, path):
     return samples
 
 
+def _grip_frame(view, data, index):
+    """Check the actual visible tab against the saved car poses and road geometry."""
+    from math import cos, degrees, dist, hypot, sin
+
+    cursor = view.cursor
+    canvas, details = cursor.grip.canvas, cursor.grip.details
+    assert cursor.tabs.index("current") == 2 and cursor.tabs.tab(2, "text") == "Grip map"
+    assert canvas.winfo_viewable() and details.winfo_viewable()
+    assert details.cget("state") == "disabled" and cursor.scale.get() == index
+    stamp = data["runs"]["A"]["times_s"][index]
+    kind = "final state" if index == 20 else "interval start"
+    assert cursor.clock.get() == f"Sample {index} / 20 · {stamp} s · {kind}"
+    text = details.get("1.0", "end-1c")
+    assert text.startswith(f"Run ID: {data['run_id']}\nSample {index} · {stamp} s · {kind}")
+    road = data["inputs"]["environment"]["road"]
+    assert road["valid_domain"] is None
+    patch = road["patches"][0] if road["patches"] and index != 20 else None
+    if index == 20:
+        assert "Final state only. No grip or forces at this boundary." in text
+        assert "Grip ×" not in text and "multiplier:" not in text and "On patch" not in text
+    elif patch:
+        assert "Shaded area · 0.6× grip   Base road · 1×" in text.splitlines()
+        assert "Patch X [-1, 1] m" in text and "Patch Y [-1, 0] m" in text
+        assert "Base multiplier: 1" in text and "Patch multiplier: 0.6" in text
+    else:
+        assert "No grip patch." in text
+
+    def visible(tag, item_type):
+        item, = canvas.find_withtag(tag)
+        assert canvas.type(item) == item_type and canvas.itemcget(item, "state") != "hidden"
+        return item
+
+    def check_coords(tag, expected):
+        assert dist(canvas.coords(tag), expected) < 1e-6, (tag, index)
+
+    # Independently recover the scale from the rigid axle geometry. The two
+    # panels are world-aligned (positive Y up), each centered on its own CG.
+    car = data["inputs"]["vehicle_config"]
+    offsets = [
+        (sign * car[f"cg_to_{axle}_axle_m"], direction * car[f"{axle}_track_m"] / 2)
+        for axle, sign in (("front", 1), ("rear", -1)) for direction in (1, -1)
+    ]
+    scale = 43 / max(hypot(*point) for point in offsets)
+    snapshot = dict(index=index, time_s=stamp)
+    wheels = ("FL", "FR", "RL", "RR")
+    affected = []
+    for side, cx in (("A", 95), ("B", 289)):
+        run = data["runs"][side]
+        assert run["times_s"][index] == stamp
+        # Moving the scale on this tab must also move both summary plots.
+        for series in ("path", "yaw"):
+            tag = f"{series}_{side}"
+            points = view.canvas.coords(tag)
+            x0, y0, x1, y1 = view.canvas.coords("cursor_" + tag)
+            assert dist(((x0 + x1) / 2, (y0 + y1) / 2), points[2*index:2*index+2]) < 1e-6
+        state = run["states"][index]
+        x, y, yaw = state["x_m"], state["y_m"], state["heading_rad"]
+        c, s = cos(yaw), sin(yaw)
+        arrow = visible("heading_" + side, "line")
+        assert canvas.itemcget(arrow, "arrow") == "last"
+        check_coords(arrow, (cx, 87, cx + 22*c, 87 - 22*s))
+        title = visible("title_" + side, "text")
+        assert canvas.itemcget(title, "text") == f"{side} · heading {degrees(yaw):+.2f}°"
+
+        # The shaded area is clipped. Never draw a fake boundary along the
+        # viewport when the physical edge has moved out of this car's panel.
+        tag = "patch_" + side
+        edges = {}
+        if patch:
+            left, right = (cx + (patch[f"x_{end}_m"] - x)*scale for end in ("min", "max"))
+            top, bottom = (87 - (patch[f"y_{end}_m"] - y)*scale for end in ("max", "min"))
+            x0, x1 = max(left, cx - 94), min(right, cx + 94)
+            y0, y1 = max(top, 22), min(bottom, 152)
+            assert x0 < x1 and y0 < y1
+            area = visible(tag, "rectangle")
+            assert canvas.itemcget(area, "fill") and not canvas.itemcget(area, "outline")
+            check_coords(area, (x0, y0, x1, y1))
+            for end, xx in (("xmin", left), ("xmax", right)):
+                if x0 <= xx <= x1:
+                    edges[end] = (xx, y0, xx, y1)
+            for end, yy in (("ymin", bottom), ("ymax", top)):
+                if y0 <= yy <= y1:
+                    edges[end] = (x0, yy, x1, yy)
+        else:
+            assert not canvas.find_withtag(tag)
+        for end in ("xmin", "xmax", "ymin", "ymax"):
+            edge = tag + "_" + end
+            if end in edges:
+                segment = canvas.coords(visible(edge, "line"))
+                target = edges[end]
+                assert min(dist(segment, target), dist(segment, target[2:] + target[:2])) < 1e-6
+            else:
+                assert not canvas.find_withtag(edge)
+
+        contacts, centers, labels = [], [], []
+        for i, wheel in enumerate(wheels):
+            dx, dy = offsets[i]
+            wx, wy = x + c*dx - s*dy, y + s*dx + c*dy
+            on_patch = bool(patch and patch["x_min_m"] <= wx <= patch["x_max_m"]
+                            and patch["y_min_m"] <= wy <= patch["y_max_m"])
+            code = "state" if index == 20 else "patch" if on_patch else "base"
+            row = [side, wheel, f"{wx:+.7g}", f"{wy:+.7g}", code]
+            if index != 20:
+                saved = run["evaluations"][index]["wheels"][i]
+                assert dist((wx, wy), (saved["world_contact_x_m"], saved["world_contact_y_m"])) < 1e-10
+                assert saved["road_valid"] is True
+                if on_patch:
+                    assert patch is not None
+                    assert saved["road_material_id"] == patch["material_id"]
+                    grip = patch["friction_multiplier"]
+                else:
+                    assert saved["road_material_id"] == road["base_material_id"]
+                    grip = road["base_friction_multiplier"]
+                assert saved["road_friction_multiplier"] == grip
+                row.append(f"{grip:.7g}")
+            line, = (parts for parts in map(str.split, text.splitlines()) if parts[:2] == [side, wheel])
+            assert line == row
+            suffix = side + "_" + wheel
+            marker = visible("grip_" + suffix, "rectangle" if on_patch else "oval")
+            assert set(canvas.gettags(marker)) & {"base", "patch", "outside", "state"} == {code}
+            assert bool(canvas.itemcget(marker, "fill")) == (index != 20)
+            x0, y0, x1, y1 = canvas.coords(marker)
+            assert cx - 94 <= x0 < x1 <= cx + 94 and 22 <= y0 < y1 <= 152
+            center = ((x0 + x1) / 2, (y0 + y1) / 2)
+            assert dist(center, (cx + (wx - x)*scale, 87 - (wy - y)*scale)) < 1e-6
+            label = visible("label_" + suffix, "text")
+            assert canvas.itemcget(label, "text") == wheel
+            left, top, right, bottom = canvas.bbox(label)
+            assert cx - 94 <= left < right <= cx + 94 and 22 <= top < bottom <= 152
+            labels.append(((left + right) / 2, (top + bottom) / 2))
+            centers.append(center)
+            contacts.append([wx, wy, code])
+        for j, label in enumerate(labels):
+            assert all(dist(label, centers[j]) < dist(label, p) for k, p in enumerate(centers) if k != j)
+        snapshot[side] = dict(pose=[x, y, yaw], contacts=contacts)
+        affected.append(", ".join(wheels[i] for i, p in enumerate(contacts) if p[2] == "patch"))
+    if patch:
+        summary = (f"On patch   A {affected[0] or 'none'}   B {affected[1] or 'none'}"
+                   if any(affected) else "All wheels clear of patch.")
+        assert summary in text.splitlines()
+    return snapshot
+
+
+def _inspect_grip_map(root, view, data):
+    cursor = view.cursor
+    cursor.tabs.select(2)
+    root.update()
+    samples = []
+    for index in (0, 1, 2, 14, 15, 20, 19):
+        if index in (1, 2, 15):
+            cursor.next_button.invoke()
+        elif index == 19:
+            cursor.previous_button.invoke()
+        else:
+            cursor.scale.set(index)
+        root.update()
+        samples.append(_grip_frame(view, data, index))
+    return samples
+
+
 def _lab_history(root, app, errors):
     """Reopen both actual records in the new desktop without touching current settings."""
     import tkinter as tk
@@ -480,6 +640,18 @@ def _lab_history(root, app, errors):
     grip_change = json.loads(a.read_bytes())
     grip_change["runs"]["A"]["evaluations"][14]["wheels"][3]["road_friction_multiplier"] = 1.0
     changed_grip = write_copy(grip_change)
+    contact_change = json.loads(a.read_bytes())
+    contact_change["runs"]["B"]["evaluations"][14]["wheels"][3]["world_contact_y_m"] += 1.2
+    changed_contact = write_copy(contact_change)
+    patch_change = json.loads(a.read_bytes())
+    patch, = patch_change["inputs"]["environment"]["road"]["patches"]
+    fr = patch_change["runs"]["A"]["evaluations"][0]["wheels"][1]
+    # Shrink the patch past the saved FR contact without updating its recorded grip.
+    assert patch["x_min_m"] < 0 < fr["world_contact_x_m"] <= patch["x_max_m"]
+    assert patch["y_min_m"] <= fr["world_contact_y_m"] <= patch["y_max_m"]
+    assert fr["road_friction_multiplier"] == patch["friction_multiplier"] == 0.6
+    patch["x_max_m"] = 0.0
+    changed_patch = write_copy(patch_change)
 
     def snapshot():
         return {p.stem: (p.read_bytes(), p.stat().st_mtime_ns) for p in directory.iterdir()}
@@ -508,9 +680,14 @@ def _lab_history(root, app, errors):
     verify()
     first = _inspect_history(view, a)
     first["cursor"] = _inspect_wheels(root, view, a)
+    saved_a = json.loads(a.read_bytes())
+    first["grip_map"] = _inspect_grip_map(root, view, saved_a)
     first_cursor = view.cursor
     first_cursor.scale.set(14)
     root.update()
+    grip = first_cursor.grip
+    grip_text = grip.details.get("1.0", "end-1c")
+    assert _grip_frame(view, saved_a, 14) == first["grip_map"][3]
     clock = first_cursor.clock.get()
     details = first_cursor.details.get("1.0", "end-1c")
     assert "Sample 14 / 20" in clock and a.stem in details
@@ -519,25 +696,39 @@ def _lab_history(root, app, errors):
     for rid, expected in ((damaged, "missing or damaged"), (other, "Incompatible"),
                           (resealed, "numerical replay failed"),
                           (reversed_force, "numerical replay failed"),
-                          (changed_grip, "numerical replay failed")):
+                          (changed_grip, "numerical replay failed"),
+                          (changed_contact, "numerical replay failed"),
+                          (changed_patch, "numerical replay failed")):
+        first_cursor.tabs.select(2)
+        root.update()
+        assert grip.canvas.winfo_viewable() and first_cursor.tabs.index("current") == 2
         _edit(view.entry, rid)
         verify()
         assert expected in view.status.get(), view.status.get()
         assert "Previous" in view.report_title.get() and view.canvas is canvas
         assert view.report.get("1.0", "end-1c") == previous
         assert view.cursor is first_cursor and first_cursor.scale.get() == 14
+        assert first_cursor.grip is grip and grip.details.get("1.0", "end-1c") == grip_text
+        assert _grip_frame(view, saved_a, 14) == first["grip_map"][3]
+        first_cursor.tabs.select(1)
+        root.update()
         assert first_cursor.details.winfo_viewable() and first_cursor.clock.get() == clock
         assert first_cursor.details.get("1.0", "end-1c") == details
     first_cursor.next_button.invoke()
     root.update()
     assert first_cursor.clock.get().startswith("Sample 15 / 20")
     assert first_cursor.details.get("1.0", "end-1c").startswith("Run ID: " + a.stem)
+    first_cursor.tabs.select(2)
+    root.update()
+    assert _grip_frame(view, saved_a, 15) == first["grip_map"][4]
     _edit(view.entry, b.stem)
     verify()
     second = _inspect_history(view, b)
-    assert view.canvas is not canvas and len(set(workers)) == 7
+    assert view.canvas is not canvas and len(workers) == len(set(workers)) == 9
     assert view.cursor is not first_cursor and not first_cursor.scale.winfo_exists()
+    assert not grip.canvas.winfo_exists()
     second["cursor"] = _inspect_wheels(root, view, b)
+    second["grip_map"] = _inspect_grip_map(root, view, json.loads(b.read_bytes()))
     assert lab._comparison is None and entry.get() == "325" and snapshot() == before
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
@@ -547,6 +738,7 @@ def _lab_history(root, app, errors):
         records=[first, second], boundaries=21, plotted_lines=8, drained=len(workers),
         preserved=True, incompatible=True, damaged=True, resealed_refused=True,
         cursor_preserved=True, reversed_force_refused=True, changed_grip_refused=True,
+        grip_map_preserved=True, changed_contact_refused=True, changed_patch_refused=True,
         terminal_state_only=True, marker_indices=[0, 1, 2, 14, 15, 20, 19],
         file_picker=hosted_x11, clipboard=clipboard in ("x11-tk", "windows-tk"),
         clipboard_result=clipboard,

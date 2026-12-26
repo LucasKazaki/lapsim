@@ -294,7 +294,9 @@ base grip, and an optional fixed low-grip rectangle for paired sensitivity
 studies. After restarting, choose **Four-wheel lab → Open saved A/B… → Latest**
 and **Verify and plot** to replay both paths and compare their final yaw
 rates. Open **Wheel forces** and move the slider to inspect signed tire
-forces and grip at each recorded interval start. See [saved comparisons](docs/four_wheel_dynamics.md#reopen-a-saved-comparison)
+forces and grip at each recorded interval start. Switch to **Grip map**
+to see which tires are inside the patch at that same instant.
+See [saved comparisons](docs/four_wheel_dynamics.md#reopen-a-saved-comparison)
 for file selection, units and assumptions.
 
 Completed and interrupted lap runs save local JSON records of inputs
