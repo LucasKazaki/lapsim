@@ -1037,11 +1037,14 @@ def _invalid_retained_name(path: Path) -> bool:
     import ntpath
     from pathlib import PureWindowsPath
 
-    return isinstance(path, PureWindowsPath) and (
+    if not isinstance(path, PureWindowsPath):
+        return False
+    # Windows pathlib delegates to ntpath in 3.13–3.14. The pathlib
+    # method is gone in 3.15, while Python 3.11–3.12 still need it.
+    isreserved = getattr(ntpath, "isreserved", None)
+    return (
         any(":" in part for part in path.parts if part != path.anchor)
-        # Windows pathlib delegates to ntpath in 3.13–3.14. The pathlib
-        # method is gone in 3.15, while Python 3.11–3.12 still need it.
-        or (ntpath.isreserved(path) if hasattr(ntpath, "isreserved") else path.is_reserved())
+        or (isreserved(path) if isreserved is not None else path.is_reserved())
         or path.name.endswith((" ", "."))
     )
 
