@@ -117,6 +117,83 @@ def _stop_active_lap(root, app, runs, errors):
     }))
 
 
+def _locator_frame(canvas, track, trace, number):
+    """Project the saved solver grid independently of DriverPlayback and Tk's drawing code."""
+    from bisect import bisect_right
+    from math import atan2, cos, degrees, dist, sin
+
+    width, height = canvas.winfo_width(), canvas.winfo_height()
+    assert canvas.winfo_viewable() and width >= 560 and height >= 124, (width, height)
+    compact = height < 180
+    left, right = width - 252, width - 12
+    top, bottom = (6, height - 6) if compact else (38, min(height - 10, 272))
+    panel = [left, top, right, bottom]
+    inner_top, inner_bottom = (top + 40, bottom - 50) if compact else (top + 48, bottom - 62)
+    geo = track["geometry"]
+    s, x, y = geo["distance_m"], geo["x_m"], geo["y_m"]
+    assert geo["closed"] and len(s) == len(x) == len(y) == 393 and s[0] == 0
+    scale = min((right - left - 44) / (max(x) - min(x)),
+                (inner_bottom - inner_top) / (max(y) - min(y)))
+    assert scale > 0
+    ox = (left + right - (max(x) + min(x)) * scale) / 2
+    oy = (inner_top + inner_bottom + (max(y) + min(y)) * scale) / 2
+    projected = [(ox + px * scale, oy - py * scale) for px, py in zip(x, y, strict=True)]
+
+    def point(at):
+        # The four-metre tangent crosses the closing seam for the first cells.
+        at %= s[-1]
+        i = bisect_right(s, at) - 1
+        ratio = (at - s[i]) / (s[i + 1] - s[i])
+        return tuple(axis[i] + ratio * (axis[i + 1] - axis[i]) for axis in (x, y))
+
+    x0, y0 = point(s[number] - 2)
+    x1, y1 = point(s[number] + 2)
+    angle = atan2(y1 - y0, x1 - x0)
+
+    def item(tag, kind):
+        obj, = canvas.find_withtag("step_map_" + tag)
+        assert "step_map" in canvas.gettags(obj) and canvas.type(obj) == kind
+        assert canvas.itemcget(obj, "state") != "hidden"
+        a, b, c, d = canvas.bbox(obj)
+        assert 0 <= a < c <= width and 0 <= b < d <= height, (tag, a, b, c, d, width, height)
+        return obj
+
+    def shape(tag, kind, expected):
+        obj = item(tag, kind)
+        assert dist(canvas.coords(obj), expected) < 1e-6, (tag, number)
+        return obj
+
+    def text(tag, expected):
+        label = item(tag, "text")
+        value = canvas.itemcget(label, "text")
+        assert value == expected, (tag, number, value, expected)
+        return value
+
+    shape("panel", "rectangle", panel)
+    shape("path", "line", [v for xy in projected for v in xy])
+    sx, sy = projected[0]
+    shape("start", "rectangle", (sx - 6, sy - 6, sx + 6, sy + 6))
+    cx, cy = projected[number]
+    dot = shape("marker", "oval", (cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5))
+    arrow = shape("heading", "line", (cx, cy, cx + 15 * cos(angle), cy - 15 * sin(angle)))
+    assert canvas.itemcget(arrow, "arrow") == "last"
+    text("title", f"Fixed course · Cell {number}/392")
+    text("axes", "+X →    +Y ↑")
+    text("key", "Start")
+    item("symbol", "rectangle")
+    position = text("position", f"X {x[number]:+.1f} m    Y {y[number]:+.1f} m")
+    power = trace["channels"]["battery.power_w"]["values"][number - 1]
+    speed = trace["channels"]["vehicle.speed_mps"]["values"][number - 1]
+    values = text("values", f"{speed * 3.6:.1f} km/h · {power / 1000:+.1f} kW net")
+    a, b, c, d = canvas.coords(dot)
+    return panel, dict(
+        cell=number, station_m=s[number], x_m=x[number], y_m=y[number],
+        heading_deg=degrees(angle), battery_power_w=power, speed_mps=speed,
+        position=position, values=values, marker=[(a + c) / 2, (b + d) / 2],
+        arrow=canvas.coords(arrow),
+    )
+
+
 def _step_laps(root, app, runs, errors, ordinary, record):
     """Stop a held lap, then start again and resume against an unpaced reference."""
     import tkinter as tk
@@ -127,16 +204,64 @@ def _step_laps(root, app, runs, errors, ordinary, record):
     track = record["settings"]["track"]
     assert track["cell_count"] == trace["sample_count"] == 392
     assert not list(runs.iterdir())
+    # Position only this test's own Tk window. Keep the map side in view even
+    # when the hosted desktop is narrower than the product's minimum width.
+    screen = [root.winfo_screenwidth(), root.winfo_screenheight()]
+    w, h = root.minsize()
+    root.geometry(f"{max(w, min(1380, screen[0] - 24))}x{max(h, min(900, screen[1] - 64))}-0+0")
     root.update()
 
     def visible(widget):
         assert widget.winfo_viewable() and widget.winfo_width() > 1 and widget.winfo_height() > 1
 
-    hud = []
-    for key in ("time", "distance", "speed"):
+    def bound_label(variable):
         label, = (w for w in _descendants(root) if isinstance(w, tk.Label)
-                  and str(w.cget("textvariable")) == str(app.driver_values[key]))
-        hud.append(label)
+                  and str(w.cget("textvariable")) == str(variable))
+        return label
+
+    hud = [bound_label(app.driver_values[key]) for key in ("time", "distance", "speed")]
+    heading = bound_label(app.driver_values["heading"])
+    battery = bound_label(app.driver_decision_values["battery_power_w"])
+    canvas = app.driver_canvas
+    frames, layout = {}, {}
+
+    def cleared():
+        assert not canvas.find_withtag("step_map")
+
+    def check_map(sample, number):
+        assert app._active_tab == "Driver view" and app._displayed_step is sample
+        panel, frame = _locator_frame(canvas, track, trace, number)
+        assert sample.battery_power_w == frame["battery_power_w"]
+        for label, units in ((heading, "MAP HEADING (°)"), (battery, "NET BATTERY (kW)")):
+            visible(label)
+            title, = (child for child in label.master.winfo_children() if child is not label)
+            visible(title)
+            assert title.cget("text") == units
+        frame.update(heading=heading.cget("text"), hud_kw=battery.cget("text"))
+        assert frame["heading"] == f"{frame['heading_deg']:+.1f}"
+        assert frame["hud_kw"] == f"{sample.battery_power_w * 0.001:+.2f}"
+        # Preserve the world coordinates and readouts if Tk reflows the HUD.
+        # Pixel coordinates were checked above against this draw's actual size.
+        previous = frames.get(number)
+        if previous is not None:
+            for key in frame.keys() - {"marker", "arrow"}:
+                assert previous[key] == frame[key], (number, key)
+        size = [canvas.winfo_width(), canvas.winfo_height()]
+        frames[number] = dict(frame, canvas=size, panel=panel)
+        left, top, right, bottom = panel
+        cx, cy = canvas.winfo_rootx(), canvas.winfo_rooty()
+        layout.update(
+            screen=screen, window=[root.winfo_width(), root.winfo_height()],
+            canvas=size, panel=panel,
+            panel_on_screen=(layout.get("panel_on_screen", True)
+                             and 0 <= cx + left < cx + right <= screen[0]
+                             and 0 <= cy + top < cy + bottom <= screen[1]),
+            button_centers_on_screen=layout.get("button_centers_on_screen", True) and all(
+                0 <= button.winfo_rootx() + button.winfo_width() / 2 < screen[0]
+                and 0 <= button.winfo_rooty() + button.winfo_height() / 2 < screen[1]
+                for button in (step, resume, stop)
+            ),
+        )
 
     def until(ready):
         limit = time.monotonic() + 15
@@ -153,6 +278,7 @@ def _step_laps(root, app, runs, errors, ordinary, record):
         assert not errors and ready(), errors
 
     def idle():
+        cleared()
         for button, name, state in (
             (step, "Step lap", "normal"), (resume, "Resume lap", "disabled"),
             (stop, "Stop lap", "disabled"),
@@ -167,10 +293,10 @@ def _step_laps(root, app, runs, errors, ordinary, record):
         assert job.stepping and job.paused and job.accepted is sample
         assert job.terminal is None and not job.saving and not job.stop_requested
         assert app._displayed_save_receipt is None and not list(runs.iterdir())
-        for button in (step, resume, stop):
+        for button, name in ((step, "Next cell"), (resume, "Resume lap"), (stop, "Stop lap")):
             visible(button)
-            assert button.cget("state") == "normal"
-        assert step.cget("text") == "Next cell" and app.run_button.cget("state") == "disabled"
+            assert button.cget("text") == name and button.cget("state") == "normal"
+        assert app.run_button.cget("state") == "disabled"
         assert f"Paused at cell {number}/392" in app.status_text.get()
         assert f"accepted cell {number}/392" in app.driver_run_label.get()
         assert f"{number}/392 cells" in app.calculation_progress_text.get()
@@ -182,6 +308,7 @@ def _step_laps(root, app, runs, errors, ordinary, record):
         assert sample.total_distance_m == trace["sample_distance_m"][number-1]
         assert sample.lap_station_m == track["geometry"]["distance_m"][number]
         assert sample.speed_mps == trace["channels"]["vehicle.speed_mps"]["values"][number-1]
+        check_map(sample, number)
         for label in hud:
             visible(label)
         values = [str(label.cget("text")) for label in hud]
@@ -193,18 +320,25 @@ def _step_laps(root, app, runs, errors, ordinary, record):
         return dict(cell=number, time_s=sample.elapsed_time_s, station_m=sample.lap_station_m,
                     speed_mps=sample.speed_mps, hud=values)
 
-    def advance(count):
+    def advance(count, through):
         idle()
         step.invoke()
         job = app._lap_job
         assert job is not None and job.kind == "single" and job.worker is not None
         cells = []
-        for number in range(1, count + 1):
+        for number in range(1, through + 1):
             if number > 1:
                 step.invoke()
+            cleared()
+            assert step.cget("state") == resume.cget("state") == "disabled"
             until(lambda: job.paused and step.cget("state") == "normal")
+            root.update_idletasks()
             sample = job.accepted
-            cells.append(read_cell(job, sample, number))
+            cell = read_cell(job, sample, number)
+            if number <= count:
+                cells.append(cell)
+            elif number < through:
+                continue  # Only wait for the real Next acknowledgement in transit.
             # Re-read real controls on three independent Tk callbacks. At the
             # last hold also cross the normal 500 ms stalled-preview callback.
             readings = []
@@ -212,15 +346,17 @@ def _step_laps(root, app, runs, errors, ordinary, record):
             def held():
                 readings.append(read_cell(job, sample, number))
 
-            for delay in (10, 55, 650 if number == count else 125):
+            for delay in (10, 55, 650 if number in (count, through) else 125):
                 root.after(delay, held)
             until(lambda: len(readings) == 3)
-            assert readings == [cells[-1]] * 3
+            assert readings == [cell] * 3
         return job, cells
 
-    cancelled, first = advance(3)
+    cancelled, first = advance(3, 3)
     boundary = cancelled.accepted
     stop.invoke()
+    cleared()
+    assert step.cget("state") == resume.cget("state") == "disabled"
     assert cancelled.stop_requested and stop.cget("state") == "disabled"
     until(lambda: not app.run_in_progress)
     idle()
@@ -231,10 +367,12 @@ def _step_laps(root, app, runs, errors, ordinary, record):
     assert app._last_result is app.driver_playback is app._displayed_save_receipt is None
     assert not app._displayed_run_records and app.progress_queue.empty() and not list(runs.iterdir())
 
-    restarted, second = advance(5)
+    restarted, second = advance(5, 90)
     assert restarted is not cancelled and restarted.worker is not cancelled.worker
     assert first == second[:3] and cancelled.accepted is boundary
+    assert frames[1]["heading_deg"] < 0 < frames[83]["heading_deg"] < frames[90]["heading_deg"]
     resume.invoke()
+    cleared()
     assert not restarted.stepping and step.cget("state") == resume.cget("state") == "disabled"
     until(lambda: not app.run_in_progress)
     idle()
@@ -252,7 +390,13 @@ def _step_laps(root, app, runs, errors, ordinary, record):
     assert restarted.accepted.elapsed_time_s == result["accepted_time_s"]
     assert restarted.accepted.speed_mps == result["accepted_speed_mps"]
     assert app._last_result.pack_energy_kwh == result["pack_energy_kwh"]
-    return receipt, dict(
+    locator = dict(
+        **layout, run_id=receipt.run_id, file_sha256=receipt.file_sha256,
+        samples=[frames[n] for n in (1, 2, 3, 4, 5, 83, 90)],
+        stop_cells=len(first), resume_cell=len(frames), next_clicks=len(first) + len(frames) - 2,
+        paused_checks=len(first) + len(frames), cleared=True,
+    )
+    return receipt, locator, dict(
         stop=first, resume=second, total_cells=392, held_checks=3, stopped_files=0,
         post_ack_advance=0, workers_exited=2, run_id=receipt.run_id,
         file_sha256=receipt.file_sha256, ordinary_sha256=ordinary.file_sha256,
@@ -1672,7 +1816,7 @@ def _exercise(root, *, stop_first=False) -> None:
     control.mkdir()
     reference = path.rename(control / path.name)
     assert reference.read_bytes() == saved and not path.exists()
-    receipt, steps = _step_laps(root, app, runs, errors, receipt, record)
+    receipt, locator, steps = _step_laps(root, app, runs, errors, receipt, record)
     assert receipt is not None
     assert path.read_bytes() == saved == reference.read_bytes()
     assert sha256(saved).hexdigest() == receipt.file_sha256 and not path.samefile(reference)
@@ -1698,6 +1842,7 @@ def _exercise(root, *, stop_first=False) -> None:
     assert list(runs.iterdir()) == [path] and path.read_bytes() == saved
     assert reference.read_bytes() == saved
     print("LAP_STEPS=" + json.dumps(dict(steps, closed=True)))
+    print("LAP_LOCATOR=" + json.dumps(locator))
     print("RECEIPT=" + json.dumps({
         "path": str(receipt.path), "run_id": receipt.run_id,
         "file_sha256": receipt.file_sha256, "byte_count": receipt.byte_count,
@@ -1976,6 +2121,9 @@ def _run(directory: Path) -> None:
     assert not path.samefile(reference) and path.read_bytes() == reference.read_bytes()
     assert steps["run_id"] == report["run_id"]
     assert steps["ordinary_sha256"] == steps["file_sha256"] == report["file_sha256"]
+    locator = payload(output, "LAP_LOCATOR=")
+    assert locator["run_id"] == report["run_id"] and locator["file_sha256"] == report["file_sha256"]
+    print("LAP_LOCATOR=" + json.dumps(locator, separators=(",", ":")))
     print("LAP_STEPS=" + json.dumps(dict(
         steps, replay_samples=report["replay"]["replayed_sample_count"],
         passing_metrics=len(report["replay"]["metrics"]),

@@ -189,6 +189,18 @@ restores the full view.
    To abandon a paused run, choose **Stop lap** and wait for **Nothing saved**
    before starting again. No partial lap is written.
 
+**Find your place on the course.** While a step is paused, the overview keeps
+the entire solver grid in a fixed orientation with +X right and +Y up. The
+square marks the start. The dot shows the cell exit in metres on the reference
+map. The arrow uses the same map heading as the rotating view. It follows the
+line between points up to 2 m before and after the exit, wrapping across the
+seam on a closed course. The arrow can begin to turn just before a bend.
+
+Compare the speed in km/h and signed battery power in kW with the cell
+readings below. Positive power means discharge and negative means charging.
+The overview uses the solver's reference path. It cannot tell you where a
+real car would steer. Widen the window if the overview does not fit.
+
 Closing the window while paused offers to finish and save before closing.
 Decline to stay on the current cell. During a stepped lap the solver follows
 the selected centerline with the settings it started with. This is a single-car

@@ -349,6 +349,96 @@ def test_desktop_tabs_and_playback_smoke() -> None:
         root.destroy()
 
 
+def test_only_the_held_snapshot_can_fill_the_step_display_queue() -> None:
+    """Even an equal message from the previous run cannot strand a held lap."""
+    from dataclasses import replace
+    from queue import Queue
+
+    from lapsim.solvers.path_constraints import PathConstraintProgressSnapshot
+    from lapsim.ui.app import LapSimDesktop, _LapJob
+
+    desktop = object.__new__(LapSimDesktop)
+    desktop.progress_queue = Queue(maxsize=1)
+    desktop.run_in_progress = True
+    job = desktop._lap_job = _LapJob("single", stepping=True)
+    track = straight_map()
+    cell = LapProgressSnapshot(
+        lap_index=0, cell_index=0, cell_count=2,
+        elapsed_time_s=1.0, lap_station_m=10.0, total_distance_m=10.0,
+        speed_mps=10.0, lateral_acceleration_mps2=0.0,
+    )
+    late_prep = PathConstraintProgressSnapshot("local_limits", 2, 2, None, 5)
+
+    def publish() -> None:
+        assert job.paused and job.accepted is cell
+        desktop._queue_live_progress("Car", "Centerline model", track, cell)
+        desktop._queue_live_progress("Prior", "Centerline model", track, replace(cell))
+        desktop._queue_live_progress("Prior", "Centerline model", None, late_prep)
+        name, _, grid, queued = desktop.progress_queue.get_nowait()
+        assert queued is cell and grid is track and name == "Car"
+        assert job.advance()
+
+    job.wait_at_cell(cell, publish)
+    assert desktop.progress_queue.empty() and not job.paused
+
+
+def test_held_cell_recovers_evicted_progress_and_ignores_late_updates() -> None:
+    """Inject delayed queue events while a synthetic cell owns the display."""
+    from dataclasses import replace
+    import tkinter as tk
+
+    from lapsim.ui.app import LapSimDesktop, _LapJob
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+        return
+    root.withdraw()
+    try:
+        desktop = LapSimDesktop(root)
+        desktop.run_in_progress = True
+        desktop._begin_live_calculation("Current")
+        job = desktop._lap_job = _LapJob("single", stepping=True)
+        grid = straight_map()
+        cell = LapProgressSnapshot(
+            lap_index=0, cell_index=0, cell_count=2,
+            elapsed_time_s=1.0, lap_station_m=10.0, total_distance_m=10.0,
+            speed_mps=10.0, lateral_acceleration_mps2=0.0, battery_power_w=-2500.0,
+        )
+        late = replace(cell, elapsed_time_s=0.5, speed_mps=20.0, battery_power_w=7000.0)
+
+        def publish() -> None:
+            desktop._queue_live_progress("Current", "Centerline model", grid, cell)
+            queue = desktop.progress_queue
+            assert queue.get_nowait()[3] is cell
+            queue.put_nowait(("Old", "Centerline model", grid, late))
+            desktop._poll_live_progress()
+            assert desktop._displayed_step is cell and job.paused
+            assert desktop.driver_run_label.get().startswith("Current")
+            assert desktop.driver_decision_values["battery_power_w"].get() == "-2.50"
+            assert desktop.driver_values["speed"].get() == "36.0"
+            serial = desktop._driver_live_update_serial
+            queue.put_nowait(("Old", "Centerline model", grid, late))
+            desktop._poll_live_progress()
+            desktop._show_driver_preview_after_phase(
+                serial, "Old", "Centerline model", phase_complete=False,
+            )
+            assert desktop._driver_live_update_serial == serial
+            assert desktop._driver_preview_track is None
+            assert desktop._displayed_step is cell
+            assert desktop.driver_decision_values["battery_power_w"].get() == "-2.50"
+            assert desktop.driver_values["time"].get() == "1.00 elapsed"
+            assert queue.empty()
+            desktop._stop_lap()
+            assert job.stop_requested and not job.saving and not job.paused
+
+        job.wait_at_cell(cell, publish)
+        assert desktop._displayed_step is None
+    finally:
+        root.destroy()
+
+
 def test_static_source_preview_switches_to_exact_live_path() -> None:
     import tkinter as tk
 
