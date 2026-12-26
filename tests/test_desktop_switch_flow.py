@@ -320,6 +320,7 @@ def _run(directory: Path) -> None:
     if not sys.flags.isolated:
         import lapsim
         env["PYTHONPATH"] = str(Path(lapsim.__file__).resolve().parents[1])
+    print("Desktop interpreter", sys.version.split()[0], flush=True)
     verify_job = _windows_supervisor() if os.name == "nt" and __name__ == "__main__" else None
     deadline = time.monotonic() + 160
 

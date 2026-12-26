@@ -472,3 +472,16 @@ def test_retained_windows_parent_identity(relation, tmp_path, monkeypatch):
         assert code == 3
         assert published == []
         assert not list(output.iterdir())
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.parametrize("leaf, invalid", [
+    ("replay.json", False), ("lap λ.json", False),
+    ("CON.json", True), ("com1", True), ("nul", True),
+    ("run.json:extra", True), ("result.json.", True), ("report.json ", True),
+])
+def test_windows_retained_names_across_python_versions(leaf, invalid):
+    from pathlib import PureWindowsPath
+
+    path = PureWindowsPath(r"C:\saved laps") / leaf
+    assert desktop._invalid_retained_name(path) is invalid
