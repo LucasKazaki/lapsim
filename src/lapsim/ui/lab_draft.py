@@ -1,15 +1,26 @@
-"""Recover editable inputs from a four-wheel record already verified by lab_replay."""
+"""Save raw lab controls separately from comparisons and recover verified settings."""
 
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from math import degrees, inf, isfinite, nextafter, radians
+import os
+from pathlib import Path
+import re
+import stat
+from uuid import uuid4
+import warnings
 
+from lapsim import desktop
 from lapsim.dynamics import (
     PlanarEnvironment, PlanarRoad, PlanarState, PlanarVehicleConfig, RectangularGripPatch,
     WHEEL_NAMES,
 )
-from lapsim.experiments.dynamics_record import _canonical_json
+from lapsim.experiments.dynamics_record import _canonical_json, default_dynamics_run_directory
+from lapsim.experiments.run_record import _reject_duplicate_keys
 
 from .dynamics_lab import ManeuverSettings, SYNTHETIC_CONFIG
 
@@ -115,3 +126,179 @@ def draft_settings(data: dict) -> ManeuverSettings:
     except (KeyError, IndexError, TypeError, ArithmeticError) as error:
         raise ValueError("Incomplete or unsupported saved lab inputs.") from error
     return draft
+
+
+# Drafts preserve the exact controls, including unfinished text. They are
+# neither calculation results nor evidence that the source ID was verified.
+_DRAFT_NAME = re.compile(r"Draft-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{12}\.json")
+_DRAFT_LIMIT = 64 * 1024
+
+
+class DraftCleanupWarning(UserWarning):
+    """Publication succeeded but an extra staging name may remain."""
+
+
+def default_draft_directory() -> Path:
+    return default_dynamics_run_directory().with_name("dynamics_drafts").absolute()
+
+
+def _draft_name() -> str:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S.%fZ")
+    return f"Draft-{now}-{uuid4().hex[:12]}.json"
+
+
+def _draft_bytes(name: str, fields: dict[str, str | bool], source: str | None) -> bytes:
+    if source is not None and (type(source) is not str or not re.fullmatch("[0-9a-f]{64}", source)):
+        raise ValueError("Invalid source comparison ID.")
+    if type(fields) is not dict or not 1 <= len(fields) <= 128:
+        raise ValueError("Expected 1 to 128 lab controls.")
+    fields = fields.copy()
+    for key, value in fields.items():
+        if type(key) is not str or not re.fullmatch("[A-Za-z0-9_.]{1,96}", key):
+            raise ValueError("Invalid lab control name.")
+        if key in ("equal_total", "patch_enabled"):
+            if type(value) is not bool:
+                raise ValueError("Expected a checkbox value.")
+        elif type(value) is not str or len(value) > 512 or "\x00" in value:
+            raise ValueError("Each draft entry must be text of at most 512 characters.")
+        else:
+            value.encode("utf-8")  # Reject unpaired surrogates before JSON escaping.
+    body = {
+        "record_type": "four_wheel_settings_draft", "schema_version": 1,
+        "name": name, "source_run_id": source, "fields": fields,
+    }
+    checksum = sha256(_canonical_json(body).encode("utf-8")).hexdigest()
+    raw = (_canonical_json({**body, "sha256": checksum}) + "\n").encode("utf-8")
+    if len(raw) > _DRAFT_LIMIT:
+        raise ValueError("The draft exceeds 64 KiB.")
+    return raw
+
+
+def _check_directory(folder: Path) -> None:
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Expected a local draft directory.")
+
+
+def _single_file(info: os.stat_result) -> bool:
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def list_drafts() -> list[Path]:
+    """List local names newest first. Only opening a draft reads its contents."""
+    folder = default_draft_directory()
+    try:
+        _check_directory(folder)
+    except FileNotFoundError:
+        return []
+    paths = []
+    for path in folder.iterdir():
+        if _DRAFT_NAME.fullmatch(path.name):
+            try:
+                if _single_file(path.lstat()):
+                    paths.append(path)
+            except FileNotFoundError:
+                continue
+    return sorted(paths, key=lambda p: p.name, reverse=True)
+
+
+def _remove_stage(path: Path, owner: os.stat_result) -> None:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    if not os.path.samestat(current, owner):
+        raise OSError("Staging file changed. Unrelated file retained.")
+    path.unlink()
+
+
+def _snapshot(path: Path) -> bytes:
+    _check_directory(path.parent)
+    before = path.lstat()
+    if not _single_file(before):
+        raise ValueError("Expected a local draft with no other links.")
+    raw, _ = desktop._retained_bytes(path, _DRAFT_LIMIT)
+    after = path.lstat()
+    if not _single_file(after) or not os.path.samestat(before, after):
+        raise ValueError("The draft changed while opening.")
+    return raw
+
+
+def save_draft(fields: dict[str, str | bool], source_run_id: str | None) -> Path:
+    """Commit new settings beside the results directory, never over an existing name."""
+    folder = default_draft_directory()
+    destination = folder / _draft_name()
+    raw = _draft_bytes(destination.name, fields, source_run_id)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_directory(folder)
+    stage = folder / f".draft-{uuid4().hex}.tmp"
+    owner = None
+    try:
+        with stage.open("xb") as stream:
+            owner = os.fstat(stream.fileno())
+            if stream.write(raw) != len(raw):
+                raise OSError("Incomplete draft write.")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _snapshot(stage) != raw or not os.path.samestat(owner, stage.lstat()):
+            raise OSError("Could not verify the draft before saving.")
+        if os.name == "nt":
+            os.rename(stage, destination)  # Windows refuses an existing name.
+        else:
+            os.link(stage, destination)  # POSIX rename would overwrite.
+    except BaseException as error:
+        if owner is not None:
+            try:
+                _remove_stage(stage, owner)
+            except OSError as cleanup:
+                error.add_note(f"Draft cleanup failed: {cleanup}")
+        raise
+
+    # Publication has occurred. Retain the user's edits if a remaining link
+    # or any other readback failure would prevent reopening the saved draft.
+    cleanup_failed = False
+    if os.name != "nt":
+        try:
+            _remove_stage(stage, owner)
+        except OSError:
+            cleanup_failed = True
+    try:
+        if _snapshot(destination) != raw or not os.path.samestat(owner, destination.lstat()):
+            raise ValueError
+    except (OSError, ValueError) as error:
+        raise OSError(
+            "Draft written, but access could not be verified. "
+            "Keep these inputs open and check the draft folder."
+        ) from error
+    if cleanup_failed:
+        try:
+            warnings.warn(
+                "Draft saved and readable. Check the draft folder for a temporary file.",
+                DraftCleanupWarning, stacklevel=2,
+            )
+        except DraftCleanupWarning:
+            pass  # A warnings-as-errors policy cannot undo publication.
+    return destination
+
+
+def load_draft(
+    path: Path, template: dict[str, str | bool],
+) -> tuple[dict[str, str | bool], str | None]:
+    """Read one exact local snapshot. Never coerce, fill or replay any control."""
+    folder = default_draft_directory()
+    if not isinstance(path, Path) or path.parent != folder or not _DRAFT_NAME.fullmatch(path.name):
+        raise ValueError("Choose a saved lab draft from the local list.")
+    try:
+        raw = _snapshot(path)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        fields, source = data["fields"], data["source_run_id"]
+        # Re-encoding binds every byte, including the filename, field types,
+        # schema, digest and absence of extra result or telemetry sections.
+        if _draft_bytes(path.name, fields, source) != raw:
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise ValueError("The draft is damaged or has an unsupported format.") from None
+    if fields.keys() != template.keys() or any(type(v) is not type(template[k]) for k, v in fields.items()):
+        raise ValueError("The draft does not match this lab's controls.")
+    return fields, source
