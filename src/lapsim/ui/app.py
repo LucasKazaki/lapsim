@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 FONT = ("Segoe UI", 10)
 FONT_BOLD = ("Segoe UI", 10, "bold")
 FONT_TITLE = ("Segoe UI", 16, "bold")
+DESKTOP_MINIMUM = (984, 666)
 CAR_FIELDS = (
     ("Mass", "mass_kg", "kg"),
     ("Net system power", "peak_power_kw", "kW"),
@@ -524,8 +525,8 @@ class LapSimDesktop:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("LapSim — Formula SAE Lap Simulator")
-        self.root.geometry("1380x900")
-        self.root.minsize(1080, 720)
+        self.compact_layout = False
+        self._compact_options: dict[tk.Widget, dict[str, Any]] = {}
 
         self.course_options = list(COURSE_OPTIONS)
         self.imported_courses, load_warnings = load_imported_course_catalog(
@@ -897,8 +898,65 @@ class LapSimDesktop:
             "Saved courses skipped", lines, parent=self.root,
         )
 
+    def _prepare_layout(self, width: int, height: int) -> None:
+        """Keep the original styles for large windows and change only on a breakpoint."""
+        # Negative sizes are Tk pixels. The compact controls share the same budget
+        # as the plot and canvas, without changing global scaling or named fonts.
+        self._large_text = self.root.winfo_fpixels("1i") > 110
+        for widget in self._walk_widgets(self.root, exclude=self.tab_panels["Timed sessions · WIP"]):
+            if not isinstance(widget, (
+                tk.Button, tk.Checkbutton, tk.Entry, tk.Label, tk.LabelFrame, tk.Menubutton,
+            )):
+                continue
+            options = self._compact_options.setdefault(widget, {})
+            font = self.root.tk.splitlist(str(widget.cget("font")))
+            size = -18 if "16" in font else -11 if "8" in font else -12
+            if "Consolas" in font:
+                size = -14
+            family = "Consolas" if "Consolas" in font else "Segoe UI"
+            if widget not in self.tab_buttons.values():
+                options.setdefault("font", (family, size, "bold" if "bold" in font else "normal"))
+            if isinstance(widget, (tk.Button, tk.Checkbutton, tk.Menubutton)):
+                options.update(padx=4, pady=2, highlightthickness=1)
+            elif isinstance(widget, tk.LabelFrame):
+                options.update(padx=5, pady=3)
+        self._ordinary_options = {
+            widget: {key: widget.cget(key) for key in options}
+            for widget, options in self._compact_options.items()
+        }
+        self._fit_layout(width, height)
+        self.root.bind("<Configure>", self._on_desktop_resize, add="+")
+
+    def _on_desktop_resize(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self._fit_layout(event.width, event.height)
+
+    def _fit_layout(self, width: int, height: int) -> None:
+        compact = width < 1200 or height < 820 or self._large_text
+        if compact == self.compact_layout:
+            return
+        self.compact_layout = compact
+        styles = self._compact_options if compact else self._ordinary_options
+        for widget, options in styles.items():
+            widget.configure(**options)
+        for name, button in self.tab_buttons.items():
+            button.configure(font=self._tab_font(name == self._active_tab))
+
+    def _tab_font(self, selected: bool) -> tuple[str, int] | tuple[str, int, str]:
+        if self.compact_layout:
+            return ("Segoe UI", -12, "bold" if selected else "normal")
+        return FONT_BOLD if selected else FONT
+
     def _build_window(self) -> None:
-        header = tk.Frame(self.root, padx=10, pady=8)
+        root = self.root
+        # Window managers size the client, excluding frame, title bar and taskbar.
+        width = max(DESKTOP_MINIMUM[0], min(1380, root.winfo_screenwidth() - 40))
+        height = max(DESKTOP_MINIMUM[1], min(900, root.winfo_screenheight() - 102))
+        root.minsize(*DESKTOP_MINIMUM)
+        position = "+12+8" if width < 1380 or height < 900 else ""
+        root.geometry(f"{width}x{height}{position}")
+        header = self.header = tk.Frame(self.root, padx=10, pady=8)
+        self._compact_options[header] = {"pady": 3}
         header.pack(fill="x")
         tk.Label(header, text="LapSim", font=FONT_TITLE).pack(side="left")
         tk.Label(
@@ -929,6 +987,7 @@ class LapSimDesktop:
         ).pack(side="right", padx=(0, 9))
 
         main = tk.Frame(self.root, padx=10, pady=4)
+        self._compact_options[main] = {"padx": 6, "pady": 2}
         main.pack(fill="both", expand=True)
         main.grid_columnconfigure(1, weight=1)
         main.grid_rowconfigure(0, weight=1)
@@ -938,9 +997,10 @@ class LapSimDesktop:
         left.grid_propagate(False)
         left.grid_rowconfigure(0, weight=1)
         left.grid_columnconfigure(0, weight=1)
-        left_canvas = tk.Canvas(left, highlightthickness=0, bd=0)
+        left_canvas = self.settings_canvas = tk.Canvas(left, highlightthickness=0, bd=0)
         left_canvas.grid(row=0, column=0, sticky="nsew")
         left_scroll = tk.Scrollbar(left, orient="vertical", command=left_canvas.yview)
+        self.settings_scrollbar = left_scroll
         left_scroll.grid(row=0, column=1, sticky="ns")
         left_canvas.configure(yscrollcommand=left_scroll.set)
         calculation_panel = tk.LabelFrame(
@@ -948,6 +1008,7 @@ class LapSimDesktop:
             bd=1, relief="solid",
         )
         calculation_panel.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.calculation_panel = calculation_panel
         input_panel = tk.Frame(left_canvas)
         panel_window = left_canvas.create_window((0, 0), window=input_panel, anchor="nw")
         input_panel.bind(
@@ -980,6 +1041,8 @@ class LapSimDesktop:
                     -int(event.delta / 120), "units"
                 ),
             )
+            widget.bind("<Button-4>", lambda _event: left_canvas.yview_scroll(-1, "units"))
+            widget.bind("<Button-5>", lambda _event: left_canvas.yview_scroll(1, "units"))
         self._build_workspace_tabs(right)
 
         self.footer_label = tk.Label(
@@ -991,6 +1054,8 @@ class LapSimDesktop:
             font=("Segoe UI", 9),
         )
         self.footer_label.pack(fill="x")
+        self._compact_options[self.footer_label] = {"pady": 2}
+        self._prepare_layout(width, height)
 
     def _build_profiles(self, parent: tk.Widget) -> None:
         box = tk.LabelFrame(
@@ -1001,22 +1066,19 @@ class LapSimDesktop:
         self.profile_menu = tk.OptionMenu(box, self.profile_var, "Loading profiles")
         self.profile_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
         self.profile_menu.pack(fill="x")
+        self.profile_menu.bind("<Configure>", self._fit_menu_text, add="+")
         buttons = tk.Frame(box)
         buttons.pack(fill="x", pady=(5, 0))
         self.save_profile_button = tk.Button(buttons, text="Save current", command=self._save_profile)
-        self.save_profile_button.pack(
-            side="left", padx=(0, 4)
-        )
         self.delete_profile_button = tk.Button(buttons, text="Delete saved", command=self._delete_profile)
-        self.delete_profile_button.pack(
-            side="left", padx=(0, 4)
-        )
-        tk.Button(buttons, text="Source data", command=self._open_source_browser).pack(
-            side="right"
-        )
-        tk.Button(buttons, text="Model notes", command=self._open_model_notes).pack(
-            side="right", padx=(0, 4)
-        )
+        for index, action in enumerate((
+            self.save_profile_button, self.delete_profile_button,
+            tk.Button(buttons, text="Model notes", command=self._open_model_notes),
+            tk.Button(buttons, text="Source data", command=self._open_source_browser),
+        )):
+            row, column = divmod(index, 2)
+            buttons.grid_columnconfigure(column, weight=1, uniform="profile")
+            action.grid(row=row, column=column, sticky="ew", padx=2, pady=1)
         self.profile_description = tk.Label(
             box, textvariable=self.input_help_var, anchor="w", justify="left",
             wraplength=355, font=("Segoe UI", 9),
@@ -1078,18 +1140,21 @@ class LapSimDesktop:
             padx=8, pady=8, bd=1, relief="solid",
         )
         path_box.pack(fill="x", pady=(0, 8), before=box)
-        tk.Label(path_box, text="Course", anchor="w").grid(row=0, column=0, sticky="w")
+        course = tk.Frame(path_box)
+        course.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 5))
+        course.grid_columnconfigure(1, weight=1)
+        tk.Label(course, text="Course", anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 5))
         self.course_menu = tk.OptionMenu(
-            path_box, self.course_var, *(option.label for option in self.course_options),
+            course, self.course_var, *(option.label for option in self.course_options),
             command=self._select_course,
         )
         self.course_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
-        self.course_menu.grid(row=0, column=1, columnspan=2, sticky="ew", pady=(0, 5))
+        self.course_menu.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 0))
         self.import_course_button = tk.Button(
-            path_box, text="Import course…", command=self._choose_course_bundle,
+            course, text="Import course…", command=self._choose_course_bundle,
             relief="raised", bd=1, font=FONT,
         )
-        self.import_course_button.grid(row=0, column=3, sticky="ew", padx=(5, 0), pady=(0, 5))
+        self.import_course_button.grid(row=0, column=1, sticky="e", padx=(5, 0))
         tk.Label(path_box, text="Mode", anchor="w").grid(row=1, column=0, sticky="w")
         self.driving_mode_menu = tk.OptionMenu(
             path_box, self.driving_mode_var,
@@ -1130,7 +1195,9 @@ class LapSimDesktop:
             command=lambda _value: self._on_driving_mode_change(),
         )
         self.ai_road_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
-        self.ai_road_menu.grid(row=6, column=1, columnspan=3, sticky="ew", pady=2)
+        self.ai_road_menu.grid(row=6, column=1, columnspan=2, sticky="ew", pady=2)
+        for selector in (self.course_menu, self.driving_mode_menu, self.ai_road_menu):
+            selector.bind("<Configure>", self._fit_menu_text, add="+")
         for row, (label, key, unit) in enumerate((
             ("Patch X minimum", "x_min_m", "m"),
             ("Patch X maximum", "x_max_m", "m"),
@@ -1251,13 +1318,14 @@ class LapSimDesktop:
             "<Configure>", lambda _event: self._draw_calculation_progress(),
         )
         self.status_text = tk.StringVar(value="Ready")
-        tk.Label(
+        self.status_label = tk.Label(
             parent,
             textvariable=self.status_text,
             anchor="w",
             justify="left",
             wraplength=350,
-        ).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        )
+        self.status_label.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.verify_lap_button = tk.Button(
             parent, text="Verify saved lap…", font=FONT, command=self._verify_saved_lap,
         )
@@ -1673,7 +1741,7 @@ class LapSimDesktop:
                 background=foreground if selected else background,
                 foreground=background if selected else foreground,
                 relief="sunken" if selected else "raised",
-                font=FONT_BOLD if selected else FONT,
+                font=self._tab_font(selected),
             )
         if name == "Driver view":
             self._draw_driver_view()
@@ -1684,23 +1752,26 @@ class LapSimDesktop:
             bd=1, relief="solid",
         )
         box.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        box.grid_columnconfigure(0, weight=1)
-        box.grid_columnconfigure(1, weight=1)
+        box.grid_columnconfigure(0, weight=1, uniform="cars")
+        box.grid_columnconfigure(1, weight=1, uniform="cars")
         self.compare_a_menu = tk.OptionMenu(box, self.compare_a_var, "Profile A")
         self.compare_b_menu = tk.OptionMenu(box, self.compare_b_var, "Profile B")
         for column, menu in enumerate((self.compare_a_menu, self.compare_b_menu)):
             menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
             menu.grid(row=0, column=column, sticky="ew", padx=(0, 5), pady=(0, 4))
+            menu.bind("<Configure>", self._fit_menu_text, add="+")
         self.compare_button = tk.Button(
             box, text="Run comparison", command=self._start_comparison,
             relief="raised", bd=1, font=FONT_BOLD,
         )
         self.compare_button.grid(row=0, column=2, sticky="ew", pady=(0, 4))
-        tk.Label(
+        guidance = tk.Label(
             box, text=("Comparisons use saved profile values and the standard "
                        "centerline. Save any edits first."),
-            anchor="w", font=("Segoe UI", 9),
-        ).grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+            anchor="w", justify="left", font=("Segoe UI", 9), wraplength=720,
+        )
+        guidance.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        guidance.bind("<Configure>", self._wrap_label_to_width, add="+")
 
     def _open_model_notes(self) -> None:
         messagebox.showinfo(
@@ -2110,35 +2181,38 @@ class LapSimDesktop:
         plot_box.grid_columnconfigure(0, weight=1)
         plot_box.grid_rowconfigure(2, weight=1)
 
-        controls = tk.Frame(plot_box)
+        controls = self.plot_controls = tk.Frame(plot_box)
         controls.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        tk.Button(controls, text="Fit course", command=self._fit_course, padx=7).pack(
-            side="left", padx=(0, 4)
+        controls.grid_columnconfigure(4, weight=1)
+        tk.Button(controls, text="Fit course", command=self._fit_course, padx=7).grid(
+            row=0, column=0, padx=(0, 4)
         )
-        tk.Button(controls, text="Zoom +", command=lambda: self._zoom_axes(0.8)).pack(
-            side="left", padx=2
+        tk.Button(controls, text="Zoom +", command=lambda: self._zoom_axes(0.8)).grid(
+            row=0, column=1, padx=2
         )
-        tk.Button(controls, text="Zoom −", command=lambda: self._zoom_axes(1.25)).pack(
-            side="left", padx=2
+        tk.Button(controls, text="Zoom −", command=lambda: self._zoom_axes(1.25)).grid(
+            row=0, column=2, padx=2
         )
-        tk.Label(controls, text="Trace").pack(side="left", padx=(14, 3))
+        tk.Label(controls, text="Trace").grid(row=0, column=3, padx=(10, 3))
         self.trace_menu = tk.OptionMenu(
             controls, self.trace_var, *TRACE_OPTIONS,
             command=lambda _choice: self._draw_plots(preserve_course_view=True),
         )
-        self.trace_menu.configure(relief="raised", bd=1, width=23, anchor="w")
-        self.trace_menu.pack(side="left")
+        self.trace_menu.configure(relief="raised", bd=1, anchor="w")
+        self.trace_menu.grid(row=0, column=4, sticky="ew")
+        self.trace_menu.bind("<Configure>", self._fit_menu_text, add="+")
         self.trace_axis_menu = tk.OptionMenu(
             controls, self.trace_axis_var, "Distance", "Time",
             command=lambda _choice: self._draw_plots(preserve_course_view=True),
         )
         self.trace_axis_menu.configure(relief="raised", bd=1, width=8, anchor="w")
-        self.trace_axis_menu.pack(side="left", padx=(4, 0))
-        tk.Label(
+        self.trace_axis_menu.grid(row=0, column=5, padx=(4, 0))
+        self.plot_hint = tk.Label(
             controls,
             text="Drag map to pan · wheel to zoom",
             anchor="e",
-        ).pack(side="right", padx=4)
+        )
+        self.plot_hint.grid(row=1, column=0, columnspan=6, sticky="e")
 
         self.course_warning_label = tk.Label(
             plot_box,
@@ -2146,6 +2220,8 @@ class LapSimDesktop:
             anchor="w", justify="left", wraplength=780, font=("Segoe UI", 9),
         )
         self.course_warning_label.grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        self.course_warning_label.bind("<Configure>", self._wrap_label_to_width, add="+")
+        self._compact_options[self.course_warning_label] = {"font": ("Segoe UI", -11)}
 
         self.figure = Figure(figsize=(9.0, 6.5), dpi=100, constrained_layout=True)
         self.course_ax = self.figure.add_subplot(2, 1, 1)
@@ -2170,11 +2246,13 @@ class LapSimDesktop:
             font=FONT_BOLD,
             anchor="w",
         ).pack(side="left")
-        tk.Label(
+        self.driver_heading = tk.Label(
             heading,
             textvariable=self.driver_run_label,
-            anchor="e",
-        ).pack(side="right")
+            anchor="e", justify="right", wraplength=380,
+        )
+        self.driver_heading.pack(side="right", fill="x", expand=True, padx=(5, 0))
+        self.driver_heading.bind("<Configure>", self._wrap_label_to_width, add="+")
 
         self.driver_canvas = tk.Canvas(
             parent, highlightthickness=1, bd=0, relief="solid",
@@ -2183,28 +2261,31 @@ class LapSimDesktop:
         self.driver_canvas.bind("<Configure>", lambda _event: self._draw_driver_view())
         self.driver_canvas.bind("<MouseWheel>", self._zoom_driver_view)
 
-        controls = tk.Frame(parent)
+        controls = self.driver_controls = tk.Frame(parent)
         controls.grid(row=2, column=0, sticky="ew", pady=(7, 2))
+        controls.grid_columnconfigure(3, weight=1)
         self.driver_play_button = tk.Button(
             controls, text="Play", command=self._toggle_driver_playback,
             state="disabled", width=8,
         )
-        self.driver_play_button.pack(side="left", padx=(0, 4))
-        tk.Button(controls, text="Start", command=self._reset_driver_playback).pack(
-            side="left", padx=(0, 8)
+        self.driver_play_button.grid(row=0, column=0, padx=(0, 4))
+        tk.Button(controls, text="Start", command=self._reset_driver_playback).grid(
+            row=0, column=1, padx=(0, 8)
         )
         tk.Label(
-            controls, textvariable=self.driver_replay_heading,
-        ).pack(side="left", padx=(0, 3))
+            controls, textvariable=self.driver_replay_heading, wraplength=120, justify="left",
+        ).grid(row=0, column=2, padx=(0, 3))
         self.driver_replay_menu = tk.OptionMenu(
             controls, self.driver_replay_var, "—",
         )
         self.driver_replay_menu.configure(state="disabled")
-        self.driver_replay_menu.pack(side="left", padx=(0, 8))
-        tk.Label(controls, text="Playback").pack(side="left", padx=(0, 3))
-        tk.OptionMenu(
+        self.driver_replay_menu.grid(row=0, column=3, sticky="ew", padx=(0, 8))
+        self.driver_replay_menu.bind("<Configure>", self._fit_menu_text, add="+")
+        tk.Label(controls, text="Playback").grid(row=0, column=4, padx=(0, 3))
+        self.driver_speed_menu = tk.OptionMenu(
             controls, self.driver_speed_var, "0.25×", "0.5×", "1×", "2×", "4×",
-        ).pack(side="left")
+        )
+        self.driver_speed_menu.grid(row=0, column=5)
         self.driver_progress = tk.Scale(
             parent,
             orient="horizontal",
@@ -2220,24 +2301,19 @@ class LapSimDesktop:
 
         measures = tk.Frame(parent)
         measures.grid(row=4, column=0, sticky="ew", pady=(3, 5))
-        for column, (key, title) in enumerate((
-            ("time", "TIME (s)"),
-            ("distance", "STATION (m)"),
-            ("speed", "SPEED (km/h)"),
-            ("lateral", "LATERAL (g)"),
-            ("heading", "MAP HEADING (°)"),
+        for column, (key, title, weight) in enumerate((
+            ("time", "TIME (s)", 23),
+            ("distance", "STATION (m)", 24),
+            ("speed", "SPEED (km/h)", 17),
+            ("lateral", "LATERAL (g)", 16),
+            ("heading", "MAP HEADING (°)", 20),
         )):
             box = tk.Frame(measures, relief="solid", bd=1, padx=7, pady=5)
-            box.grid(row=0, column=column, sticky="ew", padx=(0, 4))
-            measures.grid_columnconfigure(column, weight=1)
-            title_label = tk.Label(box, text=title, font=("Segoe UI", 8))
-            title_label.pack(anchor="w")
+            box.grid(row=0, column=column, sticky="nsew", padx=(0, 4))
+            measures.grid_columnconfigure(column, weight=weight, uniform="hud")
+            title_label = self._driver_readout(box, title, self.driver_values[key])
             if key == "heading":
                 self.driver_heading_title_label = title_label
-            tk.Label(
-                box, textvariable=self.driver_values[key], font=("Consolas", 12),
-                anchor="w",
-            ).pack(anchor="w")
         tk.Label(
             parent, textvariable=self.driver_decision_title,
             font=FONT_BOLD, anchor="w",
@@ -2245,26 +2321,36 @@ class LapSimDesktop:
         decision_boxes = tk.Frame(parent)
         decision_boxes.grid(row=6, column=0, sticky="ew")
         for column in range(5):
-            decision_boxes.grid_columnconfigure(column, weight=1)
+            decision_boxes.grid_columnconfigure(column, weight=1, uniform="decision")
         for index, (key, title, _scale, _format) in enumerate(DRIVER_CELL_BOXES):
             row, column = divmod(index, 5)
             box = tk.Frame(decision_boxes, relief="solid", bd=1, padx=7, pady=4)
-            box.grid(row=row, column=column, sticky="ew", padx=(0, 4), pady=(0, 4))
-            title_label = tk.Label(box, text=title, font=("Segoe UI", 8))
-            title_label.pack(anchor="w")
+            box.grid(row=row, column=column, sticky="nsew", padx=(0, 4), pady=(0, 4))
+            title_label = self._driver_readout(box, title, self.driver_decision_values[key])
             self.driver_decision_title_labels.append(title_label)
-            tk.Label(
-                box, textvariable=self.driver_decision_values[key],
-                font=("Consolas", 12), anchor="w",
-            ).pack(anchor="w")
-        tk.Label(
+        self.driver_notice = tk.Label(
             parent,
             textvariable=self.driver_note_var,
             justify="left",
             anchor="w",
             wraplength=820,
             font=("Segoe UI", 9),
-        ).grid(row=7, column=0, sticky="ew", pady=(2, 3))
+        )
+        self.driver_notice.grid(row=7, column=0, sticky="ew", pady=(2, 3))
+        self.driver_notice.bind("<Configure>", self._wrap_label_to_width, add="+")
+        self._compact_options[self.driver_notice] = {"font": ("Segoe UI", -11)}
+
+    def _driver_readout(self, box: tk.Frame, title: str, value: tk.StringVar) -> tk.Label:
+        """Let long units wrap within the card instead of pushing another card off-screen."""
+        self._compact_options[box] = {"padx": 2, "pady": 2}
+        caption = tk.Label(box, text=title, font=("Segoe UI", 8), anchor="w", justify="left")
+        caption.pack(fill="x")
+        readout = tk.Label(box, textvariable=value, font=("Consolas", 12), anchor="w", justify="left")
+        self._compact_options[readout] = {"font": ("Consolas", -13)}
+        readout.pack(side="bottom", fill="x")
+        for label in (caption, readout):
+            label.bind("<Configure>", self._wrap_label_to_width, add="+")
+        return caption
 
     def _build_timed_sessions_tab(self, parent: tk.Frame) -> None:
         parent.grid_rowconfigure(0, weight=1)
@@ -3180,10 +3266,14 @@ class LapSimDesktop:
                 )
         self._draw_calculation_progress()
 
-    def _walk_widgets(self, parent: tk.Widget):
+    def _walk_widgets(
+        self, parent: tk.Widget | tk.Tk | tk.Toplevel, *, exclude: tk.Widget | None = None,
+    ):
         for child in parent.winfo_children():
+            if child is exclude:
+                continue
             yield child
-            yield from self._walk_widgets(child)
+            yield from self._walk_widgets(child, exclude=exclude)
 
     def _apply_theme(self) -> None:
         background, foreground = self._theme_colors()
@@ -3296,7 +3386,7 @@ class LapSimDesktop:
             markeredgecolor=foreground,
             linestyle="none",
         )
-        self.course_ax.set_title(
+        course_title = self.course_ax.set_title(
             (f"Top-down {self.course_spec.label} · {self.track.length_m:.0f} m"
              if self._selected_path_track is None else
              f"Top-down model path ({self.course_spec.label}) · "
@@ -3305,6 +3395,10 @@ class LapSimDesktop:
             loc="left",
             fontsize=11,
         )
+        # Equal aspect can put the left spine near the middle of a narrow plot.
+        # Keep the existing title artist but center its text over the map.
+        course_title.set_x(0.5)
+        course_title.set_horizontalalignment("center")
         self.course_ax.set_xlabel("Map X (m)", color=foreground, fontsize=9)
         self.course_ax.set_ylabel("Map Y (m)", color=foreground, fontsize=9)
         self.course_ax.set_aspect("equal", adjustable="box")
@@ -3369,7 +3463,10 @@ class LapSimDesktop:
             "Time (s)" if horizontal_label == "Time" else "Distance (m)",
             color=foreground, fontsize=9,
         )
-        self.speed_ax.set_ylabel(f"{trace_label} ({unit})", color=foreground, fontsize=9)
+        axis_text = f"{trace_label} ({unit})"
+        if len(axis_text) > 20:
+            axis_text = axis_text.replace(" ", "\n", 1)
+        self.speed_ax.set_ylabel(axis_text, color=foreground, fontsize=9)
         self.speed_ax.grid(False)
         self.canvas.draw_idle()
 
@@ -3380,7 +3477,10 @@ class LapSimDesktop:
         y = np.asarray(self.track.y_m, dtype=float)
         span = max(float(np.ptp(x)), float(np.ptp(y)), 1.0)
         margin = max(span * 0.04, 2.0)
-        self.course_ax.set_xlim(float(np.min(x)) - margin, float(np.max(x)) + margin)
+        # Tall, narrow courses still need room for map ticks and a pan target.
+        # Padding only X retains the height-limited scale and the full course.
+        x_margin = margin + max(0.0, (span - float(np.ptp(x))) / 2)
+        self.course_ax.set_xlim(float(np.min(x)) - x_margin, float(np.max(x)) + x_margin)
         self.course_ax.set_ylim(float(np.min(y)) - margin, float(np.max(y)) + margin)
         self.course_ax.set_aspect("equal", adjustable="box")
         if self.canvas is not None:
@@ -4004,6 +4104,16 @@ class LapSimDesktop:
         else:
             receipt_sink(record.save_with_receipt(path))
         return record.run_id
+
+    @staticmethod
+    def _fit_menu_text(event: tk.Event) -> None:
+        """Leave room for the native menu indicator without truncating the choice."""
+        if not isinstance(event.widget, tk.Menubutton):
+            return
+        if event.width > 80:
+            width = event.width - 46
+            if event.widget.winfo_pixels(event.widget.cget("wraplength")) != width:
+                event.widget.configure(wraplength=width, justify="left")
 
     @staticmethod
     def _wrap_label_to_width(event: tk.Event) -> None:

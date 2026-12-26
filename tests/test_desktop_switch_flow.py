@@ -117,6 +117,146 @@ def _stop_active_lap(root, app, runs, errors):
     }))
 
 
+def _rect(widget):
+    x, y = widget.winfo_rootx(), widget.winfo_rooty()
+    return [x, y, x + widget.winfo_width(), y + widget.winfo_height()]
+
+
+def _inside(rect, bounds, name):
+    x, y, right, bottom = rect
+    assert bounds[0] <= x < right <= bounds[2] and bounds[1] <= y < bottom <= bounds[3], (
+        name, "clipped", rect, "available", bounds,
+    )
+
+
+def _fitted(widget, name, *, natural=True):
+    """Check all four edges, including clipping by a parent or scrolled viewport."""
+    assert widget.winfo_viewable(), (name, "unmapped")
+    rect = _rect(widget)
+    size = [widget.winfo_width(), widget.winfo_height()]
+    assert min(size) > 1, (name, "collapsed", rect)
+    if natural:
+        needed = [widget.winfo_reqwidth(), widget.winfo_reqheight()]
+        assert size[0] >= needed[0] and size[1] >= needed[1], (name, size, "requested", needed)
+    parent = widget.master
+    while parent is not None:
+        _inside(rect, _rect(parent), (name, str(parent)))
+        parent = parent.master
+    return rect
+
+
+def _windows_bounds(root):
+    """Read only this mapped Tk window's outer bounds and its monitor's work area."""
+    if sys.platform != "win32":
+        raise RuntimeError("Native frame measurement requires Windows")
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    class MonitorInfo(ct.Structure):
+        _fields_ = [("size", wt.DWORD), ("display", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+
+    api = ct.WinDLL("user32", use_last_error=True)
+    api.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+    api.GetAncestor.restype = wt.HWND
+    api.GetWindowRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
+    api.GetWindowRect.restype = wt.BOOL
+    api.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+    api.MonitorFromWindow.restype = wt.HANDLE
+    api.GetMonitorInfoW.argtypes = [wt.HANDLE, ct.POINTER(MonitorInfo)]
+    api.GetMonitorInfoW.restype = wt.BOOL
+    hwnd = api.GetAncestor(root.winfo_id(), 2)  # GA_ROOT, the Tk wrapper
+    outer = wt.RECT()
+    if not hwnd or not api.GetWindowRect(hwnd, ct.byref(outer)):
+        raise ct.WinError(ct.get_last_error())
+    monitor = api.MonitorFromWindow(hwnd, 0)  # No fallback if outside the display.
+    info = MonitorInfo(size=ct.sizeof(MonitorInfo))
+    if not monitor or not api.GetMonitorInfoW(monitor, ct.byref(info)):
+        raise ct.WinError(ct.get_last_error())
+    return ([outer.left, outer.top, outer.right, outer.bottom],
+            [info.work.left, info.work.top, info.work.right, info.work.bottom])
+
+
+def _layout_state(app, evidence, name, *, cell=None, labels=None):
+    """Observe mapped geometry without changing window-manager or display settings."""
+    root = app.root
+    assert root.winfo_viewable()
+    client = _rect(root)
+    frame, work = (_windows_bounds(root) if sys.platform == "win32"
+                   else (None, [0, 0, *evidence["screen"]]))
+    _inside(work, [0, 0, *evidence["screen"]], (name, "work area"))
+    _inside(frame or client, work, (name, "window"))
+    if frame is not None:
+        _inside(client, frame, (name, "client"))
+    original_work = evidence.setdefault("work", work)
+    assert original_work == work
+    controls = {
+        "run": app.run_button, "saved": app.saved_runs_button, "step": app.step_lap_button,
+        "resume": app.resume_lap_button, "stop": app.stop_lap_button,
+        "verify": app.verify_lap_button, "compare": app.open_comparison_button,
+    }
+    row: dict = {
+        "client": client, "frame": frame, "compact": app.compact_layout,
+        "buttons": {key: _fitted(button, (name, key)) for key, button in controls.items()},
+        "header": _fitted(app.header, (name, "header"), natural=False),
+        "status": _fitted(app.status_label, (name, "status")),
+        "cell_size": _fitted(app.entry_by_key["solver_step_m"], (name, "cell size"), natural=False),
+    }
+    assert app.status_label.cget("text") == app.status_text.get()
+    for text in ("LapSim", "FORMULA SAE · ENDURANCE LAP", "Four-wheel lab", "Simulator map",
+                 "Basic dynamics · bicycle", "Dark mode"):
+        widget, = (w for w in app.header.winfo_children() if w.cget("text") == text)
+        _fitted(widget, (name, text))
+    if cell is None:
+        assert app._active_tab == "Analysis"
+        _fitted(app.canvas_widget, "Analysis canvas", natural=False)
+        app.canvas.draw()
+        renderer = app.canvas.get_renderer()
+        bounds = [0, 0, float(renderer.width), float(renderer.height)]
+        plot = {"bounds": bounds}
+        for key, axis in (("course", app.course_ax), ("trace", app.speed_ax)):
+            extent = list(map(float, axis.get_tightbbox(renderer).extents))
+            _inside(extent, bounds, (name, key, "axes with labels"))
+            plot[key] = extent
+        row["analysis"] = plot
+    else:
+        import tkinter as tk
+
+        assert labels is not None
+        assert app._active_tab == "Driver view" and f"Paused at cell {cell}/392" in app.status_text.get()
+        canvas = app.driver_canvas
+        viewport = _fitted(canvas, (name, "driver canvas"), natural=False)
+        assert canvas.find_withtag("step_map")
+        for obj in canvas.find_withtag("step_map"):
+            _inside(canvas.bbox(obj), [0, 0, canvas.winfo_width(), canvas.winfo_height()],
+                    (name, canvas.gettags(obj)))
+        panel = canvas.coords("step_map_panel")
+        playback = [w for w in _descendants(app.driver_controls)
+                    if isinstance(w, (tk.Button, tk.Label, tk.Menubutton))]
+        assert all(w in playback for w in (app.driver_play_button, app.driver_replay_menu, app.driver_speed_menu))
+        for control in playback:
+            _fitted(control, (name, "Driver control", control.cget("text")))
+        row.update(cell=cell, canvas=viewport, panel=panel,
+                   hud={key: _fitted(label, (name, key)) for key, label in labels.items()})
+    evidence["states"][name] = row
+    return row
+
+
+def _show_setting(app, observations, key, widget):
+    """Use the bound scrollbar to reveal the actual control before editing or selecting it."""
+    canvas, bar = app.settings_canvas, app.settings_scrollbar
+    app.root.update_idletasks()
+    _fitted(bar, "settings scrollbar", natural=False)
+    viewport = _fitted(canvas, "settings viewport", natural=False)
+    _, start, _, end = canvas.bbox("all")
+    shift = widget.winfo_rooty() + widget.winfo_height() / 2 - (viewport[1] + viewport[3]) / 2
+    fraction = min(1.0, max(0.0, canvas.yview()[0] + shift / (end - start)))
+    bar.tk.call(bar.cget("command"), "moveto", fraction)
+    app.root.update_idletasks()
+    rect = _fitted(widget, key, natural=widget.winfo_class() != "Entry")
+    _inside(rect, viewport, key)
+    observations[key] = {"viewport": viewport, "rect": rect, "yview": list(canvas.yview())}
+
+
 def _locator_frame(canvas, track, trace, number):
     """Project the saved solver grid independently of DriverPlayback and Tk's drawing code."""
     from bisect import bisect_right
@@ -194,7 +334,7 @@ def _locator_frame(canvas, track, trace, number):
     )
 
 
-def _step_laps(root, app, runs, errors, ordinary, record):
+def _step_laps(root, app, runs, errors, ordinary, record, evidence):
     """Stop a held lap, then start again and resume against an unpaced reference."""
     import tkinter as tk
     from lapsim.ui.app import _LapStopped
@@ -204,11 +344,7 @@ def _step_laps(root, app, runs, errors, ordinary, record):
     track = record["settings"]["track"]
     assert track["cell_count"] == trace["sample_count"] == 392
     assert not list(runs.iterdir())
-    # Position only this test's own Tk window. Keep the map side in view even
-    # when the hosted desktop is narrower than the product's minimum width.
     screen = [root.winfo_screenwidth(), root.winfo_screenheight()]
-    w, h = root.minsize()
-    root.geometry(f"{max(w, min(1380, screen[0] - 24))}x{max(h, min(900, screen[1] - 64))}-0+0")
     root.update()
 
     def visible(widget):
@@ -222,6 +358,16 @@ def _step_laps(root, app, runs, errors, ordinary, record):
     hud = [bound_label(app.driver_values[key]) for key in ("time", "distance", "speed")]
     heading = bound_label(app.driver_values["heading"])
     battery = bound_label(app.driver_decision_values["battery_power_w"])
+    labels = {
+        "time": hud[0], "distance": hud[1], "speed": hud[2], "heading": heading, "battery": battery,
+        "progress": bound_label(app.calculation_progress_text),
+        "run": bound_label(app.driver_run_label), "note": bound_label(app.driver_note_var),
+    }
+    for key in ("time", "distance", "speed", "heading", "battery"):
+        field = labels[key]
+        title, = (w for w in field.master.winfo_children() if w is not field)
+        assert isinstance(title, tk.Label)
+        labels[key + "_title"] = title
     canvas = app.driver_canvas
     frames, layout = {}, {}
 
@@ -320,6 +466,36 @@ def _step_laps(root, app, runs, errors, ordinary, record):
         return dict(cell=number, time_s=sample.elapsed_time_s, station_m=sample.lap_station_m,
                     speed_mps=sample.speed_mps, hud=values)
 
+    def resize_held(job, sample, cell):
+        # On the smallest supported Windows screen the default already is
+        # compact. Grow within the measured frame margins, then shrink back.
+        before = _layout_state(app, evidence, "before", cell=5, labels=labels)
+        assert before["client"] == evidence["states"]["opening"]["client"]
+        opening = (root.winfo_width(), root.winfo_height())
+        target = root.minsize()
+        if opening == target:
+            frame = before["frame"] or before["client"]
+            target = tuple(opening[i] + min(8, evidence["work"][i + 2] - frame[i + 2])
+                           for i in range(2))
+        assert target != opening, ("no supported resize space", before, evidence["work"])
+        for name, size in (("resize", target), ("restored", opening)):
+            root.geometry(f"{size[0]}x{size[1]}")
+            root.update()
+            until(lambda size=size: (root.winfo_width(), root.winfo_height()) == size)
+            root.update_idletasks()
+            assert read_cell(job, sample, 5) == cell
+            state = _layout_state(app, evidence, name, cell=5, labels=labels)
+            if size == root.minsize():
+                assert state["compact"]
+                settings = {}
+                _show_setting(app, settings, "profile", app.profile_menu)
+                _show_setting(app, settings, "course", app.course_menu)
+                _show_setting(app, settings, "grip", app.entry_by_key["road_grip_percent"])
+                evidence["compact_settings"] = settings
+        restored = evidence["states"]["restored"]
+        assert restored["client"] == before["client"] and restored["panel"] == before["panel"]
+        assert evidence["states"]["resize"]["canvas"] != restored["canvas"]
+
     def advance(count, through):
         idle()
         step.invoke()
@@ -335,6 +511,8 @@ def _step_laps(root, app, runs, errors, ordinary, record):
             root.update_idletasks()
             sample = job.accepted
             cell = read_cell(job, sample, number)
+            if number == 5:
+                resize_held(job, sample, cell)
             if number <= count:
                 cells.append(cell)
             elif number < through:
@@ -350,6 +528,8 @@ def _step_laps(root, app, runs, errors, ordinary, record):
                 root.after(delay, held)
             until(lambda: len(readings) == 3)
             assert readings == [cell] * 3
+            if number == 90:
+                _layout_state(app, evidence, "turn", cell=number, labels=labels)
         return job, cells
 
     cancelled, first = advance(3, 3)
@@ -390,6 +570,7 @@ def _step_laps(root, app, runs, errors, ordinary, record):
     assert restarted.accepted.elapsed_time_s == result["accepted_time_s"]
     assert restarted.accepted.speed_mps == result["accepted_speed_mps"]
     assert app._last_result.pack_energy_kwh == result["pack_energy_kwh"]
+    assert layout["panel_on_screen"] and layout["button_centers_on_screen"], layout
     locator = dict(
         **layout, run_id=receipt.run_id, file_sha256=receipt.file_sha256,
         samples=[frames[n] for n in (1, 2, 3, 4, 5, 83, 90)],
@@ -1726,10 +1907,31 @@ def _exercise(root, *, stop_first=False) -> None:
     original_mass = mass.get()
     assert app.course_spec.course_id == DEFAULT_COURSE_ID
     assert app.profile_var.get() == profiles["prius_2026_le"]
+    evidence: dict = {
+        "system": str(root.tk.call("tk", "windowingsystem")),
+        "scaling": float(root.tk.call("tk", "scaling")),
+        "screen": [root.winfo_screenwidth(), root.winfo_screenheight()],
+        "minimum": list(root.minsize()),
+        "frame_source": "GetWindowRect" if sys.platform == "win32" else "Tk client",
+        "states": {}, "settings": {},
+    }
+    if not stop_first:
+        root.update()
+        assert not errors, errors
+        _layout_state(app, evidence, "opening")
+
+    def reveal(key, widget):
+        if not stop_first:
+            _show_setting(app, evidence["settings"], key, widget)
+
+    reveal("mass", mass)
     _edit(mass, "1510")
+    reveal("request", entries["torque_request_percent"])
     _edit(entries["torque_request_percent"], "80")
+    reveal("grip", entries["road_grip_percent"])
     _edit(entries["road_grip_percent"], "100")
     _edit(step, "200")
+    reveal("profile", app.profile_menu)
     _select(app.profile_menu, profiles["repository_baseline"])
     root.update_idletasks()
     assert app.profile_var.get() == profiles["repository_baseline"]
@@ -1739,6 +1941,8 @@ def _exercise(root, *, stop_first=False) -> None:
 
     # The same draft fits the fused course but exceeds the shorter loop.
     # Check Run's real validation boundary without opening a native error dialog.
+    reveal("mode", app.driving_mode_menu)
+    reveal("course", app.course_menu)
     _select(app.course_menu, courses[SYNTHETIC_DEMO_COURSE_ID])
     root.update_idletasks()
     assert app.course_spec.course_id == SYNTHETIC_DEMO_COURSE_ID
@@ -1816,7 +2020,7 @@ def _exercise(root, *, stop_first=False) -> None:
     control.mkdir()
     reference = path.rename(control / path.name)
     assert reference.read_bytes() == saved and not path.exists()
-    receipt, locator, steps = _step_laps(root, app, runs, errors, receipt, record)
+    receipt, locator, steps = _step_laps(root, app, runs, errors, receipt, record, evidence)
     assert receipt is not None
     assert path.read_bytes() == saved == reference.read_bytes()
     assert sha256(saved).hexdigest() == receipt.file_sha256 and not path.samefile(reference)
@@ -1843,6 +2047,7 @@ def _exercise(root, *, stop_first=False) -> None:
     assert reference.read_bytes() == saved
     print("LAP_STEPS=" + json.dumps(dict(steps, closed=True)))
     print("LAP_LOCATOR=" + json.dumps(locator))
+    print("LAP_LAYOUT=" + json.dumps(dict(evidence, run_id=receipt.run_id)))
     print("RECEIPT=" + json.dumps({
         "path": str(receipt.path), "run_id": receipt.run_id,
         "file_sha256": receipt.file_sha256, "byte_count": receipt.byte_count,
@@ -2123,6 +2328,9 @@ def _run(directory: Path) -> None:
     assert steps["ordinary_sha256"] == steps["file_sha256"] == report["file_sha256"]
     locator = payload(output, "LAP_LOCATOR=")
     assert locator["run_id"] == report["run_id"] and locator["file_sha256"] == report["file_sha256"]
+    evidence = payload(output, "LAP_LAYOUT=")
+    assert evidence["run_id"] == report["run_id"]
+    print("LAP_LAYOUT=" + json.dumps(evidence, separators=(",", ":")))
     print("LAP_LOCATOR=" + json.dumps(locator, separators=(",", ":")))
     print("LAP_STEPS=" + json.dumps(dict(
         steps, replay_samples=report["replay"]["replayed_sample_count"],
