@@ -123,6 +123,16 @@ If you change them, **Inputs changed** marks the plots as belonging to the
 saved comparison. Revert the inputs or compare again to clear the notice.
 A failed edit leaves the old pair available for inspection.
 
+**Cancel** is available during calculation and the independent numerical
+check. Progress counts completed control intervals, including all their
+integration steps. Cancellation is checked between intervals and again
+after writing, closing and checking a temporary file. The final decision
+is shared with the Cancel button. If cancellation wins, the previous
+record and plots remain available. If saving wins, wait for the actual
+save result even if you clicked just as the button changed. Publication
+atomically replaces the ordinary record or creates a new, exclusive
+filename for an edited copy. A save error is reported separately.
+
 For example, set duration to 0.2 s, mass to 320 kg and wind X to `-5` m/s.
 Enable the low-grip rectangle, set X from `-1` to 1 m and Y from `-1` to 0 m,
 and keep the 0.6 multiplier. At time zero both cars have 17 m/s air speed.

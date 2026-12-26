@@ -18,6 +18,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
@@ -154,6 +155,7 @@ def _validate_run_inputs(
     initial_state: PlanarState, controls_a: Sequence[PlanarControls],
     controls_b: Sequence[PlanarControls], output_step_s: float,
     run_a: PlanarRun, run_b: PlanarRun, equal_total_required: bool,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> None:
     if not isinstance(config, PlanarVehicleConfig):
         raise TypeError("config must be PlanarVehicleConfig")
@@ -216,6 +218,7 @@ def _validate_run_inputs(
         replayed = run_planar_dynamics(
             config, initial_state, controls, output_step_s,
             environment=environment,
+            progress=None if progress is None else partial(progress, "check " + label),
         )
         if run != replayed:
             raise ValueError(
@@ -384,21 +387,40 @@ class DynamicsComparisonRecord:
         payload["run_id"] = self.run_id
         return payload
 
-    def save(self, path: str | Path) -> Path:
-        """Atomically save one complete JSON record under the requested path."""
+    def save(
+        self, path: str | Path, *, exclusive: bool = False,
+        before_commit: Callable[[], None] | None = None,
+        after_commit: Callable[[], None] | None = None,
+    ) -> Path:
+        """Stage a complete record. The last cancellation point precedes publication.
 
-        destination = Path(path).expanduser().resolve()
+        Ordinary comparisons keep atomic replacement. A copy with a unique
+        comparison ID always needs an unused name, even under a racing writer.
+        """
+        target = Path(path).expanduser()
+        destination = target.parent.resolve() / target.name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(f"{destination.name}.{uuid4().hex}.tmp")
-        try:
-            temporary.write_text(
-                json.dumps(self.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
-                + "\n",
-                encoding="utf-8",
-            )
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        text = json.dumps(self.to_dict(), indent=2, ensure_ascii=exclusive, allow_nan=False)
+        # Keep the previous native text endings for ordinary records and LF
+        # for derived records written by the exclusive desktop publisher.
+        data = (text + "\n").replace("\n", "\n" if exclusive else os.linesep).encode("utf-8")
+        with TemporaryDirectory(dir=destination.parent, prefix=".lapsim-comparison-") as folder:
+            stage = Path(folder) / "record.json"
+            with stage.open("xb") as stream:
+                if stream.write(data) != len(data):
+                    raise OSError("short comparison write")
+                stream.flush()
+                os.fsync(stream.fileno())
+            if stage.read_bytes() != data:
+                raise OSError("comparison verification failed")
+            if before_commit is not None:
+                before_commit()
+            if exclusive:
+                os.link(stage, destination)
+            else:
+                os.replace(stage, destination)
+            if after_commit is not None:
+                after_commit()
         return destination
 
     @classmethod
@@ -427,6 +449,7 @@ def capture_dynamics_comparison(
     controls_b: Sequence[PlanarControls], output_step_s: float,
     run_a: PlanarRun, run_b: PlanarRun, equal_total_required: bool = True,
     source_run_id: str | None = None,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> DynamicsComparisonRecord:
     """Freeze exact A/B commands and all time-aligned model outputs."""
 
@@ -436,6 +459,7 @@ def capture_dynamics_comparison(
         config=config, environment=environment, initial_state=initial_state,
         controls_a=commands_a, controls_b=commands_b, output_step_s=output_step_s,
         run_a=run_a, run_b=run_b, equal_total_required=equal_total_required,
+        progress=progress,
     )
     payload = {
         "schema_version": DYNAMICS_RECORD_SCHEMA_VERSION,

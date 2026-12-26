@@ -102,6 +102,40 @@ def test_completed_history_cannot_be_relabelled_as_cancelled(monkeypatch) -> Non
     assert not job.cancelled and not job.cancel_requested and job.result is result
 
 
+def test_comparison_cancel_before_start_retires_only_that_worker(monkeypatch) -> None:
+    from concurrent.futures import CancelledError
+    from lapsim.ui import dynamics_lab
+
+    job = dynamics_lab._ComparisonJob(example_settings(), "prior")
+    monkeypatch.setattr(dynamics_lab, "run_maneuver_pair", lambda *a, **kw: pytest.fail("solver ran"))
+    assert job.request_cancel() and not job.request_cancel()
+    job.run()
+    assert job.cancelled and not job.committing and not job.published
+    assert job.result[:3] == (None, None, None) and isinstance(job.result[3], CancelledError)
+    original = job.result
+    job.run()
+    assert not job.request_cancel() and job.result is original
+
+
+def test_comparison_commit_excludes_cancel_even_when_disk_refuses(tmp_path, monkeypatch) -> None:
+    from lapsim.ui import dynamics_lab
+    from lapsim.experiments import dynamics_record
+
+    monkeypatch.setattr(dynamics_lab, "default_dynamics_run_directory", lambda: tmp_path)
+    job = dynamics_lab._ComparisonJob(replace(example_settings(), duration_s=0.02), "prior")
+
+    def refuse(stage, destination):
+        assert job.committing and not job.published and not job.request_cancel()
+        assert stage.is_file() and not destination.exists()
+        raise OSError("cannot publish")
+
+    monkeypatch.setattr(dynamics_record.os, "replace", refuse)
+    job.run()
+    assert isinstance(job.result[3], OSError) and str(job.result[3]) == "cannot publish"
+    assert not job.cancelled and not job.published and not job.request_cancel()
+    assert not list(tmp_path.iterdir())
+
+
 def test_default_pair_uses_same_total_request_and_initial_state() -> None:
     settings = example_settings()
     assert sum(settings.torque_a_nm) == sum(settings.torque_b_nm)

@@ -743,7 +743,17 @@ and its results must not be treated as lap times. See
 
 The lab needs a client area of at least **984 × 666 pixels**. Scroll the
 left settings column to reach the tire and road inputs. **Compare A and B**
-stays below that column. After comparing, choose A or B under **Inspect car**
+stays below that column. Choose it to run both trajectories. **Comparing**
+counts completed steps for A and B. **Checking** counts the steps again
+as the lab replays both trajectories against the inputs you started with.
+
+Choose **Cancel** in the same spot before the save begins. Wait for the
+button to return to **Compare A and B**. The previous plots and time cursor
+stay in place, and you can retry with your current edits. During **Saving**,
+let the save finish and check the reported ID or error. Closing the window
+waits for the current operation, so use **Cancel** to stop it first.
+
+After comparing, choose A or B under **Inspect car**
 and move the time slider. Match the wheel labels to the car diagram. Resizing
 the window keeps the selected car and sample. If you edit the inputs, the
 plots still describe the last calculation until you compare again.

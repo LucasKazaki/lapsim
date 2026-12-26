@@ -68,7 +68,7 @@ def _labs(monkeypatch, d):
         b.labs.append(lab)
         lab._closed = lab._close_requested = False
         lab._comparison = lab.canvas = lab.settings = lab.runs = None
-        lab.status, lab.run_button = Mock(), Mock()
+        lab.status, lab.run_button, lab.cancel_button = Mock(), Mock(), Mock()
         lab.status.get.side_effect = lambda: (
             lab.status.set.call_args.args[0] if lab.status.set.called else "Ready"
         )
@@ -104,17 +104,19 @@ def _labs(monkeypatch, d):
         lab.tick = tick
         lab.close = Mock(wraps=lab.close)
 
-    def pair(settings):
+    def pair(settings, *, progress):
         run = NS(states=[NS(yaw_rate_rad_s=0.0)], road_valid=not b.invalid,
                  invalid_road_queries=int(b.invalid),
                  evaluations=[NS(energy_balance_residual_w=0.0)])
         return run, run
 
     def capture(**kwargs):
-        def save(path):
+        def save(path, *, exclusive, before_commit, after_commit):
+            before_commit()
             b.saves.append(path)
             if b.fail_save:
                 raise OSError("lab disk full")
+            after_commit()
 
         return NS(run_id=f"{len(b.saves) + 1:064x}", save=save)
 
