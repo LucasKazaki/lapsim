@@ -87,6 +87,12 @@ and speed limit. **Save current** creates another named local profile in
 The repository and source-backed profiles are read-only so source values and
 inherited model defaults remain distinguishable from edited assumptions.
 
+If the desktop reports **Saved profiles unavailable**, the built-in profiles
+still work. Save and Delete are disabled to protect the file. Close LapSim,
+back up the file at the displayed location and restore a known good copy.
+To start with an empty Garage, move the original to a safe place before
+restarting. A fresh Garage does not recover missing profiles.
+
 Driver request applies to every run. **Cell size (max)** is an editable
 upper bound for the generated physics cells in centerline, two-car comparison,
 and optional AI runs. It sits in the fixed **Calculation settings** panel beside
@@ -532,8 +538,18 @@ comparison window shows the selected course, shared start, both values, and
 B-minus-A differences for each numeric output. Their finish speeds may differ,
 so these remain one-pass initial-condition laps. The speed plot
 uses solid and dashed black/white lines. Unsaved Prius edits are excluded from
-comparison until saved as a named profile. Differences show model sensitivity
-to selected inputs, not validated real-world performance.
+comparison until saved as a named profile.
+
+For a short comparison, raise the Prius mass by 75 kg, choose **Save current**
+and give the copy a name. Reopen LapSim, select the synthetic loop, set the
+cell size to 1 m, driver request to 80% and uniform grip to 100%. Choose the
+built-in Prius for A and the saved copy for B. Click **Run comparison**,
+close the results table and return to **Analysis**. Choose **Battery power**
+and **Time** to compare both traces. In **Driver view**, select B to watch
+the saved setup. Net
+energy is displayed to five decimals in kWh so a sub-Wh difference is
+visible. This is display precision. Differences in finish speed affect the
+energy balance, and the example measures model sensitivity only.
 
 Every lap run, including an interrupted run returned by the solver, saves a
 content-identified JSON record under `%LOCALAPPDATA%\LapSim\runs`. The record
