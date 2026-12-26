@@ -1153,7 +1153,8 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 timeout=60,
             )
             run(
-                [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py")],
+                [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
+                 "--timing-dir", str(output)],
                 outside,
                 output / "desktop-switch.log",
                 timeout=180,

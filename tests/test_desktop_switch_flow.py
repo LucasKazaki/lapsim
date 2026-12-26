@@ -15,6 +15,56 @@ import traceback
 import time
 
 
+# Diagnostic-only. Each installed process gets a distinct, exclusively created
+# log in the fresh package-results directory. A killed process can leave a
+# partial trace. No paths, arguments, user data, or system identifiers.
+_trace = None
+_role = ""
+
+
+def _mark(step, event="point"):
+    if _trace is not None:
+        print(json.dumps(dict(role=_role, step=step, event=event,
+                              wall=time.monotonic_ns(), process=time.process_time_ns(),
+                              thread=time.thread_time_ns(), main=threading.current_thread()
+                              is threading.main_thread())), file=_trace, flush=True)
+
+
+def _observe_long():
+    """Observe actual calls. No wrappers, solver changes or per-tick callbacks."""
+    if _trace is None:
+        return lambda: None
+    monitor = getattr(sys, "monitoring", None)
+    if monitor is None or monitor.get_tool(monitor.PROFILER_ID) is not None:
+        _mark("no-monitor")
+        return lambda: None
+    from lapsim.experiments import dynamics_record as record
+    from lapsim.ui.dynamics_lab import DynamicsLab, run_maneuver_pair
+    from lapsim.ui.lab_history import LabHistory
+    from lapsim.ui.lab_replay import verify_lab_record
+
+    targets = (run_maneuver_pair, record.run_planar_dynamics, record.capture_dynamics_comparison,
+               record.DynamicsComparisonRecord.save, record.DynamicsComparisonRecord.load,
+               record._validate_serialized_payload, verify_lab_record, DynamicsLab._compare_and_save,
+               DynamicsLab._present_comparison, DynamicsLab._present_history, LabHistory._render)
+    codes = [fn.__code__ for fn in targets]
+    key = monitor.PROFILER_ID
+    enter, leave = monitor.events.PY_START, monitor.events.PY_RETURN
+    monitor.use_tool_id(key, "desktop-phase-clock")
+    monitor.register_callback(key, enter, lambda code, offset: _mark(code.co_name, "start"))
+    monitor.register_callback(key, leave, lambda code, offset, result: _mark(code.co_name, "end"))
+    for code in codes:
+        monitor.set_local_events(key, code, enter | leave)
+
+    def finish():
+        for code in codes:
+            monitor.set_local_events(key, code, 0)
+        monitor.register_callback(key, enter, None)
+        monitor.register_callback(key, leave, None)
+        monitor.free_tool_id(key)
+    return finish
+
+
 def _select(option, label: str) -> None:
     assert option.cget("state") == "normal"
     menu = option["menu"]
@@ -818,6 +868,8 @@ def _lab_pair(root, app, errors):
                if isinstance(w, tk.Checkbutton) and w.cget("text") == "Enable low-grip rectangle")
     toggle.invoke()
     assert long_lab.patch_enabled.get() and long_lab.run_button.cget("state") == "normal"
+    finish = _observe_long()
+    _mark("long-compare")
     long_lab.run_button.invoke()
     trip = long_lab._comparison
     assert trip is not None and trip.worker is not None and trip.settings.step_count == 800
@@ -830,6 +882,8 @@ def _lab_pair(root, app, errors):
     assert long_lab._comparison is None and not trip.worker.is_alive()
     assert trip.result[3] is None and long_lab.settings is trip.settings
     assert not long_lab.view_note.get() and long_lab.canvas.get_tk_widget().winfo_viewable()
+    _mark("long-presented")
+    finish()
     journey = directory / (trip.result[2] + ".json")
     assert journey != saved and journey.stem[:12] in long_lab.status.get()
     assert set(directory.iterdir()) == {saved, journey} and saved.read_bytes() == before
@@ -1806,8 +1860,13 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         _jump_sample(view, saved_b, {}, 19)
     layout["second"] = _history_layout(view, "no grip changes", b.stem)
     choose_recent(journey_id)
+    finish = _observe_long()
+    _mark("long-verify")
     verify(timeout=40)
+    _mark("long-displayed")
+    finish()
     navigation = _navigation(root, view, journey, verify)
+    _mark("long-navigated")
     navigation["unchanged_disabled"] = True
     layout["navigation"] = _history_layout(view, "jump after refusal", journey_id)
     assert len(workers) == len(set(workers)) == 11 and all(not worker.is_alive() for worker in workers)
@@ -1815,7 +1874,9 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     assert refusals == 7 and draft._read_settings() == copied
+    _mark("save-both")
     records = _save_draft(root, draft, errors, a, snapshot, before)
+    _mark("saved-both")
     assert lab._read_settings() == original and original.config.mass_kg == 325 and entry.get() == "325"
     assert lab.settings is lab.runs is lab._comparison is None and lab.status.get() == prior_status
     print("DRAFT_SAVES=" + json.dumps({
@@ -1924,6 +1985,8 @@ def _read_pairs():
 
     directory = default_dynamics_run_directory().resolve()
     assert directory.is_relative_to(Path.cwd().resolve())
+    finish = _observe_long()
+    _mark("read-pairs")
     evidence = {}
     for path in directory.glob("*.json"):
         before = path.read_bytes(), path.stat().st_mtime_ns
@@ -1964,6 +2027,8 @@ def _read_pairs():
             assert grip == ([1, 0.6, 1, 0.6] if mass == 320 else [1] * 4)
         evidence[str(int(mass))] = [record.run_id, sha256(before[0]).hexdigest()]
     assert set(evidence) == {"300", "310", "320"}
+    _mark("records-read")
+    finish()
     print("PAIR_REPLAY=" + json.dumps(evidence, sort_keys=True))
 
 
@@ -2306,7 +2371,9 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     assert _open_pair(root, app, ("", "")) is not view
+    _mark("history")
     _lab_history(root, app, errors, journey_id, journey_sha)
+    _mark("history-closed")
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert app._closed and not app._owned_after_ids and not errors, errors
     assert len(set(workers)) == 4 and all(not worker.is_alive() for worker in workers)
@@ -2476,7 +2543,9 @@ def _exercise(root, *, stop_first=False) -> None:
     _select(app.course_menu, courses[DEFAULT_COURSE_ID])
     root.update_idletasks()
     assert app.course_spec.course_id == DEFAULT_COURSE_ID and step.get() == "5"
+    _mark("lab")
     _lab_pair(root, app, errors)
+    _mark("lab-closed")
     assert not errors, errors
     assert app._closed and not app._owned_after_ids
     assert list(runs.iterdir()) == [path] and path.read_bytes() == saved
@@ -2661,11 +2730,15 @@ def _run(directory: Path) -> None:
         _windows_supervisor() if os.name == "nt" and __name__ == "__main__" else (None, None)
     )
     deadline = time.monotonic() + 160
+    _mark("deadline")
 
     def run(*args):
         role = "replay-retained-lap" if args[0] == "-m" else args[1].removeprefix("--")
         assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
                         "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
+        if _trace is not None and role in {"child", "read-pairs", "paired", "draft-reopen"}:
+            args = (*args, "--timing-dir", str(Path(_trace.name).parent))
+        _mark(role, "start")
         started = time.monotonic()
         if verify_job:
             # The Windows timeout terminates the supervisor with its child.
@@ -2687,6 +2760,7 @@ def _run(directory: Path) -> None:
                         # An observer fault must not skip the bounded pipe drain.
                         live = {"state": "indeterminate", "error": "launch-observer"}
                 out, err = child.communicate(timeout=max(0, deadline - time.monotonic()))
+                drained = time.monotonic_ns()
             except subprocess.TimeoutExpired:
                 if verify_job:
                     verify_job(timed_out=True)
@@ -2711,6 +2785,10 @@ def _run(directory: Path) -> None:
                 pass
             else:
                 raise AssertionError("Desktop process group still active")
+        if _trace is not None:
+            print(json.dumps(dict(role=_role, step=role, event="drained", wall=drained)),
+                  file=_trace, flush=True)
+        _mark(role, "end")
         return out
 
     def payload(output, prefix):
@@ -2891,6 +2969,14 @@ def test_desktop_switch_validate_retry_save_close(tmp_path: Path) -> None:
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("This regression requires assertions enabled")
+    if len(sys.argv) >= 3 and sys.argv[-2] == "--timing-dir":
+        destination = Path(sys.argv[-1])
+        del sys.argv[-2:]
+        _role = "supervisor" if len(sys.argv) == 1 else sys.argv[1].removeprefix("--")
+        if _role not in {"supervisor", "child", "read-pairs", "paired", "draft-reopen"}:
+            raise SystemExit("Unexpected timing role")
+        _trace = (destination / f"phases-{_role}.log").open("x", encoding="ascii")
+        _mark("started")
     if sys.argv[1:] in (["--child"], ["--stop"]):
         import tkinter as tk
         desktop = tk.Tk()
@@ -2918,3 +3004,6 @@ if __name__ == "__main__":
             _run(Path(temp))
     else:
         raise SystemExit("Run this file without arguments")
+    _mark("finished")
+    if _trace is not None:
+        _trace.close()
