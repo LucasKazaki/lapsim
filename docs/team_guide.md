@@ -9,6 +9,13 @@ car followed that path or cleared cones.
 
 ## Choose the experiment
 
+For a quick four-wheel comparison, open **Four-wheel lab** and choose
+**Compare A and B** below the scrollable settings. Check the saved ID,
+then open **Open saved A/B… → Latest → Verify and plot** to revisit it.
+The lab needs 984 × 666 pixels inside the window frame. The saved comparison
+needs 920 × 640. See [wheel forces and grip](simulator_desktop.md#four-wheel-lab)
+for the controls and units.
+
 **Basic dynamics** opens the synthetic dynamic bicycle. **Four-wheel lab →
 Controlled A/B study** executes matched equal-split and traction-limited loops.
 The locally built browser exposes **Torque control**. Both comparison UIs save

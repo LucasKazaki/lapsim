@@ -723,6 +723,8 @@ state; the **pose record loader** additionally checks that the initial state
 matches its saved course and offset settings. Neither establishes measured
 corridor clearance.
 
+### Four-wheel lab
+
 **Four-wheel lab** opens a separate top-down, time-domain experiment. It
 compares two allocations of the same total requested wheel torque on one
 synthetic car and shows paths, yaw rate, four wheel-slip traces, and wheel
@@ -739,7 +741,17 @@ map, dynamic load transfer, motor/inverter/pack limits, or team-car calibration,
 and its results must not be treated as lap times. See
 [Four-wheel dynamics](four_wheel_dynamics.md) for the equations and checks.
 
+The lab needs a client area of at least **984 × 666 pixels**. Scroll the
+left settings column to reach the tire and road inputs. **Compare A and B**
+stays below that column. After comparing, choose A or B under **Inspect car**
+and move the time slider. Match the wheel labels to the car diagram. Resizing
+the window keeps the selected car and sample. If you edit the inputs, the
+plots still describe the last calculation until you compare again.
+
 After closing and reopening the app, use **Four-wheel lab → Open saved A/B…**.
+This window needs **920 × 640 pixels** inside its frame. The run ID has
+its own row. Use the horizontal scrollbar under **Wheel forces** to see
+the final columns without moving the time slider.
 Select **Latest** for the newest file. To choose another, open **Recent…**
 and double-check the full ID before pressing **Use ID**. This list shows
 up to 50 local files in modification order. It works without the clipboard

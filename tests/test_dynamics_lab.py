@@ -1,4 +1,4 @@
-"""Desktop maneuver settings and paired-run invariants without a display."""
+"""Desktop maneuver settings and paired-run invariants, including a hosted Tk layout check."""
 
 from dataclasses import replace
 from math import radians
@@ -181,3 +181,149 @@ def test_display_tracks_effective_inputs_across_edits_and_reverts():
     assert lab.view_note.get() == ""
     lab._unwatch_inputs()
     assert not lab.config_vars["mass_kg"].trace_info()
+
+
+@pytest.mark.parametrize("dpi", [96, 120])
+def test_lab_compact_replay_and_configuration(
+    tmp_path, monkeypatch, record_testsuite_property, dpi: int,
+) -> None:
+    """Map both windows at the smallest sizes, including a real saved pair."""
+    import json
+    import time
+    import tkinter as tk
+    from tkinter import font
+
+    from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    directory = default_dynamics_run_directory()
+    assert directory.is_relative_to(tmp_path)
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        pytest.skip(f"Tk display unavailable: {error}")
+        return
+    root.withdraw()
+    original = root.tk.call("tk", "scaling")
+    errors: list[str] = []
+    root.report_callback_exception = lambda _kind, error, _tb: errors.append(str(error))
+
+    def fits(widget, *, natural=True):
+        assert widget.winfo_viewable(), widget
+        w, h = widget.winfo_width(), widget.winfo_height()
+        x, y = widget.winfo_rootx(), widget.winfo_rooty()
+        assert min(w, h) > 1
+        if natural:
+            assert w >= widget.winfo_reqwidth(), (widget, w, widget.winfo_reqwidth())
+            assert h >= widget.winfo_reqheight(), (widget, h, widget.winfo_reqheight())
+        parent = widget
+        while parent is not widget.winfo_toplevel():
+            parent = parent.master
+            assert 0 <= x - parent.winfo_rootx() <= parent.winfo_width() - w, (widget, parent)
+            assert 0 <= y - parent.winfo_rooty() <= parent.winfo_height() - h, (widget, parent)
+        return [w, h]
+
+    try:
+        if root.winfo_screenwidth() < 1024 or root.winfo_screenheight() < 768:
+            pytest.skip("Compact lab needs a 1024 × 768 display.")
+        root.tk.call("tk", "scaling", dpi / 72)
+        scale = float(root.tk.call("tk", "scaling"))
+        assert scale * 72 == pytest.approx(dpi, abs=1)
+        lab = DynamicsLab(root)
+        lab.window.geometry("984x666+12+8")
+        root.update()
+        assert (lab.window.winfo_width(), lab.window.winfo_height()) == (984, 666)
+        assert lab.compact_layout
+        for control in (lab.run_button, lab.history_button, lab.native_record_button,
+                        lab.native_note, lab.component_study_button, lab.control_study_button):
+            fits(control)
+
+        def finish_worker():
+            job = lab._comparison
+            assert job is not None and job.worker is not None
+            deadline = time.monotonic() + 25
+            while lab._comparison is job and not errors and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            root.update()
+            assert not errors and lab._comparison is None and not job.worker.is_alive(), errors
+
+        lab.maneuver_vars["duration_s"].set("0.2")
+        lab.config_vars["mass_kg"].set("320")
+        lab.patch_enabled.set(True)
+        lab.run_button.invoke()
+        finish_worker()
+        path, = directory.glob("*.json")
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        assert lab.settings is not None and lab.settings.config.mass_kg == 320
+        lab.config_vars["mass_kg"].set("325")
+        root.update()
+        fits(lab.status_label)
+        fits(lab.view_notice)
+        assert lab.view_note.get()
+        assert lab.canvas is not None
+        lab.canvas.draw()
+        chart = fits(lab.canvas.get_tk_widget(), natural=False)
+        renderer = lab.canvas.get_renderer()
+        for ax in (lab.ax_path, lab.ax_yaw, lab.ax_slip, lab.ax_car):
+            outer = ax.get_tightbbox(renderer)
+            assert 0 <= outer.x0 < outer.x1 <= renderer.width
+            assert 0 <= outer.y0 < outer.y1 <= renderer.height
+        assert lab.history_button is not None
+        lab.history_button.invoke()
+        root.update()
+        view = lab._history
+        assert view is not None
+        view.window.geometry("920x640+16+12")
+        root.update()
+        assert (view.window.winfo_width(), view.window.winfo_height()) == (920, 640)
+        view.latest_button.invoke()
+        root.update()
+        assert view.entry.get() == path.stem
+        id_px = font.Font(root=root, font=view.entry.cget("font")).measure(path.stem)
+        assert view.entry.winfo_width() > id_px, (view.entry.winfo_width(), id_px)
+        view.recent_button.invoke()
+        root.update()
+        picker = view.picker
+        assert picker is not None
+        fits(picker.listbox, natural=False)
+        fits(picker.cancel_button)
+        fits(picker.use_button)
+        picker.use_button.invoke()
+        root.update()
+        assert not view.choosing and view.entry.get() == path.stem
+        view.verify_button.invoke()
+        finish_worker()
+        cursor = view.cursor
+        assert cursor is not None and path.stem[:12] in view.report_title.get()
+        cursor.tabs.select(2)
+        cursor.scale.set(14)
+        root.update()
+        for control in (view.verify_button, view.copy_button, view.latest_button,
+                        view.recent_button, view.browse_button, view.status_label,
+                        view.title_label, view.legend_label, view.canvas,
+                        cursor.previous_change_button, cursor.previous_button, cursor.next_button,
+                        cursor.next_change_button, cursor.change_label, cursor.clock_label):
+            fits(control)
+        assert "Sample 14 / 20" in cursor.clock.get()
+        grip = fits(cursor.grip.canvas)
+        assert grip == [384, 154]
+        cursor.tabs.select(1)
+        root.update()
+        table = fits(cursor.details, natural=False)
+        cursor.details.xview_moveto(1)
+        root.update()
+        assert cursor.details.xview()[1] == 1
+        assert view.cursor is cursor and cursor.scale.get() == 14
+        assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+        assert lab.config_vars["mass_kg"].get() == "325"
+        lab.close()
+        root.update()
+        assert not errors and lab._closed, errors
+        record_testsuite_property(f"lab_layout_{dpi}", json.dumps(dict(
+            pixels_per_point=scale, chart=chart, grip=grip, table=table, id_px=id_px,
+        )))
+    finally:
+        root.tk.call("tk", "scaling", original)
+        root.destroy()

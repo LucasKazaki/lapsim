@@ -208,8 +208,11 @@ class DynamicsLab:
     def __init__(self, parent: tk.Tk, *, dark: bool = False, study_host=None) -> None:
         self.window = tk.Toplevel(parent)
         self.window.title("LapSim · Four-wheel dynamics lab")
-        self.window.geometry("1380x870")
-        self.window.minsize(1120, 720)
+        width = max(984, min(1380, parent.winfo_screenwidth() - 40))
+        height = max(666, min(870, parent.winfo_screenheight() - 102))
+        position = "+12+8" if width < 1380 or height < 870 else ""
+        self.window.minsize(984, 666)
+        self.window.geometry(f"{width}x{height}{position}")
         self.is_dark = tk.BooleanVar(value=dark)
         self.config_vars = {
             key: tk.StringVar(value=f"{value:g}")
@@ -262,6 +265,7 @@ class DynamicsLab:
         self.view_note = tk.StringVar(master=self.window)
         self._study_host = study_host
         self._build_window()
+        self._prepare_layout(width, height)
         self._watch_inputs()
         self.view_notice.bind("<Destroy>", self._unwatch_inputs, add="+")
         self._apply_theme()
@@ -273,50 +277,60 @@ class DynamicsLab:
             self.canvas.get_tk_widget().bind("<Destroy>", self._cancel_canvas_callbacks, add="+")
 
     def _build_window(self) -> None:
-        header = tk.Frame(self.window, padx=10, pady=8)
+        header = self.header = tk.Frame(self.window, padx=10, pady=8)
         header.pack(fill="x")
+        header.grid_columnconfigure(1, weight=1)
         tk.Label(
             header, text="Four-wheel dynamics lab", font=("Segoe UI", 16, "bold")
-        ).pack(side="left")
-        tk.Label(
+        ).grid(row=0, column=0)
+        subtitle = tk.Label(
             header, text="SYNTHETIC MANEUVER · A/B TORQUE ALLOCATION",
-            font=("Segoe UI", 9), padx=12,
-        ).pack(side="left", anchor="s", pady=3)
+            font=("Segoe UI", 9), anchor="w", justify="left", wraplength=240,
+        )
+        subtitle.grid(row=0, column=1, sticky="ew", padx=8)
+        subtitle.bind("<Configure>", self._wrap_label)
         tk.Checkbutton(
             header, text="Dark mode", variable=self.is_dark,
             command=self._apply_theme, font=FONT,
-        ).pack(side="right")
+        ).grid(row=0, column=4)
         self.control_study_button = tk.Button(
             header, text="Controlled A/B study", command=self._open_control_study,
             font=FONT, padx=8, pady=4,
         )
-        self.control_study_button.pack(side="right", padx=10)
+        self.control_study_button.grid(row=0, column=3, padx=6)
         self.component_study_button = tk.Button(
             header, text="Component materials", command=self._open_component_study,
             font=FONT, padx=8, pady=4,
         )
-        self.component_study_button.pack(side="right", padx=4)
+        self.component_study_button.grid(row=0, column=2)
 
-        saved_actions = tk.Frame(self.window, padx=10, pady=4)
+        saved_actions = self.saved_actions = tk.Frame(self.window, padx=10, pady=4)
         saved_actions.pack(fill="x")
+        for column in (2, 3):
+            saved_actions.grid_columnconfigure(column, weight=1, uniform="notices")
         self.history_button = tk.Button(
             saved_actions, text="Open saved A/B…", command=self._open_history,
             font=FONT, padx=8, pady=4,
         )
-        self.history_button.pack(side="left", padx=(0, 6))
+        self.history_button.grid(row=0, column=0, padx=(0, 6))
         self.native_record_button = tk.Button(
             saved_actions, text="Open native record…", command=self._open_native_record,
             font=FONT, padx=8, pady=4,
         )
-        self.native_record_button.pack(side="left")
+        self.native_record_button.grid(row=0, column=1)
         self.native_note = tk.Label(
-            saved_actions, font=FONT,
+            saved_actions, font=FONT, anchor="w", justify="left", wraplength=290,
             text=("View saved records only · Chrono unavailable here"
                   if self._study_host is None else "Saved suspension telemetry · passive inspection"),
         )
-        self.native_note.pack(side="left", padx=10)
-        self.view_notice = tk.Label(saved_actions, textvariable=self.view_note, font=FONT_BOLD)
-        self.view_notice.pack(side="right")
+        self.native_note.grid(row=0, column=2, sticky="ew", padx=8)
+        self.view_notice = tk.Label(
+            saved_actions, textvariable=self.view_note, font=FONT_BOLD,
+            anchor="e", justify="right", wraplength=290,
+        )
+        self.view_notice.grid(row=0, column=3, sticky="ew")
+        for notice in (self.native_note, self.view_notice):
+            notice.bind("<Configure>", self._wrap_label)
 
         if self._study_host is not None:
             from .full_study_client import FullStudyClient
@@ -324,7 +338,7 @@ class DynamicsLab:
             self.full_study = FullStudyClient(self.window, self._study_host, self.is_dark)
             self.full_study.pack(fill="x")
 
-        body = tk.Frame(self.window, padx=10, pady=4)
+        body = self.body = tk.Frame(self.window, padx=10, pady=4)
         body.pack(fill="both", expand=True)
         body.grid_columnconfigure(1, weight=1)
         body.grid_rowconfigure(0, weight=1)
@@ -333,9 +347,11 @@ class DynamicsLab:
         sidebar.grid_propagate(False)
         sidebar.grid_rowconfigure(0, weight=1)
         sidebar.grid_columnconfigure(0, weight=1)
-        scroll_canvas = tk.Canvas(sidebar, highlightthickness=0, bd=0)
+        scroll_canvas = self.settings_canvas = tk.Canvas(sidebar, highlightthickness=0, bd=0)
         scroll_canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar = tk.Scrollbar(sidebar, orient="vertical", command=scroll_canvas.yview)
+        scrollbar = self.settings_scrollbar = tk.Scrollbar(
+            sidebar, orient="vertical", command=scroll_canvas.yview,
+        )
         scrollbar.grid(row=0, column=1, sticky="ns")
         scroll_canvas.configure(yscrollcommand=scrollbar.set)
         panel = tk.Frame(scroll_canvas)
@@ -349,16 +365,25 @@ class DynamicsLab:
             lambda event: scroll_canvas.itemconfigure(panel_id, width=event.width),
         )
         self._build_inputs(panel)
+        self.run_button = tk.Button(
+            sidebar, text="Compare A and B", command=self._start_run,
+            font=FONT_BOLD, relief="raised", bd=1, pady=5,
+        )
+        self.run_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        x11 = self.window.tk.call("tk", "windowingsystem") == "x11"
         for widget in (scroll_canvas, panel, *self._walk_widgets(panel)):
             widget.bind(
                 "<MouseWheel>",
                 lambda event: scroll_canvas.yview_scroll(-int(event.delta / 120), "units"),
             )
+            if x11:
+                widget.bind("<Button-4>", lambda _event: scroll_canvas.yview_scroll(-1, "units"))
+                widget.bind("<Button-5>", lambda _event: scroll_canvas.yview_scroll(1, "units"))
         plot_frame = tk.Frame(body)
         plot_frame.grid(row=0, column=1, sticky="nsew")
         plot_frame.grid_rowconfigure(1, weight=1)
         plot_frame.grid_columnconfigure(0, weight=1)
-        toolbar = tk.Frame(plot_frame)
+        toolbar = self.toolbar = tk.Frame(plot_frame)
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         tk.Label(toolbar, text="Inspect car").pack(side="left")
         self.scenario_menu = tk.OptionMenu(
@@ -371,10 +396,10 @@ class DynamicsLab:
             toolbar, text="Slide time cursor to inspect wheel forces and slip",
         ).pack(side="left", padx=8)
         self.figure = Figure(figsize=(9.4, 6.8), dpi=100, constrained_layout=True)
-        self.ax_path = self.figure.add_subplot(2, 2, 1)
-        self.ax_yaw = self.figure.add_subplot(2, 2, 2)
-        self.ax_slip = self.figure.add_subplot(2, 2, 3)
-        self.ax_car = self.figure.add_subplot(2, 2, 4)
+        # Reserve room below for the individual wheel callouts at the cursor.
+        (self.ax_path, self.ax_yaw), (self.ax_slip, self.ax_car) = self.figure.subplots(
+            2, 2, height_ratios=(0.68, 1.32),
+        )
         self.canvas = FigureCanvasTkAgg(self.figure, master=plot_frame)
         self.canvas.get_tk_widget().grid(row=1, column=0, sticky="nsew")
         self.time_index = tk.IntVar(value=0)
@@ -384,7 +409,7 @@ class DynamicsLab:
             showvalue=False, label="Time cursor",
         )
         self.time_scale.grid(row=2, column=0, sticky="ew")
-        metrics = tk.LabelFrame(
+        metrics = self.metrics = tk.LabelFrame(
             plot_frame, text="Selected car at cursor", font=FONT_BOLD,
             padx=6, pady=5, bd=1, relief="solid",
         )
@@ -415,13 +440,75 @@ class DynamicsLab:
                 metrics, textvariable=value, relief="solid", bd=1,
                 font=("Consolas", 10), padx=4, pady=2,
             ).grid(row=row + 1, column=column, sticky="ew", padx=3, pady=(0, 3))
-            metrics.grid_columnconfigure(column, weight=1)
+            metrics.grid_columnconfigure(column, weight=1, uniform="metrics")
         self._draw_results()
-        tk.Label(
+        self.status_label = tk.Label(
             self.window,
             textvariable=self.status,
-            anchor="w", padx=10, pady=5, font=("Segoe UI", 9),
-        ).pack(fill="x")
+            anchor="w", padx=10, pady=5, font=("Segoe UI", 9), justify="left", wraplength=940,
+        )
+        self.status_label.pack(side="bottom", fill="x", before=body)
+        self.status_label.bind("<Configure>", self._wrap_label)
+
+    @staticmethod
+    def _wrap_label(event: tk.Event) -> None:
+        label = event.widget
+        if isinstance(label, tk.Label) and event.width > 1:
+            padding = label.winfo_pixels(label.cget("padx"))
+            width = max(1, event.width - 2 * padding - 4)
+            if label.winfo_pixels(label.cget("wraplength")) != width:
+                label.configure(wraplength=width)
+
+    def _prepare_layout(self, width: int, height: int) -> None:
+        # Use the desktop's pixel-size convention without changing shared fonts,
+        # the optional study host, or the sizes of any later child windows.
+        self.compact_layout = False
+        self._large_text = self.window.winfo_fpixels("1i") > 110
+        self._compact_options: dict[tk.Widget, dict[str, Any]] = {
+            self.header: {"padx": 6, "pady": 3},
+            self.saved_actions: {"padx": 6, "pady": 2},
+            self.body: {"padx": 6, "pady": 2},
+            self.time_scale: {"font": ("Segoe UI", -12), "width": 12},
+            self.status_label: {"font": ("Segoe UI", -12), "pady": 2},
+        }
+        for group in (self.header, self.saved_actions, self.body):
+            for widget in self._walk_widgets(group):
+                if not isinstance(widget, (
+                    tk.Button, tk.Checkbutton, tk.Entry, tk.Label, tk.LabelFrame, tk.Menubutton,
+                )):
+                    continue
+                font = self.window.tk.splitlist(str(widget.cget("font")))
+                family = "Consolas" if "Consolas" in font else "Segoe UI"
+                size = -18 if "16" in font else -11 if "8" in font else -12
+                if family == "Consolas":
+                    size = -13
+                options = self._compact_options.setdefault(widget, {})
+                options["font"] = (family, size, "bold" if "bold" in font else "normal")
+                if isinstance(widget, (tk.Button, tk.Checkbutton, tk.Menubutton)):
+                    options.update(padx=4, pady=2, highlightthickness=1)
+                elif isinstance(widget, tk.LabelFrame):
+                    options.update(padx=5, pady=3)
+                elif isinstance(widget, tk.Label) and widget.master is self.metrics:
+                    options.update(pady=1)
+        self._ordinary_options = {
+            widget: {key: widget.cget(key) for key in options}
+            for widget, options in self._compact_options.items()
+        }
+        self._fit_layout(width, height)
+        self.window.bind("<Configure>", self._on_resize, add="+")
+
+    def _on_resize(self, event: tk.Event) -> None:
+        if event.widget is self.window:
+            self._fit_layout(event.width, event.height)
+
+    def _fit_layout(self, width: int, height: int) -> None:
+        compact = width < 1200 or height < 820 or self._large_text
+        if compact == self.compact_layout:
+            return
+        self.compact_layout = compact
+        styles = self._compact_options if compact else self._ordinary_options
+        for widget, options in styles.items():
+            widget.configure(**options)
 
     def _watch_inputs(self) -> None:
         # Successful presentation and recovery also update status. Compare
@@ -616,15 +703,10 @@ class DynamicsLab:
                 config, textvariable=self.config_vars[key], width=9,
                 justify="right", relief="solid", bd=1,
             ).grid(row=row, column=1, sticky="ew", padx=5, pady=2)
-            tk.Label(config, text=unit, width=8, anchor="w").grid(
+            tk.Label(config, text=unit, anchor="w").grid(
                 row=row, column=2, sticky="w"
             )
         config.grid_columnconfigure(1, weight=1)
-        self.run_button = tk.Button(
-            parent, text="Compare A and B", command=self._start_run,
-            font=FONT_BOLD, relief="raised", bd=1, pady=5,
-        )
-        self.run_button.pack(fill="x", pady=(0, 6))
         tk.Label(
             parent,
             text="Independent wheel spin and planar yaw. Constant static normal loads; "
@@ -892,7 +974,7 @@ class DynamicsLab:
     def _theme_colors(self) -> tuple[str, str]:
         return ("#000000", "#ffffff") if self.is_dark.get() else ("#ffffff", "#000000")
 
-    def _walk_widgets(self, parent: tk.Widget):
+    def _walk_widgets(self, parent: tk.Widget | tk.Toplevel):
         for child in parent.winfo_children():
             yield child
             yield from self._walk_widgets(child)
@@ -945,16 +1027,19 @@ class DynamicsLab:
                 self.canvas._idle_draw_id = None
         background, foreground = self._theme_colors()
         self.figure.set_facecolor(background)
+        # TkAgg can raise the figure DPI on a scaled display. Keep the lab's
+        # annotations within the same pixel budget as its compact Tk controls.
+        point = min(1.0, 100.0 / self.figure.dpi)
         for axis in (self.ax_path, self.ax_yaw, self.ax_slip, self.ax_car):
             axis.clear()
             axis.set_facecolor(background)
-            axis.tick_params(axis="both", colors=foreground, labelsize=8)
+            axis.tick_params(axis="both", colors=foreground, labelsize=8 * point)
             for spine in axis.spines.values():
                 spine.set_color(foreground)
         if self.runs is None or self.settings is None:
             self.ax_path.text(
                 0.5, 0.5, "Run A/B to see the paths", color=foreground,
-                ha="center", va="center", transform=self.ax_path.transAxes,
+                ha="center", va="center", transform=self.ax_path.transAxes, fontsize=10 * point,
             )
         else:
             selected = 0 if self.inspected_scenario.get() == "A" else 1
@@ -1029,72 +1114,76 @@ class DynamicsLab:
                     label=name,
                 )
             self.ax_slip.axvline(time_s, color=foreground, linewidth=0.8, linestyle=(0, (1, 3)))
-            self._draw_car(evaluation, time_s, background, foreground)
-            self.ax_path.legend(frameon=False, labelcolor=foreground, fontsize=8)
-            self.ax_yaw.legend(frameon=False, labelcolor=foreground, fontsize=8)
-            self.ax_slip.legend(frameon=False, labelcolor=foreground, fontsize=8, ncol=4)
-        self.ax_path.set_title("Top-down path", color=foreground, loc="left")
-        self.ax_path.set_xlabel("X (m)", color=foreground)
-        self.ax_path.set_ylabel("Y (m)", color=foreground)
+            self._draw_car(evaluation, time_s, background, foreground, point)
+            self.ax_path.legend(frameon=False, labelcolor=foreground, fontsize=8 * point)
+            self.ax_yaw.legend(frameon=False, labelcolor=foreground, fontsize=8 * point)
+            self.ax_slip.legend(
+                frameon=False, labelcolor=foreground, fontsize=8 * point, ncol=4,
+                handlelength=1.6, handletextpad=0.4, columnspacing=0.75, borderpad=0.25,
+            )
+        self.ax_path.set_title("Top-down path", color=foreground, loc="left", fontsize=10 * point)
+        self.ax_path.set_xlabel("X (m)", color=foreground, fontsize=9 * point)
+        self.ax_path.set_ylabel("Y (m)", color=foreground, fontsize=9 * point)
         self.ax_path.set_aspect("equal", adjustable="datalim")
-        self.ax_yaw.set_title("Yaw response", color=foreground, loc="left")
-        self.ax_yaw.set_xlabel("Time (s)", color=foreground)
-        self.ax_yaw.set_ylabel("Yaw rate (deg/s)", color=foreground)
+        self.ax_yaw.set_title("Yaw response", color=foreground, loc="left", fontsize=10 * point)
+        self.ax_yaw.set_xlabel("Time (s)", color=foreground, fontsize=9 * point)
+        self.ax_yaw.set_ylabel("Yaw rate (deg/s)", color=foreground, fontsize=9 * point)
         self.ax_slip.set_title(
             f"Wheel slip · car {self.inspected_scenario.get()}",
-            color=foreground, loc="left",
+            color=foreground, loc="left", fontsize=10 * point,
         )
-        self.ax_slip.set_xlabel("Time (s)", color=foreground)
-        self.ax_slip.set_ylabel("Slip ratio (%)", color=foreground)
+        self.ax_slip.set_xlabel("Time (s)", color=foreground, fontsize=9 * point)
+        self.ax_slip.set_ylabel("Slip ratio (%)", color=foreground, fontsize=9 * point)
         if immediate:
             self.canvas.draw()
         else:
             self.canvas.draw_idle()
 
     def _draw_car(
-        self, evaluation: Any, time_s: float, background: str, foreground: str
+        self, evaluation: Any, time_s: float, background: str, foreground: str, point: float = 1.0,
     ) -> None:
         config = self.settings.config
         self.ax_car.set_title(
             f"Car {self.inspected_scenario.get()} at {time_s:.2f} s · body frame",
-            color=foreground, loc="left",
+            color=foreground, loc="left", fontsize=10 * point,
         )
-        self.ax_car.plot(
-            [-config.cg_to_rear_axle_m, config.cg_to_front_axle_m],
-            [0.0, 0.0], color=foreground, linewidth=1.0,
+        rear, front = -config.cg_to_rear_axle_m, config.cg_to_front_axle_m
+        self.ax_car.annotate(
+            "", xy=(front, 0.0), xytext=(rear, 0.0),
+            arrowprops={"arrowstyle": "->", "color": foreground, "mutation_scale": 10 * point},
+        )
+        self.ax_car.text(
+            0.5, 0.54, "front (+x)", transform=self.ax_car.transAxes,
+            color=foreground, ha="center", va="bottom", fontsize=7 * point,
         )
         for name, (x_m, y_m), wheel in zip(
             WHEEL_ABBREVIATIONS, config.wheel_positions_m,
             evaluation.wheels, strict=True,
         ):
             self.ax_car.plot(
-                [x_m], [y_m], marker="s", markersize=10,
+                [x_m], [y_m], marker="s", markersize=7 * point,
                 markerfacecolor=background, markeredgecolor=foreground,
             )
-            offset = 0.16 if y_m > 0 else -0.16
+            # Keep physical markers in metres. Use the outer corners for
+            # screen-sized text so a short or narrow track cannot merge labels.
             self.ax_car.text(
-                x_m, y_m + offset,
+                0.98 if x_m > 0 else 0.02, 0.98 if y_m > 0 else 0.02,
                 f"{name}  κ={wheel.slip_ratio:+.2f}\n"
-                f"Fx={wheel.local_force_x_n:+.0f} N  "
+                f"Fx={wheel.local_force_x_n:+.0f} N\n"
                 f"Fy={wheel.local_force_y_n:+.0f} N\n"
-                f"Fz={wheel.normal_load_n:.0f} N  "
+                f"Fz={wheel.normal_load_n:.0f} N\n"
                 f"grip×{wheel.road_friction_multiplier:.2f}",
-                color=foreground, ha="center",
-                va="bottom" if y_m > 0 else "top", fontsize=7,
+                transform=self.ax_car.transAxes, color=foreground,
+                ha="right" if x_m > 0 else "left", va="top" if y_m > 0 else "bottom",
+                fontsize=7 * point, linespacing=1.0,
             )
-        self.ax_car.annotate(
-            "front (+x)", xy=(config.cg_to_front_axle_m + 0.2, 0.0),
-            color=foreground, ha="left", fontsize=8,
-        )
-        half_track = max(config.front_track_m, config.rear_track_m) / 2.0
-        self.ax_car.set_xlim(
-            -config.cg_to_rear_axle_m - 0.9,
-            config.cg_to_front_axle_m + 1.1,
-        )
-        self.ax_car.set_ylim(-half_track - 0.75, half_track + 0.75)
+        radius = max(front - rear, config.front_track_m, config.rear_track_m)
+        center = (front + rear) / 2.0
+        self.ax_car.set_xlim(center - 2 * radius, center + 2 * radius)
+        self.ax_car.set_ylim(-radius, radius)
         self.ax_car.set_aspect("equal", adjustable="box")
-        self.ax_car.set_xlabel("Body x (m)", color=foreground)
-        self.ax_car.set_ylabel("Body y (m)", color=foreground)
+        self.ax_car.set_xlabel("Body x (m)", color=foreground, fontsize=9 * point)
+        self.ax_car.set_ylabel("Body y (m)", color=foreground, fontsize=9 * point)
 
 
 __all__ = ["DynamicsLab", "ManeuverSettings", "run_maneuver_pair"]
