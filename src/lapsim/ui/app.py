@@ -82,6 +82,8 @@ PROFILE_COPY_NOTICE = "Copy saved · run again with the selected car"
 DELETE_COPY_NOTICE = "Saved the edited copy and deleted the original."
 DELETE_NOTICE = "Deleted the selected saved profile."
 SAVE_NOTICE = "Saved a new car profile."
+CHOOSE_CAR = "Choose car again"
+RELOAD_NOTICE = "Garage reloaded. Inputs kept. Check selections and run again."
 AI_SELECTION_MARGIN_S = 0.05
 AI_ROAD_UNIFORM = "Uniform (default)"
 AI_ROAD_PATCH = "One rectangular low-grip patch (assumed)"
@@ -412,6 +414,36 @@ def _editable_car_text(setup: VehicleSetup) -> dict[str, str]:
     return {key: repr(getattr(setup, key)) for key in CAR_INPUT_KEYS}
 
 
+def _profile_review_text(
+    old: dict[str, SavedCarProfile], new: dict[str, SavedCarProfile], impacts: tuple[bool, ...],
+) -> str:
+    lines = ["Reload the saved car list from disk? Your entries stay in the window. No files will change."]
+    if impacts[0]:
+        lines.append("Your selected car changed or was removed. Keep its inputs as an unsaved Prius draft.")
+    for slot, changed in zip(("A", "B"), impacts[1:], strict=True):
+        if changed:
+            lines.append(f"Choose comparison car {slot} again before comparing.")
+    if any(impacts):
+        lines.append("The affected selection will reset and current plots will clear. Saved laps are safe.")
+    if not new:
+        lines.append("There are no saved cars on disk.")
+    for key, car in old.items():
+        if key not in new:
+            lines.append(f"\nRemoved: {car.name!r}")
+    for key, car in new.items():
+        prior = old.get(key)
+        if prior is None:
+            lines.append(f"\nAdded: {car.name!r}")
+        elif car != prior:
+            name = repr(car.name) if car.name == prior.name else f"{prior.name!r} → {car.name!r}"
+            lines.append(f"\nChanged: {name}")
+            for label, field, unit in CAR_FIELDS:
+                if prior.inputs[field] != car.inputs[field]:
+                    suffix = f" {unit}" if unit != "—" else ""
+                    lines.append(f"  {label}: {prior.inputs[field]} → {car.inputs[field]}{suffix}")
+    return "\n".join(lines)
+
+
 class _LapStopped(Exception):
     """The Centerline worker acknowledged Stop before admitting a save."""
 
@@ -531,6 +563,7 @@ class LapSimDesktop:
     _switching_profile = False
     profile_switch_dialog: tk.Toplevel | None = None
     delete_dialog: tk.Toplevel | None = None
+    reload_profile_button: tk.Button | None = None
     _car_baseline: tuple[str, ...] | None = None
     _reviewed_car: tuple[str, tuple[str, ...]] | None = None
     _saved_exit_copy: tuple[tuple[str, tuple[str, ...]], SavedCarProfile] | None = None
@@ -792,7 +825,7 @@ class LapSimDesktop:
 
     def _validate_exit_copy(self, name: str) -> None:
         if self._profile_store_blocked:
-            raise ValueError("Saved profiles unavailable. Repair the file and restart.")
+            raise ValueError("Saved profiles unavailable. Repair the file and choose Review saved cars.")
         self.profile_store.validate_copy(name, self._read_vehicle_setup(), self.saved_profiles)
 
     def _verify_exit_copy(self) -> None:
@@ -1224,6 +1257,10 @@ class LapSimDesktop:
             row, column = divmod(index, 2)
             buttons.grid_columnconfigure(column, weight=1, uniform="profile")
             action.grid(row=row, column=column, sticky="ew", padx=2, pady=1)
+        self.reload_profile_button = tk.Button(
+            buttons, text="Review saved cars…", command=self._reload_profiles
+        )
+        self.reload_profile_button.grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=1)
         self.profile_description = tk.Label(
             box, textvariable=self.input_help_var, anchor="w", justify="left",
             wraplength=355, font=("Segoe UI", 9),
@@ -2083,7 +2120,7 @@ class LapSimDesktop:
             problem = "cannot read file" if isinstance(error, OSError) else "invalid file"
             self.profile_warning_label.configure(text=(
                 f"Saved profiles unavailable ({problem}).\n{self.profile_store.path}\n"
-                "Back up the file, repair it or move it aside, then restart LapSim. "
+                "Back up the file, repair it or move it aside, then choose Review saved cars. "
                 "Built-in cars are available."
             ))
             self.profile_warning_label.pack(fill="x", pady=(5, 0))
@@ -2122,18 +2159,119 @@ class LapSimDesktop:
                         label=label,
                         command=lambda selected=label, target=variable: target.set(selected),
                     )
-        if self.compare_a_var.get() not in self.profile_display_to_id:
+        if self.compare_a_var.get() != CHOOSE_CAR and self.compare_a_var.get() not in self.profile_display_to_id:
             first = next(
                 (label for label, profile_id in choices if profile_id == "prius_2026_le"),
                 choices[0][0],
             )
             self.compare_a_var.set(first)
-        if self.compare_b_var.get() not in self.profile_display_to_id:
+        if self.compare_b_var.get() != CHOOSE_CAR and self.compare_b_var.get() not in self.profile_display_to_id:
             second = next(
                 (label for label, profile_id in choices if profile_id == "repository_baseline"),
                 choices[min(1, len(choices) - 1)][0],
             )
             self.compare_b_var.set(second)
+
+    def _reload_profiles(self) -> None:
+        """Review a validated snapshot. Never parse or replace unfinished inputs."""
+        if self.run_in_progress or self._launch_or_close_blocked():
+            return
+        self._switching_profile = True
+        try:
+            previous = deepcopy(self.saved_profiles)
+            blocked = self._profile_store_blocked
+            fields = self._car_text()
+            selectors = self.profile_var, self.compare_a_var, self.compare_b_var
+
+            def selection() -> tuple[tuple[str, str | None], ...]:
+                return tuple((var.get(), self.profile_display_to_id.get(var.get())) for var in selectors)
+
+            selected = selection()
+            profiles = self.profile_store.list_profiles()
+            incoming = {p.profile_id: p for p in profiles}
+            if not blocked and previous == incoming:
+                self.status_text.set("Saved cars are up to date.")
+                return
+
+            # A saved name may now belong to a completely different profile.
+            affected = {key for key, car in previous.items() if incoming.get(key) != car}
+            impacts = tuple(key in affected for _, key in selected)
+            summary = _profile_review_text(previous, incoming, impacts)
+            if not self._confirm_profile_reload(summary):
+                return
+            if (
+                self._closed or self.run_in_progress or self._root_close is not None
+                or self._profile_store_blocked != blocked or previous != self.saved_profiles
+                or selection() != selected or self._car_text() != fields
+                or self.profile_store.list_profiles() != profiles
+            ):
+                raise ValueError("Cars or edits changed during review. Review saved cars again.")
+
+            # Leave unchanged variables untouched. Their write traces invalidate plots.
+            for var, changed in zip(selectors[1:], impacts[1:], strict=True):
+                if changed:
+                    var.set(CHOOSE_CAR)
+            self._set_profile_menus(profiles)
+            self._saved_exit_copy = self._reviewed_car = None
+            if impacts[0]:
+                # An empty baseline cannot equal seven strings. Even untouched old
+                # values need a save/discard decision once their source has gone.
+                self._car_baseline = ()
+                self.profile_var.set(self.profile_id_to_display["prius_2026_le"])
+                self.vehicle_label_var.set("Unsaved Prius inputs")
+                self.input_help_var.set(
+                    "The saved car changed or was removed. Your inputs are still here. "
+                    "Use Save current for a new copy or select a car to switch."
+                )
+            if blocked:
+                self._profile_store_blocked = False
+                self.profile_warning_label.pack_forget()
+                self.save_profile_button.configure(state="normal")
+                self.delete_profile_button.configure(state="normal")
+            self.status_text.set(RELOAD_NOTICE if any(impacts) else "Garage reloaded. Inputs kept.")
+        except (OSError, ValueError) as error:
+            self.status_text.set(f"Garage reload: {error}")
+        finally:
+            self._switching_profile = False
+
+    def _confirm_profile_reload(self, summary: str) -> bool:
+        dialog = tk.Toplevel(self.root)
+        accepted = False
+
+        def accept() -> None:
+            nonlocal accepted
+            accepted = True
+            dialog.destroy()
+
+        try:
+            dialog.withdraw()
+            dialog.title("Review saved cars")
+            dialog.transient(self.root)
+            actions = tk.Frame(dialog, padx=12, pady=8)
+            actions.pack(side="bottom", fill="x")
+            cancel = tk.Button(actions, text="Cancel", command=dialog.destroy)
+            cancel.pack(side="right")
+            tk.Button(actions, text="Reload list", command=accept).pack(side="right", padx=8)
+            panel = tk.Frame(dialog, padx=12, pady=10)
+            panel.pack(fill="both", expand=True)
+            view = tk.Text(panel, width=58, height=14, wrap="word", font=FONT, padx=6, pady=6)
+            scroll = tk.Scrollbar(panel, command=view.yview)
+            scroll.pack(side="right", fill="y")
+            view.configure(yscrollcommand=scroll.set)
+            view.insert("1.0", summary)
+            view.configure(state="disabled")
+            view.pack(fill="both", expand=True)
+            dialog.bind("<Escape>", lambda _event: dialog.destroy())
+            dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+            dialog.deiconify()
+            dialog.wait_visibility()
+            dialog.grab_set()
+            cancel.focus_set()
+            dialog.wait_window()
+            return accepted
+        finally:
+            if dialog.winfo_exists():
+                dialog.destroy()
 
     def _car_text(self) -> tuple[str, ...]:
         return tuple(self.inputs[key].get() for key in CAR_INPUT_KEYS)
@@ -2143,7 +2281,7 @@ class LapSimDesktop:
         if self.run_in_progress or self._launch_or_close_blocked():
             return
         current = self.profile_var.get()
-        if self.profile_display_to_id.get(current) == target:
+        if self.profile_display_to_id.get(current) == target and self._car_baseline != ():
             return
         raw = self._car_text()
         self._switching_profile = True
@@ -2171,13 +2309,13 @@ class LapSimDesktop:
         if target in self.saved_profiles:
             profiles = {p.profile_id: p for p in self.profile_store.list_profiles()}
             if profiles.get(target) != self.saved_profiles[target]:
-                raise ValueError("Destination changed on disk. Restart LapSim to reload it.")
+                raise ValueError("Destination changed on disk. Cancel and choose Review saved cars.")
         # Resolve even a read-only source-backed car before saving or replacing anything.
         prepared = self._profile_fields(target)
         check_source()
         if name is not None:
             if self._profile_store_blocked:
-                raise ValueError("Saved profiles unavailable. Repair the file and restart.")
+                raise ValueError("Saved profiles unavailable. Repair the file and choose Review saved cars.")
             verified = save_profile_copy(
                 self.profile_store, self.saved_profiles, name, self._read_vehicle_setup()
             )
@@ -4023,7 +4161,9 @@ class LapSimDesktop:
         if self.ai_compare_button is not None:
             self.ai_compare_button.configure(state="disabled")
         # A switch may have just confirmed a verified Garage save.
-        if self.status_text.get() not in (PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE, SAVE_NOTICE):
+        if self.status_text.get() not in (
+            PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE, SAVE_NOTICE, RELOAD_NOTICE,
+        ):
             self.status_text.set("Inputs changed · run again")
         self._draw_plots(preserve_course_view=True)
         self._draw_driver_view()
@@ -4181,6 +4321,8 @@ class LapSimDesktop:
         self.compare_a_menu.configure(state=state)
         self.compare_b_menu.configure(state=state)
         profile_state = "disabled" if self._profile_store_blocked else state
+        if self.reload_profile_button is not None:
+            self.reload_profile_button.configure(state=state)
         self.save_profile_button.configure(state=profile_state)
         self.delete_profile_button.configure(state=profile_state)
         self.course_menu.configure(state=state)
@@ -4961,6 +5103,8 @@ class LapSimDesktop:
         try:
             torque_fraction, step_m = self._read_run_settings()
             road_grip_multiplier = self._read_road_grip_multiplier()
+            if CHOOSE_CAR in (self.compare_a_var.get(), self.compare_b_var.get()):
+                raise ValueError("Choose both comparison cars again after the Garage change.")
             first_id = self.profile_display_to_id[self.compare_a_var.get()]
             second_id = self.profile_display_to_id[self.compare_b_var.get()]
             if first_id == second_id:

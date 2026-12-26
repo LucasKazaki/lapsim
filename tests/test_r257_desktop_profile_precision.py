@@ -686,3 +686,228 @@ def test_save_current_blocks_reentry_during_name_prompt(current_car):
     d._confirm_delete.assert_not_called()
     d.root.destroy.assert_not_called()
     ui.threading.Thread.assert_not_called()
+
+
+@pytest.fixture
+def reload_car(current_car):
+    d = current_car
+    d._confirm_profile_reload = Mock(return_value=True)
+    return d
+
+
+def _spy(callback: object) -> Mock:
+    assert isinstance(callback, Mock)
+    return callback
+
+
+def _garage_snapshot(d):
+    return (
+        _current_view(d), dict(d.saved_profiles), dict(d.profile_display_to_id),
+        dict(d.profile_id_to_display), d._profile_store_blocked,
+    )
+
+
+def _file_snapshot(path):
+    return path.read_bytes(), path.stat().st_mtime_ns
+
+
+def test_reload_unchanged_or_added_car_preserves_edits_and_receipt(reload_car):
+    d = reload_car
+    d.inputs["mass_kg"].set("1e-")
+    before = _current_view(d)
+    d._reload_profiles()
+    d._confirm_profile_reload.assert_not_called()
+    extra = ProfileStore(d.profile_store.path).save("Extra", DEFAULT)
+    disk = _file_snapshot(d.profile_store.path)
+    d._reload_profiles()
+    d._confirm_profile_reload.assert_called_once()
+    summary, = d._confirm_profile_reload.call_args.args
+    assert "Added" in summary and extra.name in summary
+    assert d.saved_profiles[extra.profile_id] == extra
+    assert _current_view(d) == before and _file_snapshot(d.profile_store.path) == disk
+
+
+def test_reload_changed_source_reviews_numbers_then_saves_protected_copy(reload_car):
+    d = reload_car
+    path = d.profile_store.path
+    d.inputs["solver_step_m"].set("1e-")
+    raw, sibling = d._car_text(), d.compare_b_var.get()
+    data = json.loads(path.read_bytes())
+    data["profiles"][0]["inputs"]["mass_kg"] = 1666.5
+    path.write_text(json.dumps(data), encoding="utf-8")
+    disk = _file_snapshot(path)
+    latest = ProfileStore(path).list_profiles()
+    d._reload_profiles()
+    summary, = d._confirm_profile_reload.call_args.args
+    assert all(text in summary for text in ("Changed", "Source", "kg", "1666.5"))
+    assert d.status_text.get().startswith("Garage reloaded")
+    assert _selection(d) == (d.profile_id_to_display[PRIUS], raw, ())
+    assert d.compare_a_var.get() == "Choose car again" and d.compare_b_var.get() == sibling
+    assert _file_snapshot(path) == disk and tuple(d.saved_profiles.values()) == latest
+
+    saved_id = save(d, "Protected", PRECISE)
+    assert d.inputs["solver_step_m"].get() == "1e-"
+    assert d.compare_a_var.get() == "Choose car again" and d.compare_b_var.get() == sibling
+    stored = d.profile_store.list_profiles()
+    assert len(stored) == len(latest) + 1 and all(p in stored for p in latest)
+    d.inputs["solver_step_m"].set("1")
+    d._start_comparison()
+    _spy(ui.threading.Thread).assert_not_called()
+    both(d, saved_id, expected(PRECISE, asdict(PRECISE)))
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_reload_removed_id_never_rebinds_by_name(reload_car, replacement):
+    d = reload_car
+    other = ProfileStore(d.profile_store.path)
+    source, sibling = other.list_profiles()
+    other.delete(source.profile_id)
+    new = None
+    if replacement:
+        new = other.save(source.name, DEFAULT)
+        assert new.profile_id != source.profile_id
+    else:
+        other.delete(sibling.profile_id)
+    d.inputs["tire_radius_m"].set(" . ")
+    raw, disk = d._car_text(), _file_snapshot(other.path)
+    d._reload_profiles()
+    summary, = d._confirm_profile_reload.call_args.args
+    assert "Removed" in summary and source.name in summary
+    assert _selection(d) == (d.profile_id_to_display[PRIUS], raw, ())
+    assert d.compare_a_var.get() == "Choose car again"
+    assert source.profile_id not in d.saved_profiles
+    if replacement:
+        assert new is not None
+        assert "Added" in summary and d.profile_display_to_id["Saved: Source"] == new.profile_id
+        assert d.compare_b_var.get() == "Saved: Sibling"
+    else:
+        assert not d.saved_profiles and d.compare_b_var.get() == "Choose car again"
+    assert _file_snapshot(other.path) == disk
+
+
+@pytest.mark.parametrize("changed", ["current", "sibling"])
+def test_reload_renamed_profile_only_retires_affected_choices(reload_car, changed):
+    d = reload_car
+    source, sibling = d.profile_store.list_profiles()
+    d._select_profile(source.profile_id)  # Clean, but still tied to the old identity.
+    original = _selection(d)
+    path = d.profile_store.path
+    data = json.loads(path.read_bytes())
+    data["profiles"][int(changed == "sibling")]["name"] = "Renamed"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    disk = _file_snapshot(path)
+    d._reload_profiles()
+    if changed == "current":
+        assert _selection(d) == (d.profile_id_to_display[PRIUS], original[1], ())
+        assert d.compare_a_var.get() == "Choose car again"
+        assert d.compare_b_var.get() == d.profile_id_to_display[sibling.profile_id]
+    else:
+        assert _selection(d) == original and d.compare_a_var.get() == original[0]
+        assert d.compare_b_var.get() == "Choose car again"
+    assert _file_snapshot(path) == disk
+
+
+@pytest.mark.parametrize("case", ["cancel", "busy", "closing", "damaged"])
+def test_reload_refusal_does_not_replace_view_or_storage(reload_car, case):
+    d = reload_car
+    path = d.profile_store.path
+    ProfileStore(path).save("Extra", DEFAULT)
+    if case == "cancel":
+        d._confirm_profile_reload.return_value = False
+    elif case == "busy":
+        d.run_in_progress = True
+    elif case == "closing":
+        d._root_close = "waiting"
+    else:
+        path.write_bytes(b"{")
+    before = _garage_snapshot(d), _file_snapshot(path)
+    d._reload_profiles()
+    assert d._confirm_profile_reload.call_count == int(case == "cancel")
+    assert before == (_garage_snapshot(d), _file_snapshot(path))
+    assert not d._switching_profile
+    if case == "damaged":
+        assert d.status_text.get().startswith("Garage reload:")
+
+
+@pytest.mark.parametrize("change", ["disk", "current", "draft", "compare_a", "compare_b"])
+def test_reload_rechecks_review_before_accepting(reload_car, change):
+    d = reload_car
+    other = ProfileStore(d.profile_store.path)
+    other.save("Extra", DEFAULT)
+    observed = []
+
+    def review(summary):
+        if change == "disk":
+            other.save("Late addition", PRECISE)
+        elif change == "draft":
+            d.inputs["mass_kg"].set("17.")
+        else:
+            variables = {
+                "current": d.profile_var, "compare_a": d.compare_a_var,
+                "compare_b": d.compare_b_var,
+            }
+            variables[change].set(d.profile_id_to_display[BASE])
+        observed.append((_garage_snapshot(d), _file_snapshot(other.path)))
+        return True
+
+    d._confirm_profile_reload.side_effect = review
+    d._reload_profiles()
+    assert observed == [(_garage_snapshot(d), _file_snapshot(other.path))]
+    assert d.status_text.get().startswith("Garage reload:")
+    assert "changed" in d.status_text.get().lower()
+    assert not d._switching_profile
+
+
+def test_reload_prevents_nested_operations(reload_car):
+    d = reload_car
+    ProfileStore(d.profile_store.path).save("Extra", DEFAULT)
+    before = _garage_snapshot(d), _file_snapshot(d.profile_store.path)
+
+    def review(summary):
+        assert d._switching_profile and d._confirm_profile_reload.call_count == 1
+        d._reload_profiles()
+        d._request_close()
+        d._start_run()
+        d._save_profile()
+        d._delete_profile()
+        d._request_profile_switch(PRIUS)
+        return False
+
+    d._confirm_profile_reload.side_effect = review
+    d._reload_profiles()
+    d._confirm_profile_reload.assert_called_once()
+    d.root.destroy.assert_not_called()
+    _spy(ui.threading.Thread).assert_not_called()
+    _spy(ui.simpledialog.askstring).assert_not_called()
+    assert before == (_garage_snapshot(d), _file_snapshot(d.profile_store.path))
+    assert not d._switching_profile
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_reload_repaired_garage_requires_approval_to_unblock(desktop, empty):
+    d = desktop
+    d.profile_warning_label, d.save_profile_button, d.delete_profile_button = Mock(), Mock(), Mock()
+    path = d.profile_store.path
+    original = d.profile_store.save("Original", DEFAULT)
+    if empty:
+        d.profile_store.delete(original.profile_id)
+    repaired = path.read_bytes()
+    path.write_bytes(b"{")
+    d._refresh_profile_menus()
+    d._select_profile(PRIUS)
+    assert d._profile_store_blocked and not d.saved_profiles
+    d.inputs["mass_kg"].set("1500.")
+    before = _selection(d)
+
+    path.write_bytes(repaired)
+    disk = _file_snapshot(path)
+    d._confirm_profile_reload = Mock(side_effect=[False, True])
+    d._reload_profiles()
+    assert d._profile_store_blocked and not d.saved_profiles
+    d._reload_profiles()
+    assert d._confirm_profile_reload.call_count == 2 and not d._profile_store_blocked
+    assert tuple(d.saved_profiles.values()) == (() if empty else (original,))
+    assert before == _selection(d) and disk == _file_snapshot(path)
+    d.profile_warning_label.pack_forget.assert_called_once()
+    for button in (d.save_profile_button, d.delete_profile_button):
+        button.configure.assert_called_with(state="normal")
