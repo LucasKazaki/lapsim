@@ -8,7 +8,7 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from math import degrees, isfinite, radians
 from tkinter import messagebox
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -183,8 +183,11 @@ class _HistoryJob(_LabJob):
 
 
 class _ComparisonJob(_LabJob):
-    def __init__(self, settings: ManeuverSettings, previous_status: str) -> None:
+    def __init__(
+        self, settings: ManeuverSettings, previous_status: str, source_run_id: str | None = None,
+    ) -> None:
         super().__init__()
+        self.source_run_id = source_run_id
         self.settings = settings
         self.previous_status = previous_status
 
@@ -192,7 +195,7 @@ class _ComparisonJob(_LabJob):
         if not self.claim():
             return
         try:
-            self._terminal = (self._token, DynamicsLab._compare_and_save(self.settings))
+            self._terminal = (self._token, DynamicsLab._compare_and_save(self.settings, self.source_run_id))
         except BaseException as error:
             # Keep even an interrupted worker's failure tied to this job.
             self._terminal = (self._token, (None, None, None, error))
@@ -204,6 +207,8 @@ class DynamicsLab:
 
     _history: LabHistory | None = None
     history_button: tk.Button | None = None
+    source_run_id: str | None = None
+    open_draft: Callable[[tuple[str, ManeuverSettings]], bool] | None = None
 
     def __init__(self, parent: tk.Tk, *, dark: bool = False, study_host=None) -> None:
         self.window = tk.Toplevel(parent)
@@ -774,13 +779,55 @@ class DynamicsLab:
             environment=environment,
         )
 
+    def populate_draft(self, run_id: str, settings: ManeuverSettings) -> None:
+        """Initialize the newly registered sibling before returning it to Tk."""
+        from .lab_draft import steering_degrees
+
+        env = settings.environment
+        for key, variable in self.config_vars.items():
+            variable.set(repr(getattr(settings.config, key)))
+        for key, variable in self.maneuver_vars.items():
+            value = (steering_degrees(settings.steering_angle_rad)
+                     if key == "steering_angle_deg" else getattr(settings, key))
+            variable.set(repr(value))
+        for name, torques in (("A", settings.torque_a_nm), ("B", settings.torque_b_nm)):
+            for variable, value in zip(self.torque_vars[name], torques, strict=True):
+                variable.set(repr(value))
+        self.equal_total.set(settings.equal_total_required)
+        for key in ("wind_world_x_mps", "wind_world_y_mps", "air_density_kgpm3", "drag_area_m2"):
+            self.environment_vars[key].set(repr(getattr(env, key)))
+        self.environment_vars["base_friction_multiplier"].set(repr(env.road.base_friction_multiplier))
+        self.patch_enabled.set(bool(env.road.patches))
+        if env.road.patches:
+            patch, = env.road.patches
+            for key in ("x_min_m", "x_max_m", "y_min_m", "y_max_m"):
+                self.environment_vars[key].set(repr(getattr(patch, key)))
+            self.environment_vars["patch_friction_multiplier"].set(repr(patch.friction_multiplier))
+        if self._read_settings() != settings:
+            raise ValueError("This setup cannot be copied exactly.")
+        self.source_run_id = run_id
+        self.window.title(f"LapSim · Four-wheel lab · Copy of {run_id[:12]}")
+        self.status.set(
+            f"Unsaved copy of {run_id[:12]} · Edit inputs or compare as is. "
+            "Compare saves a new result."
+        )
+        self.window.lift()
+
+    def _new_from_history(self, draft: tuple[str, ManeuverSettings]) -> bool:
+        if self._closed or self._close_requested or self._comparison is not None:
+            return False
+        return self.open_draft is not None and self.open_draft(draft)
+
     def _open_history(self) -> None:
         if self._closed or self._close_requested or self._comparison is not None:
             return
         if self._history is None or not self._history.window.winfo_exists():
             from .lab_history import LabHistory
 
-            self._history = LabHistory(self.window, self._verify_history)
+            self._history = LabHistory(
+                self.window, self._verify_history,
+                self._new_from_history if self.open_draft is not None else None,
+            )
         if not self._history.choosing:
             self._history.present()
 
@@ -805,7 +852,7 @@ class DynamicsLab:
         except ValueError as error:
             messagebox.showerror("Check dynamics inputs", str(error), parent=self.window)
             return
-        self._launch_job(_ComparisonJob(settings, self.status.get()))
+        self._launch_job(_ComparisonJob(settings, self.status.get(), self.source_run_id))
 
     def _launch_job(self, job: _ComparisonJob | _HistoryJob) -> None:
         # Root and lab shutdown both wait on this owner until Thread.run exits.
@@ -832,10 +879,10 @@ class DynamicsLab:
         # Existing direct-call API. Managed jobs never consume this queue.
         if getattr(self, "_comparison", None) is not None:
             raise RuntimeError("Comparison already in progress")
-        self.result_queue.put(self._compare_and_save(settings))
+        self.result_queue.put(self._compare_and_save(settings, self.source_run_id))
 
     @staticmethod
-    def _compare_and_save(settings: ManeuverSettings):
+    def _compare_and_save(settings: ManeuverSettings, source_run_id: str | None = None):
         try:
             runs = run_maneuver_pair(settings)
             record = capture_dynamics_comparison(
@@ -848,8 +895,16 @@ class DynamicsLab:
                 run_a=runs[0],
                 run_b=runs[1],
                 equal_total_required=settings.equal_total_required,
+                source_run_id=source_run_id,
             )
-            record.save(default_dynamics_run_directory() / f"{record.run_id}.json")
+            path = default_dynamics_run_directory() / f"{record.run_id}.json"
+            if source_run_id is None:
+                record.save(path)
+            else:
+                # The desktop publisher verifies staged bytes and refuses an
+                # occupied name, even if a file appeared after verification.
+                from lapsim.desktop import _publish_lap_report
+                _publish_lap_report(path, record.to_dict())
             return settings, runs, record.run_id, None
         except Exception as error:
             return None, None, None, error

@@ -11,7 +11,10 @@ car followed that path or cleared cones.
 
 For a quick four-wheel comparison, open **Four-wheel lab** and choose
 **Compare A and B** below the scrollable settings. Check the saved ID,
-then open **Open saved A/B… → Latest → Verify and plot** to revisit it.
+then choose **Open saved A/B… → Latest → Verify and plot** to revisit it.
+Use **New comparison** to try different settings in a separate window.
+Change just the mass, for example, and choose **Compare A and B** there.
+The original file and edits in the first window stay intact.
 The lab needs 984 × 666 pixels inside the window frame. The saved comparison
 needs 920 × 640. See [wheel forces and grip](simulator_desktop.md#four-wheel-lab)
 for the controls and units.

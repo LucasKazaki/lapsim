@@ -734,3 +734,69 @@ def test_recent_picker_excludes_ineligible_names_and_aliases(local_lab):
     assert _recent_runs(path.parent) == [(original[1], path.stem)]
     assert verify(path.stem)[1]["run_id"] == path.stem
     assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+def test_new_comparison_preserves_source_and_assigns_fresh_ids(local_lab, monkeypatch):
+    from lapsim.experiments import dynamics_record
+    from lapsim.ui import dynamics_lab
+    from uuid import UUID
+
+    verify, source, path = local_lab
+    parent = path.stem
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    assert "derived_from" not in source
+    assert capture_dynamics_comparison(**_example()).run_id == parent
+    monkeypatch.setattr(dynamics_lab, "default_dynamics_run_directory", lambda: path.parent)
+    settings = dynamics_lab.ManeuverSettings(
+        _example()["config"], 5.0, 0.0, 0.02, 0.01,
+        (0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0),
+    )
+    children = []
+    for _ in range(2):
+        _, _, rid, error = dynamics_lab.DynamicsLab._compare_and_save(settings, parent)
+        assert error is None and rid and rid != parent
+        report, data = verify(rid)
+        assert f"Settings copied from: {parent}" in report
+        assert data == DynamicsComparisonRecord.load(path.with_name(rid + ".json")).to_dict()
+        link = data.pop("derived_from")
+        assert link["run_id"] == parent and UUID(link["comparison_id"]).version == 4
+        children.append((data.pop("run_id"), link["comparison_id"], data))
+    first, second = children
+    assert first[0] != second[0] and first[1] != second[1] and first[2] == second[2]
+
+    # Simulate an occupied destination by fixing the nonce. No rewrite even
+    # when the existing file has the expected content.
+    occupied = path.with_name(first[0] + ".json")
+    signature = occupied.read_bytes(), occupied.stat().st_mtime_ns, occupied.stat().st_ino
+    monkeypatch.setattr(dynamics_record, "uuid4", lambda: UUID(first[1]))
+    *_, rid, error = dynamics_lab.DynamicsLab._compare_and_save(settings, parent)
+    assert rid is None and isinstance(error, FileExistsError)
+    assert signature == (occupied.read_bytes(), occupied.stat().st_mtime_ns, occupied.stat().st_ino)
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+    assert len(list(path.parent.iterdir())) == 3
+
+
+@pytest.mark.parametrize("lineage", [
+    None, {}, {"run_id": "a" * 64, "comparison_id": "0" * 32},
+    {"run_id": "A" * 64, "comparison_id": "a" * 12 + "40008000" + "f" * 12},
+    {"run_id": "a" * 64, "comparison_id": "a" * 12 + "40008000" + "f" * 12, "path": "extra"},
+])
+def test_derived_comparison_rejects_resealed_invalid_lineage(local_lab, lineage):
+    verify, source, path = local_lab
+    source["derived_from"] = lineage
+    rid = _save_modified(path, source)
+    with pytest.raises(ValueError, match="lineage"):
+        DynamicsComparisonRecord.load(path.with_name(rid + ".json"))
+    with pytest.raises(ValueError):
+        verify(rid)
+
+
+def test_duplicate_lineage_keys_cannot_disagree_between_readers(local_lab):
+    verify, _, path = local_lab
+    record = capture_dynamics_comparison(**_example(), source_run_id=path.stem)
+    target = record.save(path.with_name(record.run_id + ".json"))
+    raw = target.read_text(encoding="utf-8")
+    target.write_text(raw.replace('"derived_from":', '"derived_from": {}, "derived_from":'), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        DynamicsComparisonRecord.load(target)
+    with pytest.raises(ValueError):
+        verify(record.run_id)

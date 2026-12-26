@@ -1315,6 +1315,7 @@ def _navigation(root, view, path, verify):
 def _history_layout(view, name, run_id=None):
     """Measure the active saved page, including tab and cursor controls, in its own Toplevel."""
     row: dict = _lab_window(view.window, name)
+    _fitted(view.draft_button, (name, "New comparison"))
     buttons = ("latest", "recent", "browse", "verify", "copy")
     row["buttons"] = {key: _fitted(getattr(view, key + "_button"), (name, key)) for key in buttons}
     row["entry"] = _fitted(view.entry, (name, "ID"))
@@ -1355,6 +1356,101 @@ def _history_layout(view, name, run_id=None):
     return row
 
 
+def _draft_hash(value):
+    body = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(body.encode()).hexdigest()
+
+
+def _draft_job(root, owner, button, errors):
+    """Wait for both the result and the actual worker exit on the ordinary Tk poll chain."""
+    assert owner._comparison is None and button.cget("state") == "normal"
+    _fitted(button, "draft " + button.cget("text"))
+    button.invoke()
+    job = owner._comparison
+    assert job is not None and job.worker is not None and button.cget("state") == "disabled"
+    until = time.monotonic() + 20
+    while owner._comparison is not None and not errors and time.monotonic() < until:
+        root.update()
+        time.sleep(0.01)
+    root.update()
+    assert not errors and owner._comparison is None and not job.worker.is_alive(), errors
+    assert button.cget("state") == "normal"
+    return job
+
+
+def _save_draft(root, draft, errors, source, snapshot, before):
+    """Reproduce the verified comparison, then edit only mass in this second lab."""
+    import re
+    import tkinter as tk
+    from dataclasses import asdict, replace
+
+    data = json.loads(before[source.stem][0])
+    inputs = data["inputs"]
+    initial = draft._read_settings()
+    assert draft.source_run_id == source.stem and draft.settings is draft.runs is None
+    assert _draft_hash(asdict(initial.config)) == _draft_hash(inputs["vehicle_config"])
+    assert _draft_hash(asdict(initial.environment)) == _draft_hash(inputs["environment"])
+    assert initial.equal_total_required is inputs["equal_total_required"]
+    assert initial.initial_speed_mps == inputs["initial_state"]["u_mps"]
+    assert initial.output_step_s == inputs["output_step_s"] and initial.step_count == 20
+    for side in "AB":
+        commands = [asdict(initial.controls(side))] * initial.step_count
+        assert _draft_hash(commands) == _draft_hash(inputs["controls"][side])
+    assert _lab_sidebar(draft)["inputs"] == 35
+    records = []
+    workers = []
+    baseline = before
+    for mass in (320, 321):
+        if mass == 321:
+            field, = (w for w in _descendants(draft.settings_canvas) if isinstance(w, tk.Entry)
+                      and str(w.cget("textvariable")) == str(draft.config_vars["mass_kg"]))
+            bar = draft.settings_scrollbar
+            bar.tk.call(bar.cget("command"), "moveto", 1)
+            root.update_idletasks()
+            _fitted(field, "editable draft mass")
+            _edit(field, "321")
+            assert "Inputs changed" in draft.view_note.get()
+        settings = draft._read_settings()
+        assert settings == replace(initial, config=replace(initial.config, mass_kg=float(mass)))
+        assert snapshot() == baseline
+        job = _draft_job(root, draft, draft.run_button, errors)
+        workers.append(job.worker)
+        assert job.result[3] is None and draft.settings is job.settings and job.settings == settings
+        assert draft.runs is not None and not draft.view_note.get()
+        rid = job.result[2]
+        assert re.fullmatch("[0-9a-f]{64}", rid) and rid not in baseline and rid[:12] in draft.status.get()
+        output = source.with_name(rid + ".json")
+        assert output.is_file() and not output.is_symlink()
+        raw = output.read_bytes()
+        baseline = baseline | {rid: (raw, output.stat().st_mtime_ns)}
+        assert snapshot() == baseline
+        result = json.loads(raw)
+        assert result.pop("run_id") == rid == _draft_hash(result)
+        origin = result["derived_from"]
+        assert set(origin) == {"run_id", "comparison_id"} and origin["run_id"] == source.stem
+        assert re.fullmatch("[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", origin["comparison_id"])
+        expected = inputs | {"vehicle_config": inputs["vehicle_config"] | {"mass_kg": float(mass)}}
+        assert _draft_hash(result["inputs"]) == _draft_hash(expected)
+        assert result["validity"] == data["validity"]
+        for side in "AB":
+            run, prior = result["runs"][side], data["runs"][side]
+            assert len(run["states"]) == 21 and len(run["evaluations"]) == 20
+            assert run["times_s"] == prior["times_s"] == [i * 0.01 for i in range(21)]
+            if mass == 320:
+                assert _draft_hash(run) == _draft_hash(prior)
+            else:
+                assert run["states"][-1] != prior["states"][-1]
+        records.append({
+            "run_id": rid, "sha256": sha256(raw).hexdigest(), "comparison_id": origin["comparison_id"],
+            "mass_kg": mass, "inputs_sha256": _draft_hash(result["inputs"]),
+            "runs_sha256": _draft_hash(result["runs"]), "states_per_car": 21, "intervals_per_car": 20,
+        })
+    assert len(set(workers)) == 2 and records[0]["comparison_id"] != records[1]["comparison_id"]
+    draft.window.tk.call(draft.window.protocol("WM_DELETE_WINDOW"))
+    assert draft._closed and not draft.window.winfo_exists() and snapshot() == baseline
+    return records
+
+
 def _lab_history(root, app, errors, journey_id, journey_sha):
     """Reopen the actual records in the new desktop without touching current settings."""
     import tkinter as tk
@@ -1375,6 +1471,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     entry, = (w for w in lab._walk_widgets(lab.window) if isinstance(w, tk.Entry)
               and str(w.cget("textvariable")) == str(lab.config_vars["mass_kg"]))
     _edit(entry, "325")
+    original = lab._read_settings()
     prior_status = lab.status.get()
     assert lab.history_button.winfo_viewable()
     lab.history_button.invoke()
@@ -1382,6 +1479,8 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     view = lab._history
     assert view is not None and view.window.winfo_viewable() and view.verify_button.winfo_viewable()
     layout: dict = {"run_id": a.stem, "opening": _history_layout(view, "history opening")}
+    assert view.draft_button.cget("text") == "New comparison"
+    assert view.draft_button.cget("state") == "disabled"
     view.latest_button.invoke()
     assert view.entry.get() == max((p.stat().st_mtime_ns, p.stem) for p in files)[1]
     assert lab._comparison is None
@@ -1483,6 +1582,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
             view.recent_button, view.entry, view.latest_button, view.browse_button,
             view.copy_button, view.verify_button,
         ))
+        assert view.draft_button.cget("state") == "disabled"
         view.recent_button.invoke()
         view.verify_button.invoke()
         assert view.picker is picker and lab._comparison is None
@@ -1570,6 +1670,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         workers.append(job.worker)
         assert lab.run_button.cget("state") == view.entry.cget("state") == "disabled"
         assert view.recent_button.cget("state") == "disabled"
+        assert view.draft_button.cget("state") == "disabled"
         view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
         assert view.window.winfo_exists()
         until = time.monotonic() + timeout
@@ -1602,6 +1703,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     previous = view.report.get("1.0", "end-1c")
     layout["grip"] = _history_layout(view, "grip", a.stem)
     traces = [canvas.coords(item) for item in canvas.find_all()]
+    compact_button = None
     for phase in _lab_resize(view.window, layout["grip"]):
         assert not errors and view.cursor is first_cursor and view.canvas is canvas, errors
         assert view.entry.get() == a.stem and view.report.get("1.0", "end-1c") == previous
@@ -1610,13 +1712,44 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         assert first_cursor.grip is grip and grip.details.get("1.0", "end-1c") == grip_text
         assert _grip_frame(view, saved_a, 14) == first["grip_map"][3]
         layout[phase] = _history_layout(view, phase, a.stem)
+        if phase == "resized":
+            assert view.draft_button.cget("state") == "normal"
+            compact_button = _fitted(view.draft_button, "compact New comparison")
+    assert compact_button is not None
     assert layout["resized"]["tabs"] != layout["restored"]["tabs"]
+
+    # Closing a newly opened, unsaved setup must leave the verified page usable.
+    def new_lab():
+        assert view.entry.get() == a.stem and view.draft_button.cget("state") == "normal"
+        view.draft_button.invoke()
+        root.update()
+        assert not errors, errors
+        child = app._dynamics_labs[-1]
+        assert tuple(item for item in app._dynamics_labs if not item._closed) == (lab, child)
+        assert child is not lab and child.window.master is root and child.source_run_id == a.stem
+        _lab_window(child.window, "unsaved draft")
+        _fitted(child.status_label, "draft source")
+        assert child.status_label.cget("text").startswith("Unsaved copy of " + a.stem[:12])
+        assert child._comparison is child.settings is child.runs is None
+        assert child._read_settings().config.mass_kg == 320 and child.patch_enabled.get()
+        assert lab._read_settings() == original and entry.get() == "325" and snapshot() == before
+        return child
+
+    draft_button = _fitted(view.draft_button, "verified New comparison")
+    cancelled = new_lab()
+    cancelled.window.tk.call(cancelled.window.protocol("WM_DELETE_WINDOW"))
+    root.update()
+    assert cancelled._closed and not cancelled.window.winfo_exists() and snapshot() == before
+    draft = new_lab()
+    copied = draft._read_settings()
+    assert view.cursor is first_cursor and _grip_frame(view, saved_a, 14) == first["grip_map"][3]
     removed = sha256(b"temporary missing selection").hexdigest()
     discarded = directory / (removed + ".json")
     with discarded.open("xb") as output:
         output.write(b"{}")
     choose_recent(removed, "removed")
     assert first_cursor.scale.get() == 14 and snapshot() == before
+    refusals = 0
     for rid, expected in ((damaged, "missing or damaged"), (other, "Incompatible"),
                           (resealed, "numerical replay failed"),
                           (reversed_force, "numerical replay failed"),
@@ -1630,8 +1763,14 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
             choose_recent(rid)
         else:
             _edit(view.entry, rid)
+        assert view.draft_button.cget("state") == "disabled"
         verify()
         assert expected in view.status.get(), view.status.get()
+        assert view.draft_button.cget("state") == "disabled"
+        view.draft_button.invoke()
+        assert tuple(item for item in app._dynamics_labs if not item._closed) == (lab, draft)
+        assert lab._read_settings() == original and draft._read_settings() == copied
+        refusals += 1
         assert "Previous" in view.report_title.get() and view.canvas is canvas
         if rid == damaged:
             layout["damaged"] = _history_layout(view, "damaged", a.stem)
@@ -1675,6 +1814,17 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     assert lab._comparison is None and entry.get() == "325" and snapshot() == before
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
+    assert refusals == 7 and draft._read_settings() == copied
+    records = _save_draft(root, draft, errors, a, snapshot, before)
+    assert lab._read_settings() == original and original.config.mass_kg == 325 and entry.get() == "325"
+    assert lab.settings is lab.runs is lab._comparison is None and lab.status.get() == prior_status
+    print("DRAFT_SAVES=" + json.dumps({
+        "source_id": a.stem, "source_sha256": first["sha256"],
+        "source_inputs_sha256": _draft_hash(saved_a["inputs"]), "source_runs_sha256": _draft_hash(saved_a["runs"]),
+        "original_mass_kg": 325, "settings": 35, "cancelled_without_save": True, "refusals": refusals,
+        "source_preserved": True, "draft_button": draft_button, "compact_draft_button": compact_button,
+        "workers_drained": 2, "records": records,
+    }))
     lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
     assert lab._closed and not lab.window.winfo_exists()
     print("LAB_LAYOUT_HISTORY=" + json.dumps(dict(layout, closed=True)))
@@ -1692,6 +1842,76 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         file_picker=hosted_x11, clipboard=clipboard in ("x11-tk", "windows-tk"),
         clipboard_result=clipboard,
     )))
+
+
+def _draft_reopen(root, source_id, source_sha, match_id, match_sha, edit_id, edit_sha):
+    """An independent desktop must verify the exact two derived files and show their source."""
+    import re
+    import tkinter as tk
+
+    from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+    from lapsim.ui.app import LapSimDesktop
+
+    directory = default_dynamics_run_directory().resolve(strict=True)
+    assert directory.is_relative_to(Path.cwd().resolve(strict=True))
+    pins = {source_id: source_sha, match_id: match_sha, edit_id: edit_sha}
+    assert len(pins) == 3 and all(re.fullmatch("[0-9a-f]{64}", rid) for rid in pins)
+    paths = {rid: directory / f"{rid}.json" for rid in pins}
+    assert all(p.is_file() and not p.is_symlink() for p in paths.values())
+
+    def snapshot():
+        return {rid: (sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns) for rid, p in paths.items()}
+
+    prior = snapshot()
+    assert {rid: item[0] for rid, item in prior.items()} == pins
+    files = set(directory.iterdir())
+    errors = []
+
+    def failed(*exc):
+        errors.append("".join(traceback.format_exception(*exc)))
+        root.quit()
+
+    root.report_callback_exception = failed
+    app = LapSimDesktop(root)
+    root.update()
+    button, = (w for w in app._walk_widgets(root)
+               if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
+    button.invoke()
+    root.update()
+    lab, = app._dynamics_labs
+    lab.history_button.invoke()
+    root.update()
+    view = lab._history
+    assert view is not None and view.window.winfo_viewable()
+    _lab_window(view.window, "draft reopen")
+    workers, verified = [], []
+    for rid in (match_id, edit_id):
+        _edit(view.entry, rid)
+        assert view.draft_button.cget("state") == "disabled"
+        job = _draft_job(root, lab, view.verify_button, errors)
+        workers.append(job.worker)
+        info = _inspect_history(view, paths[rid])
+        assert info["run_id"] == rid and info["sha256"] == pins[rid]
+        assert view.cursor.tabs.index("current") == 0 and view.draft_button.cget("state") == "normal"
+        assert view.entry.get() == rid and view.report.winfo_viewable()
+        lineage = "Settings copied from: " + source_id
+        assert view.report.get("1.0", "end-1c").splitlines().count(lineage) == 1
+        start = view.report.search(lineage, "1.0", stopindex="end", exact=True)
+        assert start
+        view.report.see(start)
+        root.update_idletasks()
+        assert view.report.bbox(start) and view.report.bbox(f"{start}+{len(lineage)-1}c")
+        verified.append({"run_id": rid, "sha256": info["sha256"], "source_id": source_id,
+                         "report_sha256": info["report_sha256"]})
+        assert set(directory.iterdir()) == files and snapshot() == prior
+    assert len(set(workers)) == 2 and all(not worker.is_alive() for worker in workers)
+    view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
+    assert not view.window.winfo_exists()
+    lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
+    root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    assert lab._closed and app._closed and not app._owned_after_ids and not errors, errors
+    assert set(directory.iterdir()) == files and snapshot() == prior
+    print("DRAFT_REOPEN=" + json.dumps({"verified": verified, "workers_drained": 2, "closed": True}))
 
 
 def _read_pairs():
@@ -2445,7 +2665,7 @@ def _run(directory: Path) -> None:
     def run(*args):
         role = "replay-retained-lap" if args[0] == "-m" else args[1].removeprefix("--")
         assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
-                        "compare-profile", "replay-retained-lap", "paired"}
+                        "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
         started = time.monotonic()
         if verify_job:
             # The Windows timeout terminates the supervisor with its child.
@@ -2639,6 +2859,18 @@ def _run(directory: Path) -> None:
     paired = payload(reopened, "PAIRED=")
     assert paired["run_ids"] == ids and paired["workers_drained"] == 4
     print("PAIRED=" + json.dumps(paired))
+    draft = payload(reopened, "DRAFT_SAVES=")
+    assert [draft["source_id"], draft["source_sha256"]] == saved["320"]
+    match, edit = draft["records"]
+    assert match["inputs_sha256"] == draft["source_inputs_sha256"] != edit["inputs_sha256"]
+    assert match["runs_sha256"] == draft["source_runs_sha256"] != edit["runs_sha256"]
+    reopened_drafts = run(script, "--draft-reopen", *saved["320"], match["run_id"], match["sha256"],
+                          edit["run_id"], edit["sha256"])
+    draft["reopen"] = payload(reopened_drafts, "DRAFT_REOPEN=")
+    for given, result in zip(draft["records"], draft["reopen"]["verified"], strict=True):
+        assert given["run_id"] == result["run_id"] and given["sha256"] == result["sha256"]
+        assert result["source_id"] == draft["source_id"]
+    print("LAB_DRAFT=" + json.dumps(draft, separators=(",", ":")))
     print(next(line for line in output.splitlines() if line.startswith("PASS desktop switch:")))
 
 
@@ -2678,6 +2910,9 @@ if __name__ == "__main__":
     elif len(sys.argv) == 7 and sys.argv[1] == "--paired":
         import tkinter as tk
         _reopen_comparison(tk.Tk(), *sys.argv[2:])
+    elif len(sys.argv) == 8 and sys.argv[1] == "--draft-reopen":
+        import tkinter as tk
+        _draft_reopen(tk.Tk(), *sys.argv[2:])
     elif len(sys.argv) == 1:
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp))

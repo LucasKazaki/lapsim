@@ -62,6 +62,7 @@ from .simulation import (
 
 if TYPE_CHECKING:
     from .comparison_view import ComparisonView
+    from .dynamics_lab import ManeuverSettings
 
 
 FONT = ("Segoe UI", 10)
@@ -4143,14 +4144,27 @@ class LapSimDesktop:
         BasicDynamicsLab(self.root)
 
     def _open_dynamics_lab(self) -> None:
+        self._new_lab()
+
+    def _new_lab(self, draft: tuple[str, ManeuverSettings] | None = None) -> bool:
         if self._launch_or_close_blocked():
-            return
+            return False
         from .dynamics_lab import DynamicsLab
 
         self._opening_lab = True
         try:
+            # A copied setup is a sibling, never a child of the history
+            # window. Both labs keep their own worker and root-close ticket.
             lab = DynamicsLab(self.root, dark=self.is_dark.get())
             self._dynamics_labs += (lab,)
+            lab.open_draft = self._new_lab
+            if draft is not None:
+                try:
+                    lab.populate_draft(*draft)
+                except Exception:
+                    lab.close()
+                    raise
+            return True
         finally:
             self._opening_lab = False
 

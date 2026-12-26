@@ -12,10 +12,15 @@ import re
 import stat
 import tkinter as tk
 from tkinter import filedialog, font, ttk
+from typing import TYPE_CHECKING
 
 from lapsim.experiments.dynamics_record import default_dynamics_run_directory
 from .lab_cursor import cursor_text
 from .lab_grip_view import GripMap
+
+
+if TYPE_CHECKING:
+    from .dynamics_lab import ManeuverSettings
 
 
 _ID = re.compile(r"[0-9a-f]{64}")
@@ -319,8 +324,13 @@ class _Cursor:
 class LabHistory:
     """The lab owns the worker. Choosing a filename only fills in the run ID."""
 
-    def __init__(self, parent: tk.Toplevel, submit: Callable[[str], None]) -> None:
+    def __init__(
+        self, parent: tk.Toplevel, submit: Callable[[str], None],
+        open_draft: Callable[[tuple[str, ManeuverSettings]], bool] | None = None,
+    ) -> None:
         self._submit = submit
+        self._open_draft = open_draft
+        self._draft: tuple[str, ManeuverSettings] | None = None
         self._busy = False
         self.choosing = False
         self.picker: _RecentPicker | None = None
@@ -364,15 +374,22 @@ class LabHistory:
         )
         self.status_label.pack(side="left", fill="x", expand=True)
         self.report_title = tk.StringVar(self.window, "Four-wheel comparison")
-        self.title_label = tk.Label(
-            panel, textvariable=self.report_title, anchor="w", font="TkHeadingFont",
+        heading = tk.Frame(panel)
+        heading.grid(row=2, rowspan=2, column=0, columnspan=3, sticky="ew", pady=(0, 3))
+        self.draft_button = tk.Button(
+            heading, text="New comparison", state="disabled", command=self._new_comparison,
         )
-        self.title_label.grid(row=2, column=0, columnspan=3, sticky="ew")
+        if open_draft is not None:
+            self.draft_button.pack(side="right", padx=(6, 0))
+        self.title_label = tk.Label(
+            heading, textvariable=self.report_title, anchor="w", font="TkHeadingFont",
+        )
+        self.title_label.pack(fill="x")
         self.legend_label = tk.Label(
-            panel, text="A · solid blue     B · dashed orange     Independent axis scales · synthetic model",
+            heading, text="A · solid blue     B · dashed orange     Independent axis scales · synthetic model",
             anchor="w",
         )
-        self.legend_label.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 3))
+        self.legend_label.pack(fill="x")
         self._holder = tk.Frame(panel)
         self._holder.grid(row=4, column=0, columnspan=3, sticky="nsew")
         self._holder.columnconfigure(0, weight=1)
@@ -418,8 +435,11 @@ class LabHistory:
         for widget in (self.entry, self.latest_button, self.recent_button, self.browse_button,
                        self.verify_button, self.copy_button):
             widget.configure(state=state)
+        self.draft_button.configure(state=state if self._draft else "disabled")
 
     def _previous(self, message: str) -> None:
+        self._draft = None
+        self.draft_button.configure(state="disabled")
         if self._shown:
             self.report_title.set(f"Previous verified comparison · {self._shown}")
         self.status.set(message)
@@ -554,6 +574,25 @@ class LabHistory:
             return None
         return run_id
 
+    def _new_comparison(self) -> None:
+        draft = self._draft
+        if draft is None or self._open_draft is None or self._id() != draft[0]:
+            return
+        # Keep one owner across nested Tk callbacks during window creation.
+        self.choosing = True
+        self._controls()
+        try:
+            opened = self._open_draft(draft)
+        except (ValueError, RuntimeError, tk.TclError):
+            opened = False
+        finally:
+            self.choosing = False
+            if self._live():
+                self._controls()
+        if self._live():
+            self.status.set("Copy opened in a new lab." if opened else
+                            "Cannot open a new lab right now. Try again.")
+
     def _verify(self) -> None:
         if run_id := self._id():
             self._submit(run_id)
@@ -609,4 +648,16 @@ class LabHistory:
         self.report_title.set(f"Verified comparison · {self._shown}")
         self.status.set("Four-wheel replay verified." if covered else
                         "Invalid road domain. Replay verified, ranking withheld.")
+        if self._open_draft is not None:
+            from .lab_draft import draft_settings
+
+            # Pin the immutable inputs from the exact successful render.
+            # Editing or rejecting an ID leaves the plots, never this action.
+            try:
+                self._draft = (run_id, draft_settings(data))
+            except ValueError:
+                self._draft = None
+                if covered:
+                    self.status.set("Verified · view only. Settings exceed the lab controls.")
+            self._controls()
         return True

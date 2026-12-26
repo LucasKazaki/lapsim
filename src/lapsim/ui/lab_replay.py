@@ -217,6 +217,8 @@ def _report(data: dict, digest: str, legacy: bool) -> str:
             f"X [{patch['x_min_m']:g}, {patch['x_max_m']:g}] m · "
             f"Y [{patch['y_min_m']:g}, {patch['y_max_m']:g}] m"
         )
+    if "derived_from" in data:
+        lines.append(f"Settings copied from: {data['derived_from']['run_id']}")
     if legacy:
         lines.append("Legacy v1 · common wheel radius and zero axle reactions implicit.")
     yaw = {}
