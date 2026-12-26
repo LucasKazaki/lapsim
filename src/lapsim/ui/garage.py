@@ -125,6 +125,27 @@ class ProfileStore:
     def _save(
         self, name: str, setup: VehicleSetup, *, expected: dict[str, SavedCarProfile] | None,
     ) -> SavedCarProfile:
+        profiles, clean_name = self._prepare_copy(name, setup, expected)
+        profile = SavedCarProfile(
+            f"user:{uuid4().hex}",
+            clean_name,
+            {key: float(getattr(setup, key)) for key in CAR_INPUT_KEYS},
+        )
+        if expected is not None and profile.profile_id in expected:
+            raise ValueError("Could not assign a new profile ID. Nothing was saved.")
+        profiles.append(profile)
+        self._write(profiles)
+        return profile
+
+    def validate_copy(
+        self, name: str, setup: VehicleSetup, expected: dict[str, SavedCarProfile],
+    ) -> None:
+        """Check a proposed copy without allocating an ID or writing the Garage."""
+        self._prepare_copy(name, setup, expected)
+
+    def _prepare_copy(
+        self, name: str, setup: VehicleSetup, expected: dict[str, SavedCarProfile] | None,
+    ) -> tuple[list[SavedCarProfile], str]:
         clean_name = _profile_name(name)
         if any(isinstance(getattr(setup, key), bool) for key in CAR_INPUT_KEYS):
             raise ValueError("Car profile inputs must be numbers")
@@ -142,16 +163,7 @@ class ProfileStore:
             )
         if any(profile.name.casefold() == clean_name.casefold() for profile in profiles):
             raise ValueError("A saved profile already has that name")
-        profile = SavedCarProfile(
-            f"user:{uuid4().hex}",
-            clean_name,
-            {key: float(getattr(setup, key)) for key in CAR_INPUT_KEYS},
-        )
-        if expected is not None and profile.profile_id in expected:
-            raise ValueError("Could not assign a new profile ID. Nothing was saved.")
-        profiles.append(profile)
-        self._write(profiles)
-        return profile
+        return profiles, clean_name
 
     def delete(self, profile_id: str) -> None:
         profiles = list(self.list_profiles())

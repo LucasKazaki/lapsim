@@ -1,13 +1,15 @@
-"""R337. Manual Tk ticks and worker phases, with no model, OS thread or file writes."""
+"""R337. Manual Tk ticks and worker phases, with temporary files for Garage and lab drafts."""
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from lapsim.ui import app as ui
 from lapsim.ui import dynamics_lab as full
+from lapsim.ui import lab_draft
+from test_r257_desktop_profile_precision import Var
 from test_r293_lap_worker_start import _desktop
 from test_r318_lap_close import _launch
 
@@ -842,3 +844,242 @@ def test_failed_deferred_lab_close_restores_compare_and_history(monkeypatch):
     lab.history_button.configure.assert_called_once_with(state="normal")
     lab.tick()
     assert len(b.workers) == len(b.saves) == 1
+
+
+def _garage(c, monkeypatch, tmp_path):
+    """Exercise actual Garage and draft persistence with scripted dialog answers."""
+    d = c.d
+    monkeypatch.setattr(lab_draft, "default_draft_directory", lambda: tmp_path / "drafts")
+    d.root.after_cancel.side_effect = c.timers.pop
+    d.profile_store = ui.ProfileStore(tmp_path / "profiles.json")
+    d.builtin_profiles = {
+        "prius_2026_le": NS(name="Prius", profile_id="prius_2026_le", available=True)
+    }
+    d.profile_menu, d.compare_a_menu, d.compare_b_menu = MagicMock(), MagicMock(), MagicMock()
+    d.profile_var = Var("Built-in: Prius")
+    d._set_profile_menus(())
+    d.inputs = {key: Var(value) for key, value in ui._editable_car_text(ui.VehicleSetup()).items()}
+    d._car_baseline = d._car_text()
+    d.inputs["peak_power_kw"].set("144.665775168123")
+    d._confirm_profile_switch = Mock(return_value=("save", "Edited"))
+    return d
+
+
+def _still_open(c, lab):
+    d = c.d
+    assert d._root_close is None and not d._closed and not d._switching_profile
+    assert not d.run_in_progress and len(c.timers) == 1
+    assert not lab._closed and not lab._root_review and not lab._close_requested
+    assert lab._approved_draft is None
+    lab.run_button.configure.assert_called_with(state="normal")
+    d.root.destroy.assert_not_called()
+
+
+@pytest.mark.parametrize("finish", [False, True], ids=["idle", "finish-and-save"])
+def test_root_lab_veto_defers_garage_copy_until_retry(monkeypatch, tmp_path, finish):
+    c = _launch(monkeypatch) if finish else _idle(monkeypatch)
+    d = _garage(c, monkeypatch, tmp_path)
+    lab = _labs(monkeypatch, d).open(busy=False)
+    fields = _with_edits(lab)
+    raw = d._car_text()
+    d._request_close()
+    if finish:
+        c.worker.publish()
+        c.tick()
+        d._confirm_profile_switch.assert_not_called()
+        c.worker.live = False
+        c.tick()
+        assert d._displayed_save_receipt is c.receipt
+    _still_open(c, lab)
+    d._confirm_profile_switch.assert_called_once_with(None, d.profile_var.get(), raw)
+    lab._ask_draft.assert_called_once()
+    assert d._car_text() == raw != d._car_baseline and lab._draft_fields() == fields
+    assert not d.profile_store.path.exists() and not lab_draft.list_drafts()
+    lab._ask_draft.return_value = "save"
+    d._request_close()
+    d._request_close()
+    assert d._closed and lab._closed and not c.timers
+    d.root.destroy.assert_called_once()
+    assert d._confirm_profile_switch.call_count == lab._ask_draft.call_count == 2
+    assert d._save_run_record.call_count == int(finish)
+    saved, = d.profile_store.list_profiles()
+    assert saved.name == "Edited" and saved.inputs == dict(zip(ui.CAR_INPUT_KEYS, map(float, raw)))
+    draft, = lab_draft.list_drafts()
+    assert lab_draft.load_draft(draft, fields) == (fields, None)
+
+
+def test_root_garage_cancel_then_discard_after_lap_stop(monkeypatch, tmp_path):
+    c = _launch(monkeypatch)
+    d = _garage(c, monkeypatch, tmp_path)
+    d.inputs["mass_kg"].set("1e-")
+    d._confirm_profile_switch.return_value = None
+    d._stop_lap()
+    d._request_close()
+    d._confirm_profile_switch.assert_not_called()
+    c.worker.publish()
+    c.worker.live = False
+    c.tick()
+    assert d._lap_job is None and not d.run_in_progress and not d._closed
+    d._request_close()
+    d._confirm_profile_switch.assert_called_once_with(None, d.profile_var.get(), d._car_text())
+    assert d.inputs["mass_kg"].get() == "1e-" and not d._closed and len(c.timers) == 1
+    d._confirm_profile_switch.return_value = ("discard", "")
+    d._request_close()
+    assert d._closed and not c.timers and d._confirm_profile_switch.call_count == 2
+    d._save_run_record.assert_not_called()
+    ui.messagebox.askyesno.assert_not_called()
+    assert not d.profile_store.path.exists()
+
+
+@pytest.mark.parametrize("late", ["car", "lab"])
+def test_root_rechecks_both_forms_after_nested_prompt(monkeypatch, tmp_path, late):
+    c = _idle(monkeypatch)
+    d = _garage(c, monkeypatch, tmp_path)
+    b = _labs(monkeypatch, d)
+    lab = b.open(busy=False)
+    fields = _with_edits(lab)
+
+    def changed():
+        _repeat(d, b)
+        lab._start_run()
+        if late == "car":
+            d.inputs["mass_kg"].set("1550.500")
+        else:
+            fields["config.mass_kg"] = "1e-"
+        return "save"
+
+    lab._ask_draft.side_effect = changed
+    d._request_close()
+    _still_open(c, lab)
+    assert not b.workers and not d.profile_store.path.exists() and not lab_draft.list_drafts()
+    assert d._confirm_profile_switch.call_count == lab._ask_draft.call_count == 1
+    if late == "car":
+        assert d.inputs["mass_kg"].get() == "1550.500"
+    else:
+        assert lab._draft_fields()["config.mass_kg"] == "1e-"
+
+
+@pytest.mark.parametrize("failure", ["profile-preflight", "lab-write", "profile-write"])
+def test_root_save_failure_keeps_both_forms_without_duplicate_files(monkeypatch, tmp_path, failure):
+    c = _idle(monkeypatch)
+    d = _garage(c, monkeypatch, tmp_path)
+    lab = _labs(monkeypatch, d).open(busy=False)
+    fields = _with_edits(lab, "save")
+    raw = d._car_text()
+    with monkeypatch.context() as fault:
+        if failure == "profile-preflight":
+            d.profile_store.path.write_bytes(b"broken")
+        elif failure == "lab-write":
+            fault.setattr(lab_draft, "save_draft", Mock(side_effect=OSError("Lab disk full")))
+        else:
+            fault.setattr(d.profile_store, "_write", Mock(side_effect=OSError("Garage disk full")))
+        d._request_close()
+    _still_open(c, lab)
+    assert d._car_text() == raw != d._car_baseline and lab._draft_fields() == fields
+    if failure == "profile-preflight":
+        assert d.profile_store.path.read_bytes() == b"broken"
+        d.profile_store.path.rename(tmp_path / "damaged-backup.json")
+    else:
+        assert not d.profile_store.path.exists()
+    prior = lab_draft.list_drafts()
+    assert len(prior) == int(failure == "profile-write")
+    d._request_close()
+    assert d._closed and lab._closed and not c.timers
+    saved, = d.profile_store.list_profiles()
+    assert saved.name == "Edited" and saved.inputs["peak_power_kw"] == 144.665775168123
+    draft, = lab_draft.list_drafts()
+    assert lab_draft.load_draft(draft, fields) == (fields, None)
+    if prior:
+        assert prior == [draft] and lab._ask_draft.call_count == 1
+
+
+def _failed_teardown_with_copy(monkeypatch, tmp_path):
+    c = _idle(monkeypatch)
+    d = _garage(c, monkeypatch, tmp_path)
+    lab = _labs(monkeypatch, d).open(busy=False)
+    fields = _with_edits(lab, "discard")
+    with monkeypatch.context() as fault:
+        fault.setattr(lab.window.destroy, "side_effect", ui.tk.TclError("close failed"))
+        d._request_close()
+    assert d._failed_lab_closes() == (lab,) and not d._closed
+    return c, lab, fields
+
+
+@pytest.mark.parametrize("cancel_retry", [False, True], ids=["same-edits", "edit-after-cancel"])
+def test_root_copy_consent_only_survives_same_teardown_retry(monkeypatch, tmp_path, cancel_retry):
+    c, lab, fields = _failed_teardown_with_copy(monkeypatch, tmp_path)
+    d = c.d
+    saved, = d.profile_store.list_profiles()
+    stamp = d.profile_store.path.stat().st_mtime_ns
+    if cancel_retry:
+        fields["config.mass_kg"] = "390"
+        lab._ask_draft.return_value = "cancel"
+    d._request_close()
+    c.tick()
+    d._confirm_profile_switch.assert_called_once()
+    assert d.profile_store.list_profiles() == (saved,)
+    assert d.profile_store.path.stat().st_mtime_ns == stamp
+    if not cancel_retry:
+        assert d._closed and lab._closed and not c.timers
+        return
+
+    _still_open(c, lab)
+    # A new edit may have the same text as one saved during an abandoned close.
+    d.vehicle_label_var, d.input_help_var = Var(), Var()
+    d.car_entries = {key: Mock() for key in ui.CAR_INPUT_KEYS}
+    d._finish_profile_switch(saved.profile_id, d.profile_var.get(), d._car_text())
+    ui.messagebox.askyesno.return_value = True
+    d._delete_profile()
+    assert not d.saved_profiles and not d.profile_store.list_profiles()
+    d.inputs["peak_power_kw"].set("144.665775168123")
+    assert d._car_text() != d._car_baseline
+    d._confirm_profile_switch.reset_mock()
+    d._confirm_profile_switch.return_value = None
+    lab._ask_draft.return_value = "discard"
+    d._request_close()
+    d._confirm_profile_switch.assert_called_once_with(None, d.profile_var.get(), d._car_text())
+    _still_open(c, lab)
+    assert not d.profile_store.list_profiles()
+
+
+def test_root_missing_copy_during_retry_prompt_vetoes_before_lab_write(monkeypatch, tmp_path):
+    c, lab, fields = _failed_teardown_with_copy(monkeypatch, tmp_path)
+    d = c.d
+    raw = d._car_text()
+    fields["config.mass_kg"] = "325.123"
+    prior = d.profile_store.path.read_bytes()
+    moved = tmp_path / "moved.json"
+
+    def move_during_prompt():
+        d.profile_store.path.rename(moved)
+        return "save"
+
+    lab._ask_draft.side_effect = move_during_prompt
+    d._request_close()
+    c.tick()
+    _still_open(c, lab)
+    d._confirm_profile_switch.assert_called_once()
+    assert moved.read_bytes() == prior and not d.profile_store.path.exists()
+    assert not lab_draft.list_drafts() and lab._draft_fields() == fields
+    assert d._car_text() == raw != d._car_baseline
+    assert "Saved copy changed" in d.status_text.set.call_args.args[0]
+    d._confirm_profile_switch.return_value = None
+    d._request_close()
+    assert d._confirm_profile_switch.call_count == 2
+    _still_open(c, lab)
+
+
+def test_root_rechecks_missing_copy_when_failed_lab_closes_locally(monkeypatch, tmp_path):
+    c, lab, _ = _failed_teardown_with_copy(monkeypatch, tmp_path)
+    d = c.d
+    raw = d._car_text()
+    d.profile_store.path.rename(tmp_path / "moved.json")
+    lab.close()
+    assert lab._closed
+    c.tick()
+    assert not d._closed and d._root_close is None and len(c.timers) == 1
+    assert d._car_text() == raw != d._car_baseline
+    assert "Saved copy changed" in d.status_text.set.call_args.args[0]
+    d._confirm_profile_switch.return_value = None
+    d._request_close()
+    assert d._confirm_profile_switch.call_count == 2 and not d._closed

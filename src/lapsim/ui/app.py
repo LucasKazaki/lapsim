@@ -528,6 +528,8 @@ class LapSimDesktop:
     _switching_profile = False
     profile_switch_dialog: tk.Toplevel | None = None
     _car_baseline: tuple[str, ...] | None = None
+    _reviewed_car: tuple[str, tuple[str, ...]] | None = None
+    _saved_exit_copy: tuple[tuple[str, tuple[str, ...]], SavedCarProfile] | None = None
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -779,6 +781,71 @@ class LapSimDesktop:
             and lab._comparison is None and lab._poll_id is not None
         )
 
+    def _garage_snapshot(self) -> tuple[str, tuple[str, ...]] | None:
+        if self._car_baseline is None:
+            return None
+        return self.profile_var.get(), self._car_text()
+
+    def _validate_exit_copy(self, name: str) -> None:
+        if self._profile_store_blocked:
+            raise ValueError("Saved profiles unavailable. Repair the file and restart.")
+        self.profile_store.validate_copy(name, self._read_vehicle_setup(), self.saved_profiles)
+
+    def _verify_exit_copy(self) -> None:
+        if self._saved_exit_copy is not None:
+            if self._saved_exit_copy[1] not in self.profile_store.list_profiles():
+                raise ValueError("Saved copy changed. Close again to review your Garage edits.")
+
+    def _review_exit_edits(self, labs: tuple[Any, ...]) -> bool:
+        """Collect decisions first. A veto in any window must leave every draft alone."""
+        car = self._garage_snapshot()
+        copy_name = None
+        if car is not None and car[1] != self._car_baseline:
+            if self._saved_exit_copy is None or self._saved_exit_copy[0] != car:
+                self._saved_exit_copy = None
+                choice = self._confirm_profile_switch(None, *car)
+                if choice is None or self._garage_snapshot() != car:
+                    return False
+                if choice[0] == "save":
+                    copy_name = choice[1]
+        plans = []
+        for lab in labs:
+            plan = lab._plan_close_edits()
+            if plan is None:
+                return False
+            plans.append((lab, plan))
+
+        # Each modal runs a nested Tk event loop. Check all snapshots again
+        # before writing even the first file or approving a discard.
+        if self._closed or self._garage_snapshot() != car or any(
+            lab._closed or lab._comparison is not None
+            or (lab._draft_baseline is not None and lab._draft_fields() != plan[0])
+            for lab, plan in plans
+        ):
+            return False
+        # A child can fail to close after a save. Only reuse an approval
+        # for that exact copy, reloaded after the last nested dialog.
+        if self._saved_exit_copy is not None and self._saved_exit_copy[0] == car:
+            self._verify_exit_copy()
+        else:
+            self._saved_exit_copy = None
+        if copy_name is not None:
+            self._validate_exit_copy(copy_name)
+        for lab, plan in plans:
+            if not lab._commit_close_edits(*plan):
+                return False
+        if self._garage_snapshot() != car:
+            return False
+        if car is not None and copy_name is not None:
+            verified = save_profile_copy(
+                self.profile_store, self.saved_profiles, copy_name, self._read_vehicle_setup()
+            )
+            saved, = (p for p in verified if p.profile_id not in self.saved_profiles)
+            self._set_profile_menus(verified)
+            self._saved_exit_copy = car, saved
+        self._reviewed_car = car
+        return self._garage_snapshot() == car
+
     def _resolve_lab_edits(self) -> bool:
         """Collect consent for all current forms before destroying any lab."""
         labs = tuple(lab for lab in self._dynamics_labs if not lab._closed)
@@ -792,16 +859,16 @@ class LapSimDesktop:
             self.status_text.set("Waiting for four-wheel results before reviewing edits…")
             return False
         approved = False
+        self._switching_profile = True
+        notice = "Close cancelled. Your edits are still open."
         try:
-            approved = all(lab._resolve_edits() for lab in labs) and all(
-                not lab._closed and lab._comparison is None
-                and (lab._draft_baseline is None or lab._draft_fields() == lab._approved_draft)
-                for lab in labs
-            )
+            approved = self._review_exit_edits(labs)
             return approved
-        except (tk.TclError, OSError, ValueError):
+        except (tk.TclError, OSError, ValueError, KeyError) as error:
+            notice = f"LapSim stayed open. {error}"
             return False
         finally:
+            self._switching_profile = False
             self._checking_drafts = False
             for lab in labs:
                 lab._root_review = False
@@ -812,9 +879,10 @@ class LapSimDesktop:
                     if not lab._closed and lab._comparison is None:
                         lab._resume_controls()
             if not approved:
+                self._saved_exit_copy = None
                 self._lab_close_retry = ()
                 self._root_close = None
-                self.status_text.set("Close cancelled. Your four-wheel labs are still open.")
+                self.status_text.set(notice)
 
     def _advance_root_close(self) -> None:
         """Only the first request and an explicit retry may call a lab's close."""
@@ -824,7 +892,7 @@ class LapSimDesktop:
         if first or self._lab_close_retry:
             if any(lab._draft_prompting for lab in self._dynamics_labs):
                 return
-            self._checking_drafts = any(
+            self._checking_drafts = self._car_baseline is not None or any(
                 not lab._closed and lab._draft_baseline is not None
                 for lab in self._dynamics_labs
             )
@@ -869,6 +937,17 @@ class LapSimDesktop:
         finally:
             self._root_close = "waiting"
         if not self._closed:
+            try:
+                # A failed lab can close on its own between desktop polls.
+                # Do not inherit a stale save decision on that path either.
+                self._verify_exit_copy()
+                if self._garage_snapshot() != self._reviewed_car:
+                    raise ValueError("Garage edits changed. Close again to review them.")
+            except (OSError, ValueError, tk.TclError) as error:
+                self._saved_exit_copy = None
+                self._root_close = None
+                self.status_text.set(f"LapSim stayed open. {error}")
+                return
             self._root_close = "destroying"
             self._held_lap = None
             self.root.destroy()
@@ -2104,30 +2183,38 @@ class LapSimDesktop:
         if name is not None:
             self.status_text.set(PROFILE_COPY_NOTICE)
 
-    def _confirm_profile_switch(self, target: str, current: str, raw: tuple[str, ...]) -> None:
+    def _confirm_profile_switch(
+        self, target: str | None, current: str, raw: tuple[str, ...],
+    ) -> tuple[str, str] | None:
         dialog = self.profile_switch_dialog = tk.Toplevel(self.root)
         try:
-            self._show_profile_switch(dialog, target, current, raw)
+            return self._show_profile_switch(dialog, target, current, raw)
         finally:
             self.profile_switch_dialog = None
             if dialog.winfo_exists():
                 dialog.destroy()
 
     def _show_profile_switch(
-        self, dialog: tk.Toplevel, target: str, current: str, raw: tuple[str, ...],
-    ) -> None:
+        self, dialog: tk.Toplevel, target: str | None, current: str, raw: tuple[str, ...],
+    ) -> tuple[str, str] | None:
+        decision = None
+        closing = target is None
         dialog.withdraw()
         dialog.title("Unsaved vehicle edits")
         dialog.transient(self.root)
         panel = tk.Frame(dialog, padx=16, pady=14)
         panel.pack(fill="both", expand=True)
         tk.Label(
-            panel, text=f"Switch from {current} to {self.profile_id_to_display[target]}?",
+            panel, text=(
+                f"Keep edits to {current} before closing LapSim?" if target is None
+                else f"Switch from {current} to {self.profile_id_to_display[target]}?"
+            ),
             font=FONT_BOLD, wraplength=410, justify="left",
         ).pack(anchor="w")
         tk.Label(
             panel, text="Save all seven vehicle inputs under a new name, discard the edits, "
-            "or cancel to keep editing. The original profile stays unchanged.",
+            "or cancel to keep editing. The original profile stays unchanged."
+            + (" LapSim waits for all lab decisions before saving." if closing else ""),
             wraplength=410, justify="left",
         ).pack(anchor="w", pady=6)
         tk.Label(panel, text="New copy name").pack(anchor="w")
@@ -2140,12 +2227,18 @@ class LapSimDesktop:
         deciding = False
 
         def choose(action: str) -> None:
-            nonlocal deciding
+            nonlocal deciding, decision
             if deciding:
                 return
             deciding = True
             try:
-                if action != "cancel":
+                if target is None:
+                    if action in ("save", "discard"):
+                        name = entry.get() if action == "save" else ""
+                        if action == "save":
+                            self._validate_exit_copy(name)
+                        decision = action, name
+                elif action != "cancel":
                     self._finish_profile_switch(
                         target, current, raw, entry.get() if action == "save" else None
                     )
@@ -2173,6 +2266,7 @@ class LapSimDesktop:
         dialog.grab_set()
         self.profile_switch_buttons["cancel"].focus_set()
         dialog.wait_window()
+        return decision
 
     def _select_profile(self, profile_id: str) -> None:
         self._apply_profile(profile_id, *self._profile_fields(profile_id))
@@ -2216,11 +2310,12 @@ class LapSimDesktop:
         for key, value in values.items():
             self.inputs[key].set(value)
             self.car_entries[key].configure(state="normal" if editable else "disabled")
+        self._saved_exit_copy = self._reviewed_car = None
         self._car_baseline = self._car_text() if editable else None
         self.status_text.set("Ready")
 
     def _save_profile(self) -> None:
-        if self._profile_store_blocked or self._switching_profile:
+        if self._profile_store_blocked or self._switching_profile or self._root_close is not None:
             return
         profile_id = self.profile_display_to_id.get(self.profile_var.get())
         if profile_id != "prius_2026_le" and profile_id not in self.saved_profiles:
@@ -2254,7 +2349,7 @@ class LapSimDesktop:
             self.status_text.set("Profile written but unavailable on reload. Check the profile file.")
 
     def _delete_profile(self) -> None:
-        if self._profile_store_blocked or self._switching_profile:
+        if self._profile_store_blocked or self._switching_profile or self._root_close is not None:
             return
         profile_id = self.profile_display_to_id.get(self.profile_var.get())
         if profile_id not in self.saved_profiles:
