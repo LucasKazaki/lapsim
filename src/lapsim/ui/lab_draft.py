@@ -22,7 +22,7 @@ from lapsim.dynamics import (
 from lapsim.experiments.dynamics_record import _canonical_json, default_dynamics_run_directory
 from lapsim.experiments.run_record import _reject_duplicate_keys
 
-from .dynamics_lab import ManeuverSettings, SYNTHETIC_CONFIG
+from .dynamics_lab import ManeuverSettings, SYNTHETIC_CONFIG, WHEEL_ABBREVIATIONS
 
 
 def _number(value: float) -> float:
@@ -302,3 +302,58 @@ def load_draft(
     if fields.keys() != template.keys() or any(type(v) is not type(template[k]) for k, v in fields.items()):
         raise ValueError("The draft does not match this lab's controls.")
     return fields, source
+
+
+# Match DynamicsLab._build_inputs, including each wheel's adjacent A/B columns.
+_PREVIEW_LABELS = {
+    "maneuver.initial_speed_mps": "Starting speed (m/s)",
+    "maneuver.steering_angle_deg": "Front steer (deg)",
+    "maneuver.duration_s": "Duration (s)",
+    "maneuver.output_step_s": "Output step (s)",
+    **{
+        f"torque.{side}.{i}": f"{side} {wheel} torque (N·m)"
+        for i, wheel in enumerate(WHEEL_ABBREVIATIONS) for side in ("A", "B")
+    },
+    "equal_total": "Require equal total torque",
+    "environment.wind_world_x_mps": "Wind world X (m/s)",
+    "environment.wind_world_y_mps": "Wind world Y (m/s)",
+    "environment.air_density_kgpm3": "Air density (kg/m³)",
+    "environment.drag_area_m2": "Drag area CdA (m²)",
+    "environment.base_friction_multiplier": "Base grip scale (×)",
+    "patch_enabled": "Enable low-grip rectangle",
+    "environment.x_min_m": "Patch X min (m)",
+    "environment.x_max_m": "Patch X max (m)",
+    "environment.y_min_m": "Patch Y min (m)",
+    "environment.y_max_m": "Patch Y max (m)",
+    "environment.patch_friction_multiplier": "Patch grip scale (×)",
+    "config.mass_kg": "Mass (kg)",
+    "config.yaw_inertia_kgm2": "Yaw inertia (kg·m²)",
+    "config.cg_to_front_axle_m": "CG to front axle (m)",
+    "config.cg_to_rear_axle_m": "CG to rear axle (m)",
+    "config.front_track_m": "Front track (m)",
+    "config.rear_track_m": "Rear track (m)",
+    "config.wheel_radius_m": "Wheel radius (m)",
+    "config.wheel_inertia_kgm2": "Wheel inertia (kg·m²)",
+    "config.tire_mu": "Tire μ (unitless)",
+    "config.longitudinal_stiffness_n_per_slip": "Longitudinal stiffness (N/slip)",
+    "config.cornering_stiffness_n_per_rad": "Cornering stiffness (N/rad)",
+}
+
+
+def preview_rows(fields: dict[str, str | bool]) -> list[tuple[str, str]]:
+    """Show loaded controls in form order, without parsing unfinished edits."""
+    if fields.keys() - _PREVIEW_LABELS.keys():
+        raise ValueError("This draft contains an unfamiliar lab control.")
+    rows = []
+    for key, label in _PREVIEW_LABELS.items():
+        if key not in fields:
+            continue
+        value = fields[key]
+        # Quoting distinguishes blank text, spaces and literal "Off" from
+        # checkboxes. Escaping keeps each edit on one line even after a paste.
+        if type(value) is bool:
+            text = "On" if value else "Off"
+        else:
+            text = json.dumps(value, ensure_ascii=True)
+        rows.append((label, text))
+    return rows

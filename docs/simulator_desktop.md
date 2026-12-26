@@ -753,6 +753,11 @@ stay in place, and you can retry with your current edits. During **Saving**,
 let the save finish and check the reported ID or error. Closing the window
 waits for the current operation, so use **Cancel** to stop it first.
 
+Choose **Save draft** below **Compare A and B** to keep a snapshot and
+continue editing. The UTC time confirms the save. Saving a draft leaves the
+displayed comparison unchanged. If the plots show an earlier setup, the
+**Inputs changed** notice stays visible. Each save creates a new file.
+
 If you close a lab or exit LapSim with unsaved inputs, choose **Save draft**
 to keep editing later, **Discard** to leave those edits behind, or **Cancel**
 to stay open. Close waits for any active comparison to finish first. If you
@@ -761,8 +766,14 @@ are open, cancelling the exit keeps them all open. Drafts already saved
 during that exit remain on disk.
 
 To continue, open **Four-wheel lab → Drafts…**. Select a snapshot by its
-UTC time, newest first, and choose **Resume in new lab**. The separate
-window restores even unfinished input text and inactive grip settings.
+UTC time, newest first. Scroll through the 35 inputs before you decide.
+Quoted values preserve the text you typed, including a blank or unfinished
+entry. On and Off show the checkbox states. **Cancel** closes the preview.
+If the file is damaged, missing or changed after selection, select another
+snapshot or reselect it to check the current file.
+
+Choose **Resume in new lab** to open the previewed settings in a separate
+window. It restores even unfinished input text and inactive grip settings.
 Check the entries and choose **Compare A and B** to validate and run them.
 The saved draft stays available. **Open saved A/B…** lists calculated
 results separately.

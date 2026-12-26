@@ -3211,6 +3211,7 @@ def _protect_stopped(root, app, open_lab, records, drafts, errors):
             time.sleep(0.01)
         assert lab.status_label.cget("text") == expected and job.progress == ("B", 20, 60)
         _fitted(lab.cancel_button, "Cancel before protecting edits")
+        assert lab.save_draft_button.cget("state") == "disabled"
         assert lab.cancel_button.cget("state") == "normal" and job.worker.is_alive()
         lab.cancel_button.invoke()
         assert job.cancel_requested and lab.status.get() == "Cancelling comparison…"
@@ -3259,24 +3260,82 @@ def _protect_stopped(root, app, open_lab, records, drafts, errors):
     }))
 
 
-def _resume_edits(root, app, owner, fields, count):
+def _draft_ready(root, *controls):
+    """A mapped dialog can still have unmapped children on X11."""
+    until = time.monotonic() + 3
+    while True:
+        root.update()
+        pending = [str(w) for w in controls if not w.winfo_viewable()
+                   or min(w.winfo_width(), w.winfo_height()) <= 1
+                   or (w.winfo_class() == "Button" and (
+                       w.winfo_width() < w.winfo_reqwidth() or w.winfo_height() < w.winfo_reqheight()))]
+        if not pending:
+            break
+        if time.monotonic() >= until:
+            raise TimeoutError(("Draft controls did not map or fit", pending))
+        time.sleep(0.01)
+    for widget in controls:
+        _fitted(widget, str(widget), natural=widget.winfo_class() == "Button")
+
+
+def _browse_edits(root, owner, count):
     from lapsim.ui.lab_draft import list_drafts
 
+    _draft_ready(root, owner.drafts_button)
     assert owner.drafts_button.cget("text") == "Drafts…" and owner.drafts_button.cget("state") == "normal"
     _fitted(owner.drafts_button, "Drafts")
     owner.drafts_button.invoke()
-    root.update()
+    _draft_ready(root, owner.draft_list, owner.draft_preview, owner.cancel_draft_button, owner.resume_button)
     dialog = owner.draft_dialog
     assert dialog.winfo_viewable() and owner.draft_list.size() == count and not owner.draft_list.curselection()
     assert owner.draft_list.get(0, "end") == tuple(path.stem for path in list_drafts())
     _fitted(owner.draft_list, "Saved draft list", natural=False)
+    assert owner.resume_button.cget("state") == "disabled"
+    assert owner.cancel_draft_button.cget("text") == "Cancel" and owner.cancel_draft_button.cget("state") == "normal"
+    assert owner.draft_preview.cget("state") == "disabled"
+    return dialog
+
+
+def _inspect_preview(root, owner, fields):
+    """Read the published Tk text, including raw unfinished entries and inactive patch controls."""
+    from lapsim.ui.lab_draft import preview_rows
+
+    owner.draft_list.event_generate("<<ListboxSelect>>")
+    _draft_ready(root, owner.draft_preview, owner.resume_button)
+    assert owner.draft_preview.cget("state") == "disabled" and "35 fields" in owner.draft_status.get()
+    assert owner.resume_button.cget("state") == "normal"
+    rows = owner.draft_preview.get("1.0", "end-1c").splitlines()
+    assert len(rows) == len(fields) == 35
+    assert rows == [f"{label}\t{value}" for label, value in preview_rows(fields)]
+    by_label = dict(row.split("\t", 1) for row in rows)
+    assert len(by_label) == 35
+    assert sorted(by_label.values()) == sorted(
+        ("On" if value else "Off") if isinstance(value, bool) else json.dumps(value)
+        for value in fields.values()
+    )
+    for label, key in (("Mass (kg)", "config.mass_kg"), ("Duration (s)", "maneuver.duration_s"),
+                       ("A FL torque (N·m)", "torque.A.0"), ("B RR torque (N·m)", "torque.B.3"),
+                       ("Patch X min (m)", "environment.x_min_m")):
+        assert by_label[label] == json.dumps(fields[key])
+    assert by_label["Require equal total torque"] == ("On" if fields["equal_total"] else "Off")
+    assert by_label["Enable low-grip rectangle"] == ("On" if fields["patch_enabled"] else "Off")
+    return _draft_hash(rows)
+
+
+def _resume_edits(root, app, owner, fields, count):
+    dialog = _browse_edits(root, owner, count)
     owner.draft_list.selection_set(0)
     assert owner.draft_list.curselection() == (0,)
+    _inspect_preview(root, owner, fields)
+    return _resume_selected(root, app, owner, fields, dialog)
+
+
+def _resume_selected(root, app, owner, fields, dialog):
     assert owner.resume_button.cget("text") == "Resume in new lab"
     assert owner.resume_button.cget("state") == "normal"
     _fitted(owner.resume_button, "Resume in new lab")
     owner.resume_button.invoke()
-    root.update()
+    _draft_ready(root, app._dynamics_labs[-1].save_draft_button)
     assert not dialog.winfo_exists()
     sibling = app._dynamics_labs[-1]
     assert sibling is not owner and sibling.window.winfo_viewable() and owner.window.winfo_viewable()
@@ -3339,7 +3398,179 @@ def _protect_reopened(root, app, open_lab, records, drafts, errors):
     }))
 
 
-def _protect_edits(root, *, reopen):
+def _close_clean_labs(root, app, errors):
+    """Fail a dirty-prompt regression without waiting out the process budget."""
+    labs = app._dynamics_labs
+    assert labs and all(lab._draft_fields() == lab._draft_baseline for lab in labs)
+
+    def prompt_guard():
+        for lab in labs:
+            dialog = lab.close_dialog
+            if dialog is not None and dialog.winfo_exists():
+                errors.append("Clean draft prompted on exit")
+                dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    root.after(5000, prompt_guard)
+    root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    assert app._closed and all(lab._closed for lab in labs) and not errors, errors
+    assert not app._owned_after_ids and not app._dynamics_labs
+
+
+def _preview_save(root, app, open_lab, records, drafts, errors):
+    """Save inputs without running them or replacing the comparison being inspected."""
+    from lapsim.ui.lab_draft import list_drafts
+
+    assert not _edit_snapshot(records) and not _edit_snapshot(drafts)
+    lab = open_lab()
+    edit, saved = _creation_controls(root, lab, records)
+    edit(lab.maneuver_vars["duration_s"], "0.2", 0)
+    first = _draft_job(root, lab, lab.run_button, errors)
+    prior = saved(first)
+    before = _edit_snapshot(records)
+    original, = before
+    assert prior["mass_kg"] == 300 and original.stem == prior["run_id"]
+    lab.time_scale.set(3)
+    _select(lab.scenario_menu, "B")
+    root.update()
+    initial = lab._draft_fields()
+    metrics = {k: v.get() for k, v in lab.metric_values.items()}
+    assert metrics["time"] == "0.030" and not lab.draft_notice.get()
+    lines = [line.get_xydata().tobytes() for axis in lab.figure.axes for line in axis.lines]
+    assert lines and lab._draft_baseline == initial
+
+    def retained(fields):
+        assert not errors and not lab._closed and app._dynamics_labs == (lab,), errors
+        assert lab._draft_fields() == fields and "Inputs changed" in lab.view_note.get()
+        assert lab._comparison is None and lab.run_button.cget("state") == "normal"
+        assert lab.settings is first.settings and lab.runs is first.result[1]
+        assert lab.inspected_scenario.get() == "B" and lab.time_index.get() == lab.time_scale.get() == 3
+        assert lab.canvas.get_tk_widget().winfo_viewable()
+        assert lines == [line.get_xydata().tobytes() for axis in lab.figure.axes for line in axis.lines]
+        assert metrics == {k: v.get() for k, v in lab.metric_values.items()}
+        assert _edit_snapshot(records) == before
+
+    archive, identities, stamps = {}, [], [before[original][1]]
+    edited = {**initial, "config.mass_kg": "320.50"}
+    for variable, text, fraction, fields in (
+        (lab.config_vars["mass_kg"], "320.50", 1, edited),
+        (lab.maneuver_vars["duration_s"], "1e-", 0, {**edited, "maneuver.duration_s": "1e-"}),
+    ):
+        edit(variable, text, fraction)
+        button = lab.save_draft_button
+        _draft_ready(root, button)
+        assert button.cget("text") == "Save draft" and button.cget("state") == "normal"
+        assert lab._draft_baseline != fields and not lab.draft_notice.get()
+        retained(fields)
+        button.invoke()
+        assert lab._comparison is None and lab._draft_baseline == fields
+        _draft_ready(root, button, lab.draft_notice_label)
+        retained(fields)
+        after = _edit_snapshot(drafts)
+        new, = set(after) - set(archive)
+        assert all(after[path] == snapshot for path, snapshot in archive.items())
+        assert list_drafts()[0] == new
+        clock = new.stem.split("_")[1][:6]
+        assert lab.draft_notice_label.cget("text") == lab.draft_notice.get() == (
+            f"Saved {clock[:2]}:{clock[2:4]}:{clock[4:]} UTC"
+        )
+        _fitted(lab.draft_notice_label, "Saved draft time")
+        identities.append(_draft_identity(new, fields))
+        stamps.append(after[new][1])
+        archive = after
+    assert len(archive) == 2 and identities[0]["fields_sha256"] != identities[1]["fields_sha256"]
+    _close_clean_labs(root, app, errors)
+    assert _edit_snapshot(records) == before and _edit_snapshot(drafts) == archive
+    print("PREVIEW_SAVED=" + json.dumps({
+        "prior": prior, "drafts": identities, "stamps": stamps,
+        "cursor": {"scenario": "B", "index": 3}, "no_extra_comparison": True, "clean_close": True,
+    }))
+
+
+def _preview_reopen(root, app, open_lab, records, drafts, errors):
+    """Preview two genuine edits and refuse a separately altered test snapshot."""
+    from lapsim.ui.lab_draft import _draft_bytes, list_drafts, load_draft, save_draft
+
+    before, archive = _edit_snapshot(records), _edit_snapshot(drafts)
+    original, = before
+    unfinished, complete = list_drafts()
+    assert set(archive) == {complete, unfinished}
+    owner = open_lab()
+    template = owner._draft_fields()
+    edited = {**template, "config.mass_kg": "320.50", "maneuver.duration_s": "0.2"}
+    partial = {**edited, "maneuver.duration_s": "1e-"}
+    identities = [_draft_identity(complete, edited), _draft_identity(unfinished, partial)]
+
+    def unchanged():
+        assert not errors and app._dynamics_labs == (owner,) and owner.window.winfo_viewable(), errors
+        assert owner._draft_fields() == template and owner._comparison is owner.settings is owner.runs is None
+        assert _edit_snapshot(records) == before
+        assert all((p.read_bytes(), p.stat().st_mtime_ns) == data for p, data in archive.items())
+
+    def select(path):
+        index = list_drafts().index(path)
+        owner.draft_list.selection_clear(0, "end")
+        owner.draft_list.selection_set(index)
+        assert owner.draft_list.curselection() == (index,) and owner.draft_list.get(index) == path.stem
+
+    dialog = _browse_edits(root, owner, 2)
+    previews = []
+    for path, fields in ((complete, edited), (unfinished, partial)):
+        select(path)
+        previews.append(_inspect_preview(root, owner, fields))
+        unchanged()
+    assert previews[0] != previews[1]
+    owner.cancel_draft_button.invoke()
+    root.update()
+    assert not dialog.winfo_exists() and _edit_snapshot(drafts) == archive
+    unchanged()
+
+    # Only this disposable third file is mutated. A valid replacement with
+    # the same name and byte count must not authorize unseen settings.
+    spare = save_draft(edited, None)
+    assert spare not in archive
+    dialog = _browse_edits(root, owner, 3)
+    select(spare)
+    assert _inspect_preview(root, owner, edited) == previews[0]
+    other = {**edited, "config.mass_kg": "321.50"}
+    replacement = _draft_bytes(spare.name, other, None)
+    assert len(replacement) == spare.stat().st_size
+    spare.write_bytes(replacement)
+    assert load_draft(spare, template) == (other, None)
+    owner.resume_button.invoke()
+    root.update()
+
+    def refused(message):
+        unchanged()
+        assert dialog.winfo_viewable() and owner.draft_status.get().startswith(message)
+        assert owner.resume_button.cget("state") == owner.draft_preview.cget("state") == "disabled"
+        assert owner.draft_preview.get("1.0", "end-1c") == ""
+
+    refused("Cannot resume.")
+    select(complete)
+    assert _inspect_preview(root, owner, edited) == previews[0]
+    spare.write_bytes(b"{")
+    select(spare)
+    owner.draft_list.event_generate("<<ListboxSelect>>")
+    root.update()
+    refused("Cannot preview.")
+    select(unfinished)
+    assert _inspect_preview(root, owner, partial) == previews[1]
+    sibling = _resume_selected(root, app, owner, partial, dialog)
+    assert app._dynamics_labs == (owner, sibling) and owner._draft_fields() == template
+    restored = _draft_hash(sibling._draft_fields())
+    assert restored == identities[1]["fields_sha256"] and sibling.maneuver_vars["duration_s"].get() == "1e-"
+    _close_clean_labs(root, app, errors)
+    remaining = _edit_snapshot(drafts)
+    assert remaining.pop(spare)[0] == b"{" and remaining == archive and _edit_snapshot(records) == before
+    print("PREVIEW_REOPENED=" + json.dumps({
+        "prior": _creation_identity(before[original][0]), "drafts": identities,
+        "stamps": [before[original][1], archive[complete][1], archive[unfinished][1]],
+        "preview_rows": len(partial), "preview_sha256": previews, "restored_fields_sha256": restored,
+        "cancelled": True, "changed_refused": True, "damaged_refused": True, "source_unchanged": True,
+    }))
+
+
+def _protect_edits(root, *, reopen, preview=False):
     import tkinter as tk
 
     from lapsim.experiments.dynamics_record import default_dynamics_run_directory
@@ -3368,7 +3599,10 @@ def _protect_edits(root, *, reopen):
         assert lab.window.winfo_viewable() and lab.runs is None and not errors, errors
         return lab
 
-    exercise = _protect_reopened if reopen else _protect_stopped
+    if preview:
+        exercise = _preview_reopen if reopen else _preview_save
+    else:
+        exercise = _protect_reopened if reopen else _protect_stopped
     exercise(root, app, open_lab, records, drafts, errors)
 
 
@@ -3391,11 +3625,15 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     )
     assert not (create_comparison and protect_edits)
     deadline = time.monotonic() + (60 if create_comparison or protect_edits else 160)
+    preview_phase = False
 
     def run(*args):
         role = "replay-retained-lap" if args[0] == "-m" else args[1].removeprefix("--")
         if protect_edits:
-            assert role in {"edits-child", "edits-reopen"}
+            if preview_phase:
+                assert role in {"preview-save", "preview-reopen"}
+            else:
+                assert role in {"edits-child", "edits-reopen"}
         elif create_comparison:
             assert role in {"create-child", "create-reopen"}
         else:
@@ -3463,6 +3701,17 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         assert stopped["prior"] == replay["prior"] and resumed["saved"] == replay["saved"]
         assert replay["files_unchanged"]
         print("LAB_EDITS=" + json.dumps({**stopped, **resumed, "replayed": True}, separators=(",", ":")))
+        # Repeating the identical 300 kg comparison writes its same content
+        # ID. Keep the original two-draft evidence in a separate store.
+        preview_phase = True
+        env = {**env, "XDG_DATA_HOME": str(directory / "preview-xdg"),
+               "LOCALAPPDATA": str(directory / "preview-local")}
+        explicit = payload(run(script, "--preview-save"), "PREVIEW_SAVED=")
+        checked = payload(run(script, "--preview-reopen"), "PREVIEW_REOPENED=")
+        assert explicit.pop("stamps") == checked.pop("stamps")
+        assert explicit["prior"] == checked["prior"] == stopped["prior"]
+        assert explicit["drafts"] == checked["drafts"]
+        print("DRAFT_PREVIEW=" + json.dumps({**explicit, **checked}, separators=(",", ":")))
         return
     if create_comparison:
         creation = payload(run(script, "--create-child"), "CREATE_SAVED=")
@@ -3690,11 +3939,11 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--create-comparison"]:
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp), create_comparison=True)
-    elif sys.argv[1:] in (["--edits-child"], ["--edits-reopen"]):
+    elif sys.argv[1:] in (["--edits-child"], ["--edits-reopen"], ["--preview-save"], ["--preview-reopen"]):
         import tkinter as tk
         desktop = tk.Tk()
         try:
-            _protect_edits(desktop, reopen=sys.argv[1] == "--edits-reopen")
+            _protect_edits(desktop, reopen=sys.argv[1].endswith("-reopen"), preview=sys.argv[1].startswith("--preview-"))
         except BaseException:
             try:
                 desktop.destroy()

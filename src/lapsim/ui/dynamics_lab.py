@@ -9,6 +9,7 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from functools import partial
 from math import degrees, isfinite, radians
+from pathlib import Path
 from tkinter import messagebox
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -311,6 +312,9 @@ class DynamicsLab:
     _draft_prompting = False
     close_dialog: tk.Toplevel | None = None
     draft_dialog: tk.Toplevel | None = None
+    _draft_paths: list[Path]
+    _previewed: tuple[Path, dict[str, str | bool], str | None] | None = None
+    save_draft_button: tk.Button | None = None
 
     def __init__(self, parent: tk.Tk, *, dark: bool = False, study_host=None) -> None:
         self.window = tk.Toplevel(parent)
@@ -370,6 +374,7 @@ class DynamicsLab:
         self.figure: Figure | None = None
         self.canvas: FigureCanvasTkAgg | None = None
         self.view_note = tk.StringVar(master=self.window)
+        self.draft_notice = tk.StringVar(master=self.window)
         self._study_host = study_host
         self._draft_baseline = self._draft_fields()
         self._build_window()
@@ -488,6 +493,16 @@ class DynamicsLab:
         )
         self.cancel_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
         self.cancel_button.grid_remove()
+        draft_bar = tk.Frame(sidebar)
+        draft_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        self.save_draft_button = tk.Button(
+            draft_bar, text="Save draft", font=FONT, padx=8, pady=3, command=self._save_draft_now,
+        )
+        self.save_draft_button.pack(side="left")
+        self.draft_notice_label = tk.Label(
+            draft_bar, textvariable=self.draft_notice, anchor="e", font=("Segoe UI", -12),
+        )
+        self.draft_notice_label.pack(side="right", fill="x", expand=True, padx=(6, 0))
         x11 = self.window.tk.call("tk", "windowingsystem") == "x11"
         for widget in (scroll_canvas, panel, *self._walk_widgets(panel)):
             widget.bind(
@@ -647,6 +662,9 @@ class DynamicsLab:
         self._view_traces.clear()
 
     def _refresh_view_note(self, *_args: str) -> None:
+        if (hasattr(self, "draft_notice") and self.draft_notice.get()
+                and self._draft_fields() != self._draft_baseline):
+            self.draft_notice.set("")
         if self.settings is None:
             self.view_note.set("")
             return
@@ -797,58 +815,153 @@ class DynamicsLab:
         finally:
             self._draft_prompting = False
 
-    def _open_drafts(self) -> None:
-        from .lab_draft import list_drafts, load_draft
+    def _save_draft_now(self) -> None:
+        """Save the form without retiring the lab or accepting it as a calculation."""
+        from .lab_draft import save_draft
 
-        if (self._closed or self._close_requested or self._draft_prompting
+        if (self._closed or self._close_requested or self._root_review
+                or self._draft_prompting or self._comparison is not None):
+            return
+        self._draft_prompting = True
+        try:
+            fields = self._draft_fields()
+            path = save_draft(fields, self.source_run_id)
+        except (OSError, ValueError, tk.TclError) as error:
+            if not self._closed:
+                messagebox.showerror("Cannot confirm draft", f"Your edits are still open. {error}",
+                                     parent=self.window)
+            return
+        finally:
+            self._draft_prompting = False
+        self._draft_baseline = fields
+        self._approved_draft = None
+        if not self._closed:
+            clock = path.stem.split("_", 1)[1][:6]
+            saved = f"Saved {clock[:2]}:{clock[2:4]}:{clock[4:]} UTC"
+            self.draft_notice.set(saved if fields == self._draft_fields() else "Newer edits unsaved")
+            if self.draft_dialog is not None and self.draft_dialog.winfo_exists():
+                self._refresh_drafts()
+
+    def _refresh_drafts(self) -> None:
+        from .lab_draft import list_drafts
+
+        self.draft_list.delete(0, "end")
+        self._draft_paths = []
+        try:
+            self._draft_paths = list_drafts()
+        except (OSError, ValueError) as error:
+            self._clear_preview(f"Cannot list drafts. {error}")
+            return
+        for path in self._draft_paths:
+            self.draft_list.insert("end", path.stem)
+        self._clear_preview("Select a draft to preview its inputs." if self._draft_paths else
+                            "No drafts yet. Choose Save draft in the lab.")
+
+    def _clear_preview(self, message: str) -> None:
+        self._previewed = None
+        self.resume_button.configure(state="disabled")
+        self.draft_preview.configure(state="normal")
+        self.draft_preview.delete("1.0", "end")
+        self.draft_preview.configure(state="disabled")
+        self.draft_status.set(message)
+
+    def _preview_draft(self, _event=None) -> None:
+        from .lab_draft import load_draft, preview_rows
+
+        self._clear_preview("Select a draft to preview its inputs.")
+        selection = self.draft_list.curselection()
+        if not selection:
+            return
+        path = self._draft_paths[selection[0]]
+        try:
+            fields, source = load_draft(path, self._draft_fields())
+            rows = preview_rows(fields)
+        except (OSError, ValueError) as error:
+            self.draft_status.set(f"Cannot preview. {error}")
+            return
+        self.draft_preview.configure(state="normal")
+        self.draft_preview.insert("1.0", "\n".join(f"{k}\t{v}" for k, v in rows))
+        self.draft_preview.yview_moveto(0)
+        self.draft_preview.configure(state="disabled")
+        origin = f" · Copied from {source[:12]}…" if source else ""
+        self.draft_status.set(f"{len(rows)} fields · Inputs only, may be unfinished{origin}")
+        self._previewed = (path, fields, source)
+        self.resume_button.configure(state="normal")
+
+    def _resume_draft(self) -> None:
+        from .lab_draft import load_draft
+
+        if (self._closed or self._close_requested or self._root_review or self._draft_prompting
+                or self._comparison is not None or self._previewed is None or self.open_draft is None):
+            return
+        selection = self.draft_list.curselection()
+        path, fields, source = self._previewed
+        try:
+            # A list event may still be queued, or another process may have
+            # changed the file since selection. Never open unseen inputs.
+            if (not selection or self._draft_paths[selection[0]] != path
+                    or load_draft(path, self._draft_fields()) != (fields, source)):
+                raise ValueError("The selection changed. Select a draft again.")
+        except (OSError, ValueError) as error:
+            self._clear_preview(f"Cannot resume. {error}")
+            return
+        try:
+            if self.open_draft((source, fields)) and self.draft_dialog is not None:
+                self.draft_dialog.destroy()
+        except (OSError, ValueError, tk.TclError) as error:
+            self._clear_preview(f"Cannot open draft. {error}")
+
+    def _open_drafts(self) -> None:
+        if (self._closed or self._close_requested or self._root_review or self._draft_prompting
                 or self._comparison is not None or self.open_draft is None):
             return
         if self.draft_dialog is not None and self.draft_dialog.winfo_exists():
             self.draft_dialog.lift()
             return
-        try:
-            paths = list_drafts()
-        except (OSError, ValueError) as error:
-            messagebox.showerror("Cannot list drafts", str(error), parent=self.window)
-            return
         dialog = self.draft_dialog = tk.Toplevel(self.window)
         dialog.title("Four-wheel drafts")
+        dialog.minsize(520, 390)
         container = tk.Frame(dialog, padx=12, pady=12)
         container.pack(fill="both", expand=True)
-        text = ("Input snapshots · newest first (UTC) · select one to resume"
-                if paths else "No saved drafts. Edit settings and choose Save draft when closing.")
-        tk.Label(container, text=text, font=FONT).pack(anchor="w", pady=(0, 8))
-        frame = tk.Frame(container)
-        frame.pack(fill="both", expand=True)
-        scrollbar = tk.Scrollbar(frame)
+        tk.Label(container, text="Saved drafts · newest first (UTC)", font=FONT_BOLD).pack(anchor="w")
+        listing = tk.Frame(container)
+        listing.pack(fill="x", pady=(5, 10))
+        scrollbar = tk.Scrollbar(listing)
         scrollbar.pack(side="right", fill="y")
-        rows = self.draft_list = tk.Listbox(
-            frame, width=58, height=9, exportselection=False, yscrollcommand=scrollbar.set,
+        self.draft_list = tk.Listbox(
+            listing, width=58, height=4, exportselection=False, font=("Consolas", -14),
+            yscrollcommand=scrollbar.set,
         )
-        rows.pack(side="left", fill="both", expand=True)
-        scrollbar.configure(command=rows.yview)
-        for path in paths:
-            rows.insert("end", path.stem)
-
-        def resume() -> None:
-            selection = rows.curselection()
-            if not selection or self._closed or self._close_requested or self._draft_prompting:
-                return
-            try:
-                fields, source = load_draft(paths[selection[0]], self._draft_fields())
-                if self.open_draft is not None and self.open_draft((source, fields)):
-                    dialog.destroy()
-            except (OSError, ValueError, tk.TclError) as error:
-                messagebox.showerror("Cannot open draft", str(error), parent=dialog)
-
+        self.draft_list.pack(side="left", fill="both", expand=True)
+        scrollbar.configure(command=self.draft_list.yview)
+        self.draft_list.bind("<<ListboxSelect>>", self._preview_draft)
+        actions = tk.Frame(container)
+        actions.pack(side="bottom", fill="x", pady=(10, 0))
         self.resume_button = tk.Button(
-            container, text="Resume in new lab", font=FONT, command=resume,
-            state="normal" if paths else "disabled",
+            actions, text="Resume in new lab", font=FONT, command=self._resume_draft,
+            state="disabled",
         )
-        self.resume_button.pack(side="left", pady=(10, 0))
-        tk.Button(container, text="Close", font=FONT, command=dialog.destroy).pack(
-            side="right", pady=(10, 0),
+        self.resume_button.pack(side="left")
+        self.cancel_draft_button = tk.Button(actions, text="Cancel", font=FONT, command=dialog.destroy)
+        self.cancel_draft_button.pack(side="right")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        self.draft_status = tk.StringVar(master=dialog)
+        status = tk.Label(container, textvariable=self.draft_status, font=FONT,
+                          anchor="w", justify="left", wraplength=480)
+        status.pack(fill="x", pady=(0, 5))
+        status.bind("<Configure>", self._wrap_label)
+        pane = tk.Frame(container)
+        pane.pack(fill="both", expand=True)
+        scroll = tk.Scrollbar(pane)
+        scroll.pack(side="right", fill="y")
+        self.draft_preview = tk.Text(
+            pane, width=70, height=15, state="disabled", wrap="char",
+            font=("Consolas", -14), tabs=(276,), padx=8, pady=6, spacing1=2,
+            yscrollcommand=scroll.set,
         )
+        self.draft_preview.pack(fill="both", expand=True)
+        scroll.configure(command=self.draft_preview.yview)
+        self._refresh_drafts()
 
     def restore_draft(self, source: str | None, fields: dict[str, str | bool]) -> None:
         for key, variable in self._draft_variables().items():
@@ -1190,6 +1303,9 @@ class DynamicsLab:
         self.run_button.configure(state="disabled")
         if self.history_button is not None:
             self.history_button.configure(state="disabled")
+        if self.save_draft_button is not None:
+            self.save_draft_button.configure(state="disabled")
+            self.drafts_button.configure(state="disabled")
         if isinstance(job, _HistoryJob):
             if self._history is not None:
                 self._history.busy(True, job.request_cancel)
@@ -1257,6 +1373,9 @@ class DynamicsLab:
         self.run_button.configure(state="normal")
         if self.history_button is not None:
             self.history_button.configure(state="normal")
+        if self.save_draft_button is not None:
+            self.save_draft_button.configure(state="normal")
+            self.drafts_button.configure(state="normal")
 
     def _poll_result(self) -> None:
         if self._closed or self._poll_id is None:
