@@ -798,6 +798,62 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         if hosted_windows:
             clipboard = windows_copy()
 
+    # Open the actual in-app file list. Selecting a name must never submit
+    # a run or evict the displayed result before explicit verification.
+    def choose_recent(rid, action="use"):
+        old = view.entry.get()
+        page = view.cursor
+        title = view.report_title.get()
+        old_report = view.report.get("1.0", "end-1c")
+        assert view.recent_button.winfo_viewable() and view.recent_button.cget("state") == "normal"
+        view.recent_button.invoke()
+        root.update()
+        picker = view.picker
+        assert picker is not None and picker.window.winfo_viewable() and view.choosing
+        assert picker.listbox.winfo_viewable() and picker.use_button.winfo_viewable()
+        assert picker.cancel_button.winfo_viewable()
+        assert all(w.cget("state") == "disabled" for w in (
+            view.recent_button, view.entry, view.latest_button, view.browse_button,
+            view.copy_button, view.verify_button,
+        ))
+        view.recent_button.invoke()
+        view.verify_button.invoke()
+        assert view.picker is picker and lab._comparison is None
+        rows = picker.listbox.get(0, "end")
+        ranked = sorted(((p.stat().st_mtime_ns, p.stem) for p in directory.iterdir()), reverse=True)
+        assert len(rows) == len(ranked)
+        assert all(text.endswith(stem) for text, (_, stem) in zip(rows, ranked, strict=True))
+        selected, = (i for i, text in enumerate(rows) if text.endswith(rid))
+        picker.listbox.selection_clear(0, "end")
+        picker.listbox.selection_set(selected)
+        picker.listbox.activate(selected)
+        picker.listbox.see(selected)
+        picker.listbox.event_generate("<<ListboxSelect>>")
+        root.update()
+        assert picker.listbox.curselection() == (selected,) and view.entry.get() == old
+        if action == "cancel":
+            picker.cancel_button.invoke()
+        elif action == "close":
+            picker.window.tk.call(picker.window.protocol("WM_DELETE_WINDOW"))
+        elif action == "removed":
+            # This throwaway entry was made exclusively for this refusal.
+            assert rid == removed
+            discarded.unlink()
+            picker.use_button.invoke()
+            assert "unavailable" in view.status.get()
+        else:
+            picker.use_button.invoke()
+        root.update()
+        assert view.picker is None and not view.choosing and not picker.window.winfo_exists()
+        assert view.entry.get() == (rid if action == "use" else old)
+        assert view.cursor is page and view.report.get("1.0", "end-1c") == old_report
+        assert lab._comparison is None and view.verify_button.cget("state") == "normal"
+        if action in ("cancel", "close"):
+            assert view.report_title.get() == title
+
+    choose_recent(b.stem, "cancel")
+    choose_recent(journey_id, "close")
+
     def write_copy(payload):
         payload.pop("run_id")
         content = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -846,6 +902,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         assert job is not None and job.worker is not None
         workers.append(job.worker)
         assert lab.run_button.cget("state") == view.entry.cget("state") == "disabled"
+        assert view.recent_button.cget("state") == "disabled"
         view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
         assert view.window.winfo_exists()
         until = time.monotonic() + timeout
@@ -874,6 +931,12 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     assert "Sample 14 / 20" in clock and a.stem in details
     canvas = view.canvas
     previous = view.report.get("1.0", "end-1c")
+    removed = sha256(b"temporary missing selection").hexdigest()
+    discarded = directory / (removed + ".json")
+    with discarded.open("xb") as output:
+        output.write(b"{}")
+    choose_recent(removed, "removed")
+    assert first_cursor.scale.get() == 14 and snapshot() == before
     for rid, expected in ((damaged, "missing or damaged"), (other, "Incompatible"),
                           (resealed, "numerical replay failed"),
                           (reversed_force, "numerical replay failed"),
@@ -883,7 +946,10 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         first_cursor.tabs.select(2)
         root.update()
         assert grip.canvas.winfo_viewable() and first_cursor.tabs.index("current") == 2
-        _edit(view.entry, rid)
+        if rid == damaged:
+            choose_recent(rid)
+        else:
+            _edit(view.entry, rid)
         verify()
         assert expected in view.status.get(), view.status.get()
         assert "Previous" in view.report_title.get() and view.canvas is canvas
@@ -902,7 +968,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     first_cursor.tabs.select(2)
     root.update()
     assert _grip_frame(view, saved_a, 15) == first["grip_map"][4]
-    _edit(view.entry, b.stem)
+    choose_recent(b.stem)
     verify()
     second = _inspect_history(view, b)
     assert view.canvas is not canvas and len(workers) == len(set(workers)) == 9
@@ -917,7 +983,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         disabled.invoke()
         root.update()
         _jump_sample(view, saved_b, {}, 19)
-    _edit(view.entry, journey_id)
+    choose_recent(journey_id)
     verify(timeout=40)
     navigation = _navigation(root, view, journey, verify)
     navigation["unchanged_disabled"] = True
@@ -930,6 +996,10 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     print("LAB_HISTORY=" + json.dumps(dict(
         records=[first, second], boundaries=21, plotted_lines=8, drained=len(workers),
         navigation=navigation,
+        recent_picker=dict(
+            selected=[b.stem, journey_id], cancel=True, window_close=True,
+            vanished_refused=True, damaged_refused=True, explicit_verify=True,
+        ),
         preserved=True, incompatible=True, damaged=True, resealed_refused=True,
         cursor_preserved=True, reversed_force_refused=True, changed_grip_refused=True,
         grip_map_preserved=True, changed_contact_refused=True, changed_patch_refused=True,
@@ -1484,12 +1554,14 @@ def _windows_supervisor():
     import ctypes as ct
     from ctypes import wintypes as wt
 
+    created = time.monotonic()
     kernel = ct.WinDLL("kernel32", use_last_error=True)
+    last_error = ct.get_last_error
     create = kernel.CreateJobObjectW
     create.restype = wt.HANDLE
     job = create(None, None)
     if not job:
-        raise ct.WinError(ct.get_last_error())
+        raise ct.WinError(last_error())
     owner = wt.HANDLE(job)
     class BasicLimits(ct.Structure):
         _fields_ = [
@@ -1508,30 +1580,124 @@ def _windows_supervisor():
     limits = ExtendedLimits()
     limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     if not kernel.SetInformationJobObject(owner, 9, ct.byref(limits), ct.sizeof(limits)):
-        raise ct.WinError(ct.get_last_error())
+        raise ct.WinError(last_error())
     if not kernel.AssignProcessToJobObject(owner, wt.HANDLE(-1)):
-        raise ct.WinError(ct.get_last_error())
+        raise ct.WinError(last_error())
 
     class Members(ct.Structure):
         _fields_ = [("assigned", wt.DWORD), ("listed", wt.DWORD), ("ids", ct.c_size_t * 32)]
 
-    def check(*, timed_out=False):
+    kernel.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    kernel.OpenProcess.restype = wt.HANDLE
+    kernel.IsProcessInJob.argtypes = (wt.HANDLE, wt.HANDLE, ct.POINTER(wt.BOOL))
+    kernel.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
+    kernel.WaitForSingleObject.restype = wt.DWORD
+    kernel.GetExitCodeProcess.argtypes = (wt.HANDLE, ct.POINTER(wt.DWORD))
+    kernel.CloseHandle.argtypes = (wt.HANDLE,)
+    supervisor = os.getpid()
+    sequence = 0
+
+    def snapshot(started) -> tuple[dict[str, object], tuple[int, ...]]:
+        # Never classify handles from a partial list or publish system PIDs.
+        info = Members()
+        queried = kernel.QueryInformationJobObject(owner, 3, ct.byref(info), ct.sizeof(info), None)
+        error = None if queried else last_error()
+        facts: dict[str, object] = dict(elapsed_ms=round(1000 * (time.monotonic() - started), 3),
+                     assigned=None, listed=None, supervisor=None)
+        if not queried:
+            return dict(facts, error="query", winerror=error), ()
+        facts.update(assigned=info.assigned, listed=info.listed)
+        if info.assigned != info.listed or info.listed > len(info.ids):
+            return dict(facts, error="incomplete"), ()
+        members = tuple(info.ids[:info.listed])
+        if len(set(members)) != len(members) or any(not 0 < p <= 0xffffffff for p in members):
+            return dict(facts, error="invalid"), ()
+        facts["supervisor"] = supervisor in members
+        if not facts["supervisor"]:
+            return dict(facts, error="missing-supervisor"), ()
+        return facts, members
+
+    def observe(pid):
+        # A Job-listed PID can retire or be reused. Recheck membership on
+        # the open handle before inspecting signal state. Never wait for exit.
+        result: dict[str, object] = {"state": "indeterminate"}
+        handle = kernel.OpenProcess(0x00101000, False, pid)  # synchronize + limited query
+        if not handle:
+            return dict(result, error="open", winerror=last_error())
+        try:
+            owned = wt.BOOL()
+            if not kernel.IsProcessInJob(handle, owner, ct.byref(owned)):
+                result.update(error="membership", winerror=last_error())
+            elif not owned.value:
+                result.update(error="unconfirmed")
+            else:
+                wait = kernel.WaitForSingleObject(handle, 0)
+                if wait == 258:  # WAIT_TIMEOUT at this instant
+                    result.update(state="live")
+                elif wait == 0:  # WAIT_OBJECT_0, not a guess from STILL_ACTIVE
+                    status = wt.DWORD()
+                    if kernel.GetExitCodeProcess(handle, ct.byref(status)):
+                        result.update(state="signaled", exit=status.value)
+                    else:
+                        result.update(error="exit", winerror=last_error())
+                else:
+                    result.update(error="wait", winerror=last_error())
+        finally:
+            if not kernel.CloseHandle(handle):
+                result.update(error="close", winerror=last_error())
+        return result
+
+    def after_launch(child, started):
+        facts, members = snapshot(started)
+        if child.pid in members:
+            facts.update(observe(child.pid))
+        else:
+            facts["state"] = "indeterminate"
+            if "error" not in facts and child.poll() is None:
+                facts["error"] = "missing-live-child"
+        # Latch errors until communicate has drained the child under its timeout.
+        return facts
+
+    def check(*, timed_out=False, role="startup", started=created, deadline=None,
+              child_exit=None, live=None):
+        nonlocal sequence
         if timed_out:
             # Terminate only this private Job, including its short-lived
             # supervisor. Killing a venv redirector alone can leave inherited
             # pipes open and block Python's communicate reader threads.
             print("Desktop test timed out. Stopping the Windows Job.", file=sys.stderr, flush=True)
             if not kernel.TerminateJobObject(owner, 124):
-                raise ct.WinError(ct.get_last_error())
+                raise ct.WinError(last_error())
             raise RuntimeError("Windows Job termination returned unexpectedly")
-        info = Members()
-        if not kernel.QueryInformationJobObject(owner, 3, ct.byref(info), ct.sizeof(info), None):
-            raise ct.WinError(ct.get_last_error())
-        assert info.assigned == info.listed == 1 and info.ids[0] == os.getpid()
+        facts, members = snapshot(started)
+        # Decide from this first snapshot only. Further observations diagnose
+        # a failure but cannot clear it, even if the list changes immediately.
+        sole = facts["assigned"] == facts["listed"] == 1 and members == (supervisor,)
+        observed = live is None or (
+            "error" not in live and (live["state"] != "signaled" or live["exit"] == child_exit)
+        )
+        passed = sole and observed and (child_exit is None if role == "startup" else child_exit == 0)
+        receipt: dict[str, object] = dict(facts, sequence=sequence, role=role, child_exit=child_exit, passed=passed)
+        if live is not None:
+            receipt["live"] = live
+        if not sole and members:
+            extras = [pid for pid in members if pid != supervisor]
+            receipt["extra"] = [dict(slot=i, **observe(pid)) for i, pid in enumerate(extras)]
+            if deadline is not None and time.monotonic() + 0.05 < deadline:
+                time.sleep(0.05)
+                later, remaining = snapshot(started)
+                if "error" not in later:
+                    # Identifier overlap only, not proof of continuous identity.
+                    later["still_listed_slots"] = [i for i, pid in enumerate(extras) if pid in remaining]
+                receipt["later"] = later
+        print("WINDOWS_JOB=" + json.dumps(receipt, separators=(",", ":")), flush=True)
+        sequence += 1
+        assert sole, "Windows Job membership failed at the immediate check"
+        assert observed, "Windows Job launch observation failed"
 
     # Windows releases the handle when this short-lived supervisor exits.
     check()
-    return check
+    return check, after_launch
 
 
 def _run(directory: Path) -> None:
@@ -1548,16 +1714,29 @@ def _run(directory: Path) -> None:
         import lapsim
         env["PYTHONPATH"] = str(Path(lapsim.__file__).resolve().parents[1])
     print("Desktop interpreter", sys.version.split()[0], flush=True)
-    verify_job = _windows_supervisor() if os.name == "nt" and __name__ == "__main__" else None
+    verify_job, after_launch = (
+        _windows_supervisor() if os.name == "nt" and __name__ == "__main__" else (None, None)
+    )
     deadline = time.monotonic() + 160
 
     def run(*args):
+        role = "replay-retained-lap" if args[0] == "-m" else args[1].removeprefix("--")
+        assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
+                        "compare-profile", "replay-retained-lap", "paired"}
+        started = time.monotonic()
+        live = None
         with subprocess.Popen(
             [sys.executable, *flags, "-B", "-X", "utf8", *args],
             cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             encoding="utf-8", start_new_session=os.name == "posix",
         ) as child:
             try:
+                if after_launch and role == "damaged":
+                    try:
+                        live = after_launch(child, started)
+                    except Exception:
+                        # An observer fault must not skip the bounded pipe drain.
+                        live = {"state": "indeterminate", "error": "launch-observer"}
                 out, err = child.communicate(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 if verify_job:
@@ -1570,13 +1749,13 @@ def _run(directory: Path) -> None:
                 else:
                     child.kill()
                 raise
+        if verify_job:
+            verify_job(role=role, started=started, deadline=deadline, child_exit=child.returncode, live=live)
         if child.returncode == 1 and "--replay-retained-lap" in args:
             failure = json.loads(Path(args[-1]).read_bytes())
             print("Replay refusal", failure.get("failure"), failure.get("error_type"), flush=True)
         assert child.returncode == 0, (child.returncode, out, err)
-        if verify_job:
-            verify_job()
-        elif os.name == "posix":
+        if os.name == "posix":
             try:
                 os.killpg(child.pid, 0)
             except ProcessLookupError:
@@ -1641,7 +1820,54 @@ def _run(directory: Path) -> None:
         child_exits=[0, 0, 0],
         drained="job" if verify_job else "process groups" if os.name == "posix" else None,
     )))
-    run(script, "--damaged")
+    # Extra real launches only in the isolated installed kit on a disposable
+    # hosted Windows runner. Leave a minute of the same budget for later runs.
+    outside = Path.cwd().resolve()
+    kit = outside / "recipient/LapSim"
+    repeat_damaged = (
+        verify_job is not None and sys.platform == "win32" and sys.flags.isolated
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and os.environ.get("RUNNER_OS") == "Windows"
+        and os.environ.get("GITHUB_JOB") == "installed"
+        and os.environ.get("GITHUB_RUN_ID", "").isdigit()
+        and os.environ.get("GITHUB_REPOSITORY", "").casefold() == "lucaskazaki/lapsim"
+        and outside.name.startswith("lapsim package λ ") and directory.parent == outside
+        and Path(sys.prefix).resolve() == kit / ".venv"
+        and Path(script) == kit / "tests/test_desktop_switch_flow.py"
+    )
+    if repeat_damaged:
+        store = directory / "local/LapSim"
+        assert path.parent == store / "runs"
+        lab = store / "dynamics_runs"
+        prior = {path: receipt["file_sha256"]}
+        for run_id, digest in saved.values():
+            prior[lab / (run_id + ".json")] = digest
+        assert len(prior) == 4
+
+        def unchanged():
+            # Each child exclusively creates, checks and removes its own
+            # damaged profile. No acceptance data may change between launches.
+            assert not os.path.lexists(store / "car_profiles.json")
+            assert set(path.parent.iterdir()) == {path} and set(lab.iterdir()) == set(prior) - {path}
+            stamps = []
+            for name, digest in prior.items():
+                assert name.resolve(strict=True) == name and name.is_file()
+                assert sha256(name.read_bytes()).hexdigest() == digest
+                stamps.append(name.stat().st_mtime_ns)
+            return stamps
+
+        baseline = unchanged()
+        count = 0
+        while count < 3 and (count == 0 or deadline - time.monotonic() >= 60):
+            run(script, "--damaged")
+            assert unchanged() == baseline
+            count += 1
+        print("WINDOWS_DAMAGED=" + json.dumps(dict(
+            runs=count, inputs_unchanged=True, budget_limited=count < 3,
+        )), flush=True)
+    else:
+        run(script, "--damaged")
     profile, = [s.split("=")[1] for s in run(script, "--save-profile").splitlines() if s.startswith("PROFILE=")]
     comparison = payload(run(script, "--compare-profile"), "COMPARISON=")
     assert comparison.pop("profile") == profile and len(bytes.fromhex(profile)) == 32

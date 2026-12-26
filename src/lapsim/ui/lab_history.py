@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
+from heapq import nlargest
 from math import degrees, isfinite
+from os import scandir
 from pathlib import Path
 import re
 import stat
@@ -38,6 +41,77 @@ def _stamp(path: Path) -> int | None:
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         return None
     return info.st_mtime_ns
+
+
+def _recent_runs(directory: Path) -> list[tuple[int, str]]:
+    """The 50 newest local names, with the same tie-break as Latest."""
+    def candidates():
+        with scandir(directory) as files:
+            for item in files:
+                path = directory / item.name
+                try:
+                    stamp = _stamp(path)
+                except FileNotFoundError:  # Removed during enumeration.
+                    continue
+                if stamp is not None:
+                    yield stamp, path.stem
+
+    return nlargest(50, candidates())
+
+
+class _RecentPicker:
+    """A bounded, keyboard-accessible list of local names, never file contents."""
+
+    def __init__(
+        self, window: tk.Toplevel, runs: list[tuple[int, str]], use: Callable[[int, str], None],
+    ) -> None:
+        self.window = window
+        window.title("LapSim · Recent four-wheel comparisons")
+        panel = tk.Frame(window, padx=12, pady=10)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+        tk.Label(
+            panel, text="Up to 50 most recent comparisons · newest first", font="TkHeadingFont",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.listbox = tk.Listbox(
+            panel, selectmode="browse", exportselection=False, takefocus=True,
+            font="TkFixedFont", width=87, height=min(10, max(4, len(runs))),
+        )
+        self.listbox.grid(row=1, column=0, sticky="nsew")
+        down = tk.Scrollbar(panel, command=self.listbox.yview)
+        down.grid(row=1, column=1, sticky="ns")
+        across = tk.Scrollbar(panel, orient="horizontal", command=self.listbox.xview)
+        across.grid(row=2, column=0, sticky="ew")
+        self.listbox.configure(yscrollcommand=down.set, xscrollcommand=across.set)
+        for stamp, run_id in runs:
+            try:
+                local = datetime.fromtimestamp(stamp // 1_000_000_000).isoformat(" ")
+            except (OSError, OverflowError, ValueError):
+                local = "Time unavailable"
+            self.listbox.insert("end", f"{local:19}  {run_id}")
+        self.listbox.selection_set(0)
+        self.listbox.activate(0)
+
+        def accept(_event=None):
+            selected = self.listbox.curselection()
+            if selected:
+                use(*runs[selected[0]])
+            return "break"
+
+        footer = tk.Frame(panel)
+        footer.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.use_button = tk.Button(footer, text="Use ID", command=accept)
+        self.use_button.pack(side="right")
+        self.cancel_button = tk.Button(footer, text="Cancel", command=window.destroy)
+        self.cancel_button.pack(side="right", padx=6)
+        tk.Label(
+            footer, text="Local modification time · Press Enter to fill the ID, then Verify and plot.",
+        ).pack(side="left")
+        self.listbox.bind("<Return>", accept)
+        self.listbox.bind("<KP_Enter>", accept)
+        window.bind("<Escape>", lambda _event: window.destroy())
+        self.listbox.focus_set()
 
 
 def _limits(values: list[float]) -> tuple[float, float]:
@@ -235,6 +309,7 @@ class LabHistory:
         self._submit = submit
         self._busy = False
         self.choosing = False
+        self.picker: _RecentPicker | None = None
         self._shown = ""
         self.window = tk.Toplevel(parent)
         self.window.title("LapSim · Verify four-wheel history")
@@ -254,8 +329,12 @@ class LabHistory:
         self.entry.grid(row=0, column=1, sticky="ew", padx=8)
         self.latest_button = tk.Button(panel, text="Latest", command=self._latest)
         self.latest_button.grid(row=0, column=2, padx=(0, 6))
-        self.browse_button = tk.Button(panel, text="Browse…", command=self._browse)
-        self.browse_button.grid(row=0, column=3)
+        files = tk.Frame(panel)
+        files.grid(row=0, column=3)
+        self.recent_button = tk.Button(files, text="Recent…", command=self._recent)
+        self.recent_button.pack(side="left", padx=(0, 6))
+        self.browse_button = tk.Button(files, text="Browse…", command=self._browse)
+        self.browse_button.pack(side="left")
         actions = tk.Frame(panel)
         actions.grid(row=1, column=0, columnspan=4, sticky="ew", pady=6)
         self.verify_button = tk.Button(actions, text="Verify and plot", command=self._verify)
@@ -317,7 +396,7 @@ class LabHistory:
 
     def _controls(self) -> None:
         state = "disabled" if self._busy or self.choosing else "normal"
-        for widget in (self.entry, self.latest_button, self.browse_button,
+        for widget in (self.entry, self.latest_button, self.recent_button, self.browse_button,
                        self.verify_button, self.copy_button):
             widget.configure(state=state)
 
@@ -356,6 +435,60 @@ class LabHistory:
         else:
             self._select(newest[1])
             self._previous("Latest file by modification time. Verify to view it.")
+
+    def _recent(self) -> None:
+        if self._busy or self.choosing:
+            return
+        try:
+            directory = _directory()
+            runs = _recent_runs(directory)
+        except FileNotFoundError:
+            self._previous("No saved comparisons found. Run A/B in the lab first.")
+            return
+        except (OSError, ValueError):
+            self._previous("Cannot list local comparisons. Check the saved runs folder.")
+            return
+        if not runs:
+            self._previous("No saved comparisons found. Run A/B in the lab first.")
+            return
+
+        def choose(stamp: int, run_id: str) -> None:
+            if self._busy or self.picker is None or self.picker.window is not window:
+                return
+            try:
+                eligible = _directory() == directory and _stamp(directory / (run_id + ".json")) == stamp
+            except (OSError, ValueError):
+                eligible = False
+            window.destroy()
+            if not self._live():
+                return
+            if not eligible:
+                self._previous("That file changed or is unavailable. Open Recent again.")
+                return
+            self._select(run_id)
+            self._previous("Selected a local comparison. Verify and plot to view it.")
+            self.verify_button.focus_set()
+
+        def closed(event: tk.Event) -> None:
+            if event.widget is window:
+                self.picker = None
+                self.choosing = False
+                # Lab shutdown can destroy the controls before this child.
+                if self._live() and self.entry.winfo_exists():
+                    self._controls()
+                    self.recent_button.focus_set()
+
+        window = tk.Toplevel(self.window)
+        window.bind("<Destroy>", closed)
+        self.choosing = True
+        self._controls()
+        try:
+            window.transient(self.window)
+            self.picker = _RecentPicker(window, runs, choose)
+        except tk.TclError:
+            window.destroy()
+            if self._live():
+                self._previous("Cannot show recent comparisons. Browse or paste a full ID.")
 
     def _live(self) -> bool:
         try:
