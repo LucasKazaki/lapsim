@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import sha256
 import json
-from math import ceil, isfinite
+from math import ceil, cos, isfinite, sin
 from pathlib import Path
 import queue
 import threading
@@ -14,7 +15,7 @@ import tkinter as tk
 from dataclasses import asdict, dataclass, field, replace
 from threading import Condition, Lock, current_thread
 from tkinter import filedialog, messagebox, simpledialog
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -45,7 +46,7 @@ from .course_catalog import (
     load_imported_course_catalog, solver_cell_count_for_course,
     solver_track_for_course,
 )
-from .driver_view import DriverCellDecision, DriverPlayback
+from .driver_view import DriverCellDecision, DriverFrame, DriverPlayback
 from .pose_driver_playback import PoseDriverLivePlayback, PoseDriverPlayback
 from .garage import CAR_INPUT_KEYS, ProfileStore, SavedCarProfile
 from .presets import VehicleSetup, make_prius_benchmark
@@ -423,12 +424,16 @@ class _LapJob:
     saving: bool = False
     stepping: bool = False
     paused: bool = field(default=False, init=False)
+    # The bounded preview queue is lossy. Retain only this hold's publication
+    # so a late preview cannot strand Step before its first Tk poll.
+    step_update: tuple[str, str, Any, Any] | None = field(default=None, init=False, repr=False)
     preview_failed: bool = field(default=False, init=False)
     _decision: Condition = field(default_factory=Condition, repr=False)
 
     def _release(self) -> None:
         """Called with the decision lock. No advance credit survives this boundary."""
         self.paused = False
+        self.step_update = None
         self._decision.notify_all()
 
     def wait_at_cell(self, snapshot: LapProgressSnapshot, publish: Callable[[], None]) -> None:
@@ -444,6 +449,7 @@ class _LapJob:
         finally:
             with self._decision:
                 self.paused = False
+                self.step_update = None
 
     def advance(self, *, resume: bool = False) -> bool:
         with self._decision:
@@ -851,6 +857,7 @@ class LapSimDesktop:
                 self._sync_step_controls()
         if finish and self._lap_job is job and not self._closed:
             job.finish_and_close()
+            self._clear_step_map()
             self._sync_step_controls()
             if self.stop_lap_button is not None:
                 self.stop_lap_button.configure(state="disabled")
@@ -2881,8 +2888,8 @@ class LapSimDesktop:
         background, foreground = self._theme_colors()
         canvas.configure(background=background, highlightbackground=foreground)
         canvas.delete("all")
-        width = max(canvas.winfo_width(), 200)
-        height = max(canvas.winfo_height(), 200)
+        viewport_w, viewport_h = canvas.winfo_width(), canvas.winfo_height()
+        width, height = max(viewport_w, 200), max(viewport_h, 200)
         if self._driver_live_mode and self._driver_preview_track is not None:
             self._draw_driver_static_preview(
                 canvas, self._driver_preview_track, width, height, foreground,
@@ -2905,6 +2912,18 @@ class LapSimDesktop:
             )
             return
         frame = playback.frame_at(self._driver_playback_time_s)
+        job, step = self._lap_job, self._displayed_step
+        locate = (
+            step is not None and job is not None and job.kind == "single"
+            and job.stepping and job.paused and job.accepted is step
+            and not job.stop_requested and not job.closing
+            and self._driver_live_mode and self._driver_stream_active
+            and isinstance(playback, DriverPlayback)
+            and frame.time_s == step.elapsed_time_s and frame.distance_m == step.lap_station_m
+            and viewport_w >= 560 and viewport_h >= 124
+        )
+        if locate:
+            width, height = viewport_w, viewport_h
         ahead_m = self._driver_look_ahead_m
         behind_m = ahead_m * 0.25
         scale = height * 0.80 / (ahead_m + behind_m)
@@ -2933,8 +2952,9 @@ class LapSimDesktop:
             12, 12, text="FORWARD ↑", anchor="nw", fill=foreground,
             font=FONT_BOLD,
         )
+        compact = locate and height < 180
         canvas.create_text(
-            width - 12, 12,
+            12 if compact else width - 12, 36 if compact else 12,
             text=("LIVE SYNTHETIC POSE · ASSUMED PATH"
                   if isinstance(playback, PoseDriverLivePlayback) else
                   ("LIVE MODEL STEP" if self._driver_stream_active
@@ -2943,7 +2963,7 @@ class LapSimDesktop:
                   "SYNTHETIC POSE MODEL · EXPERIMENT"
                   if isinstance(playback, PoseDriverPlayback) else
                   "MODEL REFERENCE · NOT POSE"),
-            anchor="ne", fill=foreground,
+            anchor="nw" if compact else "ne", fill=foreground,
             font=("Consolas", 9),
         )
         canvas.create_text(
@@ -2951,6 +2971,102 @@ class LapSimDesktop:
             text=f"Look-ahead {ahead_m:.0f} m · wheel to zoom",
             anchor="sw", fill=foreground, font=("Consolas", 9),
         )
+        if locate and step is not None:
+            self._draw_step_map(
+                canvas, playback, frame, step, width, height, background, foreground,
+            )
+
+    def _clear_step_map(self) -> None:
+        if self._displayed_step is not None:
+            self._displayed_step = None
+            if self.driver_canvas is not None:
+                self.driver_canvas.delete("step_map")
+
+    @staticmethod
+    def _draw_step_map(
+        canvas: tk.Canvas, playback: DriverPlayback, frame: DriverFrame,
+        step: LapProgressSnapshot, width: int, height: int, background: str, foreground: str,
+    ) -> None:
+        """Fit the entire solver grid in fixed map axes, including the closing point."""
+        left, right = width - 252, width - 12
+        compact = height < 180
+        top, bottom = (6, height - 6) if compact else (38, min(height - 10, 272))
+        upper, lower = (top + 40, bottom - 50) if compact else (top + 48, bottom - 62)
+        xs, ys = playback.track_x, playback.track_y
+        xmin, xmax = float(xs.min()), float(xs.max())
+        ymin, ymax = float(ys.min()), float(ys.max())
+        scale = min(
+            (right - left - 44) / (xmax - xmin) if xmax > xmin else float("inf"),
+            (lower - upper) / (ymax - ymin) if ymax > ymin else float("inf"),
+        )
+        if not isfinite(scale) or scale <= 0:
+            return
+        mid = (left + right) / 2
+        # The local path rotates, but this projection always has +Y pointing up.
+        map_x = mid + (xs - (xmin + xmax) / 2) * scale
+        map_y = (upper + lower) / 2 - (ys - (ymin + ymax) / 2) * scale
+        x = mid + (frame.x_m - (xmin + xmax) / 2) * scale
+        y = (upper + lower) / 2 - (frame.y_m - (ymin + ymax) / 2) * scale
+
+        def tags(part: str) -> tuple[str, str]:
+            return "step_map", "step_map_" + part
+
+        def label(
+            part: str, px: float, py: float, text: str,
+            anchor: Literal["center", "w", "e"] = "center",
+        ) -> None:
+            header = part == "title"
+            canvas.create_text(
+                px, py, text=text, anchor=anchor, tags=tags(part),
+                fill=background if header else foreground,
+                font=("Segoe UI", -11 if compact else -12, "bold" if header else "normal"),
+            )
+
+        canvas.create_rectangle(
+            left, top, right, bottom, fill=background, outline=foreground, tags=tags("panel"),
+        )
+        bar = 16 if compact else 20
+        canvas.create_rectangle(
+            left, top, right, top + bar, fill=foreground, outline="", tags=tags("bar"),
+        )
+        label("title", mid, top + bar / 2, f"Fixed course · Cell {step.cell_index + 1}/{step.cell_count}")
+        key_y = top + bar + 8
+        canvas.create_rectangle(
+            left + 8, key_y - 4, left + 16, key_y + 4,
+            outline=foreground, fill=background, tags=tags("symbol"),
+        )
+        label("key", left + 21, key_y, "Start", "w")
+        label("axes", right - 8, key_y, "+X →    +Y ↑", "e")
+        canvas.create_line(
+            *np.column_stack((map_x, map_y)).ravel().tolist(),
+            fill=foreground, width=1.5, smooth=False, tags=tags("path"),
+        )
+        sx, sy = map_x[0], map_y[0]
+        canvas.create_rectangle(
+            sx - 6, sy - 6, sx + 6, sy + 6,
+            outline=foreground, fill=background, tags=tags("start"),
+        )
+        angle = frame.course_heading_rad
+        tip = (x + 15 * cos(angle), y - 15 * sin(angle))
+        # An arrow parallel to the road needs contrast against the line itself.
+        canvas.create_line(
+            x, y, *tip, fill=background, width=4, arrow="last", arrowshape=(8, 9, 4),
+            tags=tags("halo"),
+        )
+        canvas.create_line(
+            x, y, *tip, fill=foreground, width=2, arrow="last", arrowshape=(6, 7, 3),
+            tags=tags("heading"),
+        )
+        canvas.create_oval(
+            x - 3.5, y - 3.5, x + 3.5, y + 3.5,
+            fill=foreground, outline=background, tags=tags("marker"),
+        )
+        power = step.battery_power_w
+        net = f"{power / 1000:+.1f}" if power is not None and isfinite(power) else "—"
+        label("position", mid, bottom - (24 if compact else 30),
+              f"X {frame.x_m:+.1f} m    Y {frame.y_m:+.1f} m")
+        label("values", mid, bottom - (9 if compact else 12),
+              f"{step.speed_mps * 3.6:.1f} km/h · {net} kW net")
 
     def _draw_driver_static_preview(
         self, canvas: tk.Canvas, track: Any, width: int, height: int,
@@ -3534,7 +3650,7 @@ class LapSimDesktop:
 
     def _set_busy(self, busy: bool) -> None:
         self.run_in_progress = busy
-        self._displayed_step = None
+        self._clear_step_map()
         state = "disabled" if busy else "normal"
         self.run_button.configure(state=state)
         if self.stop_lap_button is not None:
@@ -3640,17 +3756,28 @@ class LapSimDesktop:
         """Keep only the newest accepted cell when the UI draws more slowly."""
 
         update = (name, phase, track, snapshot)
-        try:
-            self.progress_queue.put_nowait(update)
-        except queue.Full:
-            try:
-                self.progress_queue.get_nowait()
-            except queue.Empty:
-                pass
+        job = getattr(self, "_lap_job", None)
+        if job is not None and not job.stepping:
+            job = None
+        with job._decision if job is not None else nullcontext():
+            if job is not None:
+                if job.worker is not None and current_thread() is not job.worker:
+                    return
+                if job.paused and (snapshot is not job.accepted or job.step_update is not None):
+                    return
             try:
                 self.progress_queue.put_nowait(update)
             except queue.Full:
-                pass
+                try:
+                    self.progress_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.progress_queue.put_nowait(update)
+                except queue.Full:
+                    pass
+            if job is not None and job.paused:
+                job.step_update = update
 
     def _poll_live_progress(self) -> None:
         latest = None
@@ -3659,9 +3786,21 @@ class LapSimDesktop:
                 latest = self.progress_queue.get_nowait()
             except queue.Empty:
                 break
-        if latest is None or not self.run_in_progress:
+        if not self.run_in_progress:
             return
-        if self._lap_job is not None and self._lap_job.stop_requested:
+        job = self._lap_job
+        if job is not None and job.stop_requested:
+            return
+        if job is not None and job.stepping and job.paused:
+            # Compare by identity before any HUD, plot or progress mutation.
+            # The slot may be empty, stale or even carry an equal-valued copy.
+            latest = job.step_update
+            if (
+                latest is None or latest[3] is not job.accepted
+                or self._displayed_step is job.accepted
+            ):
+                return
+        if latest is None:
             return
         name, phase, track, snapshot = latest
         if isinstance(snapshot, (PathConstraintProgressSnapshot, SpeedPeriodicPhaseSnapshot)):
@@ -3760,10 +3899,11 @@ class LapSimDesktop:
                 f"{cell_number}/{cell_count} cells ({fraction:.0%})",
                 fraction=fraction,
             )
-        self._render_driver_frame()
-        job = self._lap_job
-        if job is not None and job.paused and job.accepted is snapshot:
+        held = job is not None and job.paused and job.accepted is snapshot
+        if held:
             self._displayed_step = snapshot
+        self._render_driver_frame()
+        if held:
             self.status_text.set(
                 f"Paused at cell {cell_number}/{cell_count} · Next cell, Resume lap or Stop lap."
             )
@@ -4217,7 +4357,7 @@ class LapSimDesktop:
             or not job.advance(resume=resume)
         ):
             return
-        self._displayed_step = None
+        self._clear_step_map()
         self._sync_step_controls()
         self.status_text.set("Resuming lap…" if resume else "Calculating next cell…")
 
@@ -4278,7 +4418,7 @@ class LapSimDesktop:
         if self.stop_lap_button is not None:
             self.stop_lap_button.configure(state="disabled")
         if job.request_stop():
-            self._displayed_step = None
+            self._clear_step_map()
             self._sync_step_controls()
             self._driver_live_update_serial += 1
             self._set_calculation_progress("stopped", "Stop requested · waiting for worker")
@@ -5053,6 +5193,7 @@ class LapSimDesktop:
         except Exception:
             if self._lap_job is None or not self._lap_job.abort_steps():
                 raise
+            self._clear_step_map()
             self._lap_job.preview_failed = True
         self._poll_pose_progress()
         job = self._lap_job

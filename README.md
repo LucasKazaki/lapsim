@@ -335,7 +335,9 @@ To inspect a lap as the solver calculates it, choose **Centerline (default)**
 and **Step lap**. Driver view holds the first completed cell. Use **Next cell**
 to inspect the next speed, force and power readings, **Resume lap** to finish
 and save, or **Stop lap** to end the run without a partial save. The ordinary
-Run button still calculates the whole lap in one go.
+Run button still calculates the whole lap in one go. While paused, the fixed
+course overview shows your current cell, map coordinates, heading arrow,
+speed and signed battery power alongside the rotating local view.
 
 The fixed **Calculate** strip labels its **Calculation progress** bar and
 animates it during planning. During speed preparation it shows the measured
