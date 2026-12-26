@@ -117,6 +117,126 @@ def _stop_active_lap(root, app, runs, errors):
     }))
 
 
+def _lab_pair(root, app, errors):
+    """Exercise the independent synthetic lab after changing the lap profile."""
+    import tkinter as tk
+    from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+
+    directory = default_dynamics_run_directory().resolve()
+    assert directory.is_relative_to(Path.cwd().resolve()) and not list(directory.glob("*"))
+    button, = (w for w in app._walk_widgets(root)
+               if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
+    button.invoke()
+    root.update()
+    lab, = app._dynamics_labs
+    assert lab.window.winfo_viewable() and lab.native_record_button.winfo_viewable()
+    assert lab.native_record_button.cget("state") == "normal"
+    assert lab.native_note.winfo_viewable() and "Chrono unavailable" in lab.native_note.cget("text")
+    assert lab._study_host is None and not hasattr(lab, "full_study")
+
+    def change(field, value, owner=lab):
+        entry, = (w for w in owner._walk_widgets(owner.window)
+                  if isinstance(w, tk.Entry) and str(w.cget("textvariable")) == str(field))
+        _edit(entry, value)
+
+    assert float(lab.config_vars["mass_kg"].get()) == 300
+    change(lab.maneuver_vars["duration_s"], "0.2")
+    change(lab.config_vars["mass_kg"], "320")
+    for key, value in (("wind_world_x_mps", "-5"), ("x_min_m", "-1"),
+                       ("x_max_m", "1"), ("y_min_m", "-1")):
+        change(lab.environment_vars[key], value)
+    patch, = (w for w in lab._walk_widgets(lab.window)
+              if isinstance(w, tk.Checkbutton) and w.cget("text") == "Enable low-grip rectangle")
+    patch.invoke()
+    lab.run_button.invoke()
+    job = lab._comparison
+    assert job is not None and job.worker is not None and lab.patch_enabled.get()
+    # Edit before Tk can consume the terminal. This must not relabel the save.
+    change(lab.config_vars["mass_kg"], "325")
+    deadline = time.monotonic() + 25
+    while lab._comparison is not None and time.monotonic() < deadline:
+        root.update()
+        assert not errors, errors
+        time.sleep(0.01)
+    assert lab._comparison is None and not job.worker.is_alive()
+    assert job.result[3] is None and lab.settings is job.settings
+    assert lab.settings.config.mass_kg == 320 and lab.view_notice.winfo_viewable()
+    assert "Inputs changed" in lab.view_note.get()
+    assert lab.canvas.get_tk_widget().winfo_viewable()
+    assert lab.metric_values["airspeed"].get() == "17.000"
+    assert lab.metric_values["road"].get() == "ASSUMED"
+    labels = [t.get_text() for t in lab.ax_car.texts if "grip×" in t.get_text()]
+    for name, grip, text in zip(("FL", "FR", "RL", "RR"), ("1.00", "0.60", "1.00", "0.60"),
+                                labels, strict=True):
+        assert text.startswith(name) and text.endswith("grip×" + grip)
+    saved, = directory.glob("*.json")
+    assert saved.stem == job.result[2] and saved.stem[:12] in lab.status.get()
+    before = saved.read_bytes()
+    change(lab.config_vars["mass_kg"], "320.0")
+    assert not lab.view_note.get()
+    change(lab.environment_vars["wind_world_x_mps"], "-")
+    assert lab.view_note.get() and lab.settings is job.settings
+    assert lab.metric_values["airspeed"].get() == "17.000"
+    lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
+    assert lab._closed and not lab._view_traces and not lab.window.winfo_exists()
+
+    # Start a new default pair. Close the desktop while it still owns the
+    # comparison, without assuming that its OS thread is still computing.
+    button.invoke()
+    root.update()
+    fresh, = (child for child in app._dynamics_labs if not child._closed)
+    assert fresh.runs is None and not fresh.view_note.get() and not fresh.patch_enabled.get()
+    change(fresh.maneuver_vars["duration_s"], "0.2", fresh)
+    fresh.run_button.invoke()
+    pending = fresh._comparison
+    assert pending is not None and pending.worker is not None
+    root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    assert app._root_close == "waiting" and fresh._close_requested
+    root.mainloop()
+    assert not errors, errors
+    assert app._closed and fresh._closed and fresh._comparison is None
+    assert not pending.worker.is_alive() and pending.result[3] is None
+    assert not fresh._view_traces and not app._dynamics_labs
+    assert saved.read_bytes() == before
+    other = directory / (pending.result[2] + ".json")
+    assert saved != other and set(directory.iterdir()) == {saved, other}
+    print("LAB_SAVES=" + json.dumps({
+        str(mass): [path.stem, sha256(path.read_bytes()).hexdigest()]
+        for mass, path in ((320, saved), (300, other))
+    }))
+
+
+def _read_pairs():
+    from lapsim.experiments.dynamics_record import (
+        DynamicsComparisonRecord, default_dynamics_run_directory,
+    )
+
+    directory = default_dynamics_run_directory().resolve()
+    assert directory.is_relative_to(Path.cwd().resolve())
+    evidence = {}
+    for path in directory.glob("*.json"):
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        # The record reader reintegrates both trajectories, including road status.
+        record = DynamicsComparisonRecord.load(path)
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+        data = record.to_dict()
+        mass = data["inputs"]["vehicle_config"]["mass_kg"]
+        assert path.stem == record.run_id and mass in (300, 320)
+        assert data["inputs"]["environment"]["wind_world_x_mps"] == (-5 if mass == 320 else 0)
+        assert data["validity"]["both_runs_within_declared_road_domain"]
+        assert set(data["runs"]) == {"A", "B"}
+        for run in data["runs"].values():
+            assert run["times_s"] == [i * 0.01 for i in range(21)]
+            assert len(run["states"]) == 21 and len(run["evaluations"]) == 20
+            first = run["evaluations"][0]
+            assert first["apparent_air_speed_mps"] == (17 if mass == 320 else 12)
+            grip = [w["road_friction_multiplier"] for w in first["wheels"]]
+            assert grip == ([1, 0.6, 1, 0.6] if mass == 320 else [1] * 4)
+        evidence[str(int(mass))] = [record.run_id, sha256(before[0]).hexdigest()]
+    assert set(evidence) == {"300", "320"}
+    print("PAIR_REPLAY=" + json.dumps(evidence))
+
+
 def _exercise(root, *, stop_first=False) -> None:
     from lapsim.experiments import RunRecord, default_run_directory
     from lapsim.ui.app import LapSimDesktop
@@ -240,7 +360,7 @@ def _exercise(root, *, stop_first=False) -> None:
     _select(app.course_menu, courses[DEFAULT_COURSE_ID])
     root.update_idletasks()
     assert app.course_spec.course_id == DEFAULT_COURSE_ID and step.get() == "5"
-    root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    _lab_pair(root, app, errors)
     assert not errors, errors
     assert app._closed and not app._owned_after_ids
     assert list(runs.iterdir()) == [path] and path.read_bytes() == saved
@@ -366,6 +486,14 @@ def _run(directory: Path) -> None:
     stopped = payload(run(script, "--stop"), "STOP=")
     output = run(script, "--child")
     assert "PASS desktop switch:" in output
+    saved = payload(output, "LAB_SAVES=")
+    verified = payload(run(script, "--read-pairs"), "PAIR_REPLAY=")
+    assert saved == verified and set(verified) == {"300", "320"}
+    print("FULL_COMPARE=" + json.dumps({
+        "replayed": verified, "states_per_car": 21, "trajectories": 4,
+        "changed_inputs_marked": True, "chrono_provider": False,
+        "closed_with_pending_result": True, "reader_exit": 0,
+    }))
     receipt = payload(output, "RECEIPT=")
     path = Path(receipt["path"])
     assert path.resolve().is_relative_to(directory)
@@ -432,6 +560,8 @@ if __name__ == "__main__":
             except tk.TclError:
                 pass
             raise
+    elif sys.argv[1:] == ["--read-pairs"]:
+        _read_pairs()
     elif len(sys.argv) == 1:
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp))
