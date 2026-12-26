@@ -30,47 +30,69 @@ def _edit(entry, value: str) -> None:
 
 
 def _stop_active_lap(root, app, runs, errors):
-    from lapsim.ui.app import _LapStopped
+    from lapsim.ui.app import _LapJob, _LapStopped
 
     stop = app.stop_lap_button
     assert root.winfo_viewable() and stop.winfo_viewable()
     assert stop.winfo_width() > 1 and stop.winfo_height() > 1
     assert stop.cget("state") == "disabled"
-    app.run_button.invoke()
-    job = app._lap_job
-    assert job and job.kind == "single" and app.run_in_progress
-    worker = job.worker
-    assert stop.cget("state") == "normal"
+    # The whole lap can finish between two Tk polls. Observe the unmodified
+    # worker at its real checkpoint, before it takes the decision lock. Only
+    # pace the second accepted cell until Tk dispatches the real Stop button.
+    # The solver, controls, snapshots, save gate and result poller stay live.
     observed = []
+    ready = threading.Event()
+    clicked = threading.Event()
+    checkpoint = _LapJob.check_stop.__code__
+
+    def synchronize(frame, event, arg):
+        if event == "call" and frame.f_code is checkpoint:
+            owner = frame.f_locals["self"]
+            if owner.accepted is not None and owner.worker is threading.current_thread():
+                observed.append(owner.accepted)
+                if len(observed) == 2:
+                    sys.setprofile(None)
+                    ready.set()
+                    if not clicked.wait(20):
+                        errors.append("Stop was never dispatched during the live lap")
 
     def observe():
         if not app.run_in_progress:
             root.quit()
             return
-        sample = job.accepted
-        if sample is not None and not job.stop_requested:
-            if not observed:
-                observed.append(sample)
-            elif sample.elapsed_time_s > observed[0].elapsed_time_s:
-                assert sample.cell_index > observed[0].cell_index
-                assert sample.total_distance_m > observed[0].total_distance_m
-                assert sample.cell_index + 1 < sample.cell_count
-                assert worker.is_alive() and job.terminal is None
-                observed.append(sample)
-                stop.invoke()
-                assert job.stop_requested and stop.cget("state") == "disabled"
-        root.after(5, observe)
+        if ready.is_set() and not clicked.is_set() and app._driver_playback_time_s > 0:
+            first, sample = observed
+            assert 0 < first.elapsed_time_s < sample.elapsed_time_s
+            assert 0 < first.total_distance_m < sample.total_distance_m
+            assert first.cell_index == 0 and sample.cell_index == 1
+            assert sample is job.accepted and sample.cell_count == 392
+            assert worker.is_alive() and job.terminal is None
+            assert "accepted cell" in app.driver_run_label.get()
+            stop.invoke()
+            assert job.stop_requested and stop.cget("state") == "disabled"
+            clicked.set()
+        root.after(10, observe)
 
-    root.after(5, observe)
-    root.mainloop()
+    previous = threading.getprofile()
+    threading.setprofile(synchronize)
+    try:
+        app.run_button.invoke()
+        job = app._lap_job
+        assert job and job.kind == "single" and app.run_in_progress
+        worker = job.worker
+        assert stop.cget("state") == "normal"
+        root.after(10, observe)
+        root.mainloop()
+    finally:
+        clicked.set()
+        threading.setprofile(previous)
     assert not errors, errors
     assert len(observed) == 2 and 0 < observed[0].elapsed_time_s
     assert not worker.is_alive() and worker.ident is not None
     assert job.stop_requested and not job.saving
     assert job.terminal[:2] == ("single", None) and isinstance(job.terminal[2], _LapStopped)
     boundary = job.accepted
-    assert observed[-1].elapsed_time_s <= boundary.elapsed_time_s
-    assert observed[-1].cell_index <= boundary.cell_index < boundary.cell_count - 1
+    assert observed[-1] is boundary and boundary.cell_index + 1 < boundary.cell_count
     assert app._lap_job is None and not app.run_in_progress
     assert app._calculation_progress_mode == "stopped"
     assert "Nothing saved" in app.status_text.get()
@@ -87,7 +109,7 @@ def _stop_active_lap(root, app, runs, errors):
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert app._closed and not app._owned_after_ids and not errors
     print("STOP=" + json.dumps({
-        "clock_s": [s.elapsed_time_s for s in (*observed, boundary)],
+        "synchronized_stop": True, "clock_s": [s.elapsed_time_s for s in (*observed, boundary)],
         "cells": [s.cell_index + 1 for s in (*observed, boundary)],
         "total_cells": boundary.cell_count,
         "distance_m": boundary.total_distance_m, "worker_exited": True,
