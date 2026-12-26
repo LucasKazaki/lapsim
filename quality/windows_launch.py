@@ -13,6 +13,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -115,9 +116,11 @@ def _windows(job):
     return matches
 
 
-def _close_desktop(job, *, frozen: Path | None):
+def _close_desktop(job, startup: Path, *, frozen: Path | None):
     until = time.monotonic() + 90
     while not (matches := _windows(job)):
+        if startup.is_file():
+            raise RuntimeError("LapSim startup failed before opening the desktop")
         if not _members(job) or time.monotonic() >= until:
             raise RuntimeError("No visible LapSim root after the launcher returned")
         time.sleep(0.15)
@@ -176,6 +179,7 @@ def _close_desktop(job, *, frozen: Path | None):
 def _attempt(root: Path, env: dict, stage: str, *, frozen: Path | None = None):
     # No user-supplied data enters the command stream. Use a file rather than
     # a pipe for output so a detached child's inherited handles cannot stall us.
+    startup = root / "launch-user-data/LapSim/logs/desktop_startup.log"
     log_path = root / f"{stage}.txt"
     if stage == "first-setup":
         command = b"call .\\setup_lapsim.cmd <nul"
@@ -224,7 +228,7 @@ def _attempt(root: Path, env: dict, stage: str, *, frozen: Path | None = None):
         if stage == "first-setup":
             _drain(job)
             return shell.returncode
-        return _close_desktop(job, frozen=frozen)
+        return _close_desktop(job, startup, frozen=frozen)
     except BaseException as failure:
         # Bound cleanup to this one attempt, including bootstrap descendants.
         try:
@@ -237,7 +241,22 @@ def _attempt(root: Path, env: dict, stage: str, *, frozen: Path | None = None):
         # Logs may contain local paths or pip output. Only classify in public CI.
         failure.add_note(f"Windows stage {stage}")
         try:
-            startup = root / "launch-user-data/LapSim/logs/desktop_startup.log"
+            if startup.is_file():
+                # Only fixed error categories and Python source locations.
+                # Never echo the exception message, paths or the console log.
+                details = startup.read_text(encoding="utf-8", errors="replace")
+                frames = []
+                for line in details.splitlines():
+                    match = re.search(
+                        r'[/\\]([\w.-]{1,60}\.py)", line (\d{1,8}),', line
+                    )
+                    if match:
+                        frames.append(f"{match[1]}:{match[2]}")
+                    elif match := re.match(
+                        r"^([A-Za-z.]{1,64}(?:Error|Exception)):", line
+                    ):
+                        frames.append(match[1])
+                failure.add_note(f"Desktop traceback {frames[-16:]}")
             for path in (log_path, startup):
                 if path.exists():
                     raw = path.read_bytes()
@@ -265,7 +284,7 @@ def exercise(root: Path, *, frozen: Path | None = None) -> dict:
     local = root / "launch-user-data"
     local.mkdir()
     env.update(LOCALAPPDATA=str(local), LAPSIM_DATA_BUNDLE=str(local / "no-bundle"))
-    for name in ("PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY"):
+    for name in ("PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY", "ERRORLEVEL"):
         env.pop(name, None)
     evidence = {}
     if frozen:
@@ -289,6 +308,7 @@ def exercise(root: Path, *, frozen: Path | None = None) -> dict:
                 timeout=20,
             )
         )
+        print("Plain CMD installation selected Python", version, flush=True)
         marker = venv / ".lapsim-ready.json"
         original = marker.read_bytes()
         receipt = json.loads(original)

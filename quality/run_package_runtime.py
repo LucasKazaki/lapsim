@@ -841,6 +841,23 @@ def verify(output: Path, *, desktop: bool) -> dict:
     # and installed code. Only these owned temporary environments are removed.
     with TemporaryDirectory(prefix="lapsim package λ ") as temporary:
         outside = Path(temporary)
+        # Surface recipient startup failures before running the long reference suites.
+        extracted = outside / "source space λ"
+        extracted.mkdir()
+        with tarfile.open(packages["sdist"]) as archive:
+            archive.extractall(extracted, filter="data")
+        source = next(path for path in extracted.iterdir() if path.is_dir())
+        if desktop:
+            # The editable bootstrap uses the extracted sdist's own capture.
+            capture = source / ".lapsim-source-info.json"
+            bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
+        windows_lifecycle = None
+        if desktop and os.name == "nt":
+            from windows_launch import exercise
+
+            _windows_quickstart(source, output, installed=False)
+            # The user-facing installer must be the first creator of .venv.
+            windows_lifecycle = exercise(source)
         for kind, package in packages.items():
             environment = outside / kind
             venv.EnvBuilder(with_pip=True).create(environment)
@@ -936,22 +953,6 @@ def verify(output: Path, *, desktop: bool) -> dict:
             != results["sdist"]["fused_grid_inputs"]["identity"]
         ):
             raise RuntimeError("Wheel and sdist fused-course declared inputs differ")
-        extracted = outside / "source space λ"
-        extracted.mkdir()
-        with tarfile.open(packages["sdist"]) as archive:
-            archive.extractall(extracted, filter="data")
-        source = next(path for path in extracted.iterdir() if path.is_dir())
-        if desktop:
-            # The editable bootstrap uses the extracted sdist's own capture.
-            capture = source / ".lapsim-source-info.json"
-            bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
-        windows_lifecycle = None
-        if desktop and os.name == "nt":
-            from windows_launch import exercise
-
-            _windows_quickstart(source, output, installed=False)
-            # The user-facing installer must be the first creator of .venv.
-            windows_lifecycle = exercise(source)
         launch = (
             ["--launch", "--desktop-self-test", str(output / "bootstrap-desktop.json")]
             if desktop
