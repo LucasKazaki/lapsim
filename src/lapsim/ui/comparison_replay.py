@@ -31,6 +31,8 @@ _LIMITS = {
     "tire.road_grip_multiplier": 0.0,
 }
 
+_LEGACY_LIMITS = {k: v for k, v in _LIMITS.items() if k != "tire.road_grip_multiplier"}
+
 
 @dataclass(frozen=True)
 class _Lap:
@@ -41,6 +43,7 @@ class _Lap:
     profile_id: str
     label: str
     course: str
+    legacy: bool
     settings_hash: str
     count: int
     start: float
@@ -60,11 +63,27 @@ def _describe(payload: dict, path: Path, stamp: tuple, data: bytes) -> _Lap:
     track, solver, run = settings["track"], settings["solver"], settings["endurance_config"]
     profile, label = settings.pop("profile_id"), settings.pop("profile_label")
     course, count, start = track["id"], track["cell_count"], run["starting_speed_mps"]
+    # The pre-grip v2 writer omitted all five fields together. Never infer
+    # legacy status from a missing channel alone or accept a partial record.
+    tires = (
+        config["base_profile_manifest"]["model_config"]["fields"]["tire"],
+        config["effective_vehicle_config"]["fields"]["tire"],
+    )
+    if any(t["class"] != "Tire" or not isinstance(t["fields"], dict) for t in tires):
+        raise ValueError
+    evidence = (
+        "conditions" in settings, "tire.road_grip_multiplier" in trace["channels"],
+        "profile_fields_differ_from_base" in config,
+        *("road_grip_multiplier" in t["fields"] for t in tires),
+    )
+    legacy = not any(evidence)
+    if not legacy and not all(evidence):
+        raise ValueError
     if (
         payload["schema_version"] != 2
         or payload["simulation_mode"] != "prescribed_path_distance_domain"
         or payload["evidence_level"] != "simulation_model_estimate"
-        or set(settings) != {"track", "solver", "driver", "conditions", "endurance_config"}
+        or set(settings) - {"conditions"} != {"track", "solver", "driver", "endurance_config"}
         or result["status"] != "completed" or result["termination_reason"] != "completed"
         or type(result["completed_laps"]) is not int or result["completed_laps"] != 1
         or type(run["laps"]) is not int or run["laps"] != 1
@@ -76,7 +95,7 @@ def _describe(payload: dict, path: Path, stamp: tuple, data: bytes) -> _Lap:
         or type(trace["sample_count"]) is not int or trace["sample_count"] != count or count <= 0
         or not _number(solver["requested_maximum_cell_length_m"])
         or solver["requested_maximum_cell_length_m"] <= 0
-        or "cell_road_grip_multiplier" in settings["conditions"]
+        or "cell_road_grip_multiplier" in settings.get("conditions", {})
     ):
         raise ValueError
 
@@ -121,7 +140,7 @@ def _describe(payload: dict, path: Path, stamp: tuple, data: bytes) -> _Lap:
     return _Lap(
         path=path, stamp=stamp, size=len(data), digest=sha256(data).hexdigest(),
         profile_id=profile, label=label if label.isprintable() else repr(label)[1:-1],
-        course=course, settings_hash=_sha256_json(settings), count=count,
+        course=course, legacy=legacy, settings_hash=_sha256_json(settings), count=count,
         start=start, ceiling=ceiling, finish=result["ending_speed_mps"],
         seconds=result["lap_times_s"][0], energy=result["pack_energy_kwh"],
     )
@@ -162,11 +181,12 @@ def _replay(side: str, lap: _Lap) -> tuple[str, dict[str, float]]:
     ):
         raise ValueError(f"{side}: replay identity, completion or sample count disagrees.")
     metrics = replay["metrics"]
+    limits = _LEGACY_LIMITS if lap.legacy else _LIMITS
     if (
-        len(metrics) != len(_LIMITS) or {m["name"] for m in metrics} != _LIMITS.keys()
+        len(metrics) != len(limits) or {m["name"] for m in metrics} != limits.keys()
         or any(
             m["passed"] is not True or not _number(m["tolerance"])
-            or m["tolerance"] != _LIMITS[m["name"]]
+            or m["tolerance"] != limits[m["name"]]
             or not _number(m["maximum_absolute_error"])
             or not 0 <= m["maximum_absolute_error"] <= m["tolerance"]
             for m in metrics
@@ -198,6 +218,8 @@ def verify_comparison(a: str, b: str) -> str:
     right = _read("B", folder / f"{b}.json")
     if left.profile_id == right.profile_id:
         raise ValueError("Incompatible laps: choose two different vehicle profiles.")
+    if left.legacy != right.legacy:
+        raise ValueError("Incompatible laps: do not mix legacy and current grip evidence.")
     if left.settings_hash != right.settings_hash:
         raise ValueError("Incompatible laps: course, grid, driver, grip or start settings differ.")
     if left.start != min(left.ceiling, right.ceiling):
@@ -213,14 +235,16 @@ def verify_comparison(a: str, b: str) -> str:
                 raise ValueError
         except (OSError, ValueError):
             raise ValueError(f"{side}: saved lap changed during verification.") from None
+    limits = _LEGACY_LIMITS if left.legacy else _LIMITS
     return "\n".join((
         "Comparison verified", f"Course: {left.course}",
         f"Shared start: {left.start:.6f} m/s",
         f"B − A: {right.seconds - left.seconds:+.6f} s · {right.energy - left.energy:+.6f} kWh",
-        "", summary_a, "", summary_b, "",
+        ("Legacy v2 · road grip not recorded. Replay assumes 1.0." if left.legacy else ""),
+        summary_a, "", summary_b, "",
         "Model: prescribed_path_distance_domain. No physical telemetry validation.",
         "Hashes captured at verification. Original pairing is not authenticated.",
         "", "Replay metrics · maximum absolute error vs tolerance",
         *(f"{name}: A {errors_a[name]:.6g} · B {errors_b[name]:.6g} · limit {limit:g}"
-          for name, limit in _LIMITS.items()),
+          for name, limit in limits.items()),
     ))

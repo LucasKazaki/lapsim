@@ -511,7 +511,8 @@ the two IDs in order. After restarting, browse for both local saved JSON
 files or paste their full IDs, then choose **Verify both**. The report
 shows each numerical replay, B minus A and any source or runtime differences.
 It checks compatibility of the two selected records. Keep their original
-order if you want to reproduce the sign of the difference.
+order if you want to reproduce the sign of the difference. Use two current
+saves or two early v2 saves from before road grip was recorded.
 See [Reopen a comparison](docs/simulator_desktop.md#reopen-a-comparison).
 
 Completed v2 lap records

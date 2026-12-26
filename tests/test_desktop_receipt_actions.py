@@ -272,3 +272,43 @@ def test_incompatible_pair_refused_before_replay(
     with pytest.raises(ValueError, match="Incompatible laps"):
         verify(a, bad)
     replay.assert_not_called()
+
+
+def test_pre_grip_v2_requires_the_whole_legacy_schema_on_both_sides(
+    comparison, comparison_files, tmp_path,
+):
+    from lapsim.experiments.run_record import _sha256_json
+
+    verify, a, b = comparison
+
+    def legacy(data, keep=None):
+        payload = json.loads(data)
+        payload.pop("run_id")
+        config = payload["configuration"]
+        vehicle = config["effective_vehicle_config"]
+        base = config["base_profile_manifest"]["model_config"]
+        for marker, node, key in (
+            ("conditions", payload["settings"], "conditions"),
+            ("channel", payload["telemetry"]["channels"], "tire.road_grip_multiplier"),
+            ("profile", config, "profile_fields_differ_from_base"),
+            ("effective", vehicle["fields"]["tire"]["fields"], "road_grip_multiplier"),
+            ("base", base["fields"]["tire"]["fields"], "road_grip_multiplier"),
+        ):
+            if marker != keep:
+                del node[key]
+        config["effective_vehicle_config_sha256"] = _sha256_json(vehicle)
+        rid = _sha256_json(payload)
+        (tmp_path / f"{rid}.json").write_text(json.dumps(payload | {"run_id": rid}), encoding="utf-8")
+        return rid
+
+    old_a, old_b = map(legacy, comparison_files)
+    text = verify(old_a, old_b)
+    assert "Legacy v2" in text and "road grip not recorded" in text
+    assert text.count("392 samples · 16 metrics") == 2
+    assert text.count(" · limit ") == 16 and "tire.road_grip_multiplier" not in text
+    for pair in ((a, old_b), (old_a, b)):
+        with pytest.raises(ValueError, match="Incompatible laps"):
+            verify(*pair)
+    for marker in ("conditions", "channel", "profile", "effective", "base"):
+        with pytest.raises(ValueError, match="Incompatible laps"):
+            verify(old_a, legacy(comparison_files[1], keep=marker))

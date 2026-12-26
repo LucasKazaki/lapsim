@@ -588,7 +588,14 @@ not rerun the lap or establish vehicle validation.
 
 Use two completed v2 Centerline comparison laps from different profiles
 with matching course, solver grid, driver request, road conditions and
-explicit shared starting speed. Single-lap runs with independent starts,
+explicit shared starting speed. Current records have 17 metrics, including
+road grip. Early v2 comparisons saved before grip was recorded have 16.
+Choose two records from the same format. The reader only accepts the
+complete older format on both sides and displays the assumed grip of 1.0.
+A replay that disagrees with the current model fails even for a valid old
+file. The reader leaves both files unchanged.
+
+Single-lap runs with independent starts,
 AI trials and four-wheel lab records belong to their own replay tools.
 If a selection is missing, damaged or incompatible, the last good report
 stays on screen as **Previous verified comparison**. Correct the selection
