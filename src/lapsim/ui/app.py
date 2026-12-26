@@ -79,6 +79,8 @@ CAR_FIELDS = (
     ("Speed limit", "top_speed_kph", "km/h"),
 )
 PROFILE_COPY_NOTICE = "Copy saved · run again with the selected car"
+DELETE_COPY_NOTICE = "Saved the edited copy and deleted the original."
+DELETE_NOTICE = "Deleted the selected saved profile."
 AI_SELECTION_MARGIN_S = 0.05
 AI_ROAD_UNIFORM = "Uniform (default)"
 AI_ROAD_PATCH = "One rectangular low-grip patch (assumed)"
@@ -527,6 +529,7 @@ class LapSimDesktop:
     _profile_store_blocked = False
     _switching_profile = False
     profile_switch_dialog: tk.Toplevel | None = None
+    delete_dialog: tk.Toplevel | None = None
     _car_baseline: tuple[str, ...] | None = None
     _reviewed_car: tuple[str, tuple[str, ...]] | None = None
     _saved_exit_copy: tuple[tuple[str, tuple[str, ...]], SavedCarProfile] | None = None
@@ -2184,11 +2187,11 @@ class LapSimDesktop:
             self.status_text.set(PROFILE_COPY_NOTICE)
 
     def _confirm_profile_switch(
-        self, target: str | None, current: str, raw: tuple[str, ...],
+        self, target: str | None, current: str, raw: tuple[str, ...], *, deleting: bool = False,
     ) -> tuple[str, str] | None:
         dialog = self.profile_switch_dialog = tk.Toplevel(self.root)
         try:
-            return self._show_profile_switch(dialog, target, current, raw)
+            return self._show_profile_switch(dialog, target, current, raw, deleting=deleting)
         finally:
             self.profile_switch_dialog = None
             if dialog.winfo_exists():
@@ -2196,9 +2199,10 @@ class LapSimDesktop:
 
     def _show_profile_switch(
         self, dialog: tk.Toplevel, target: str | None, current: str, raw: tuple[str, ...],
+        *, deleting: bool = False,
     ) -> tuple[str, str] | None:
         decision = None
-        closing = target is None
+        closing = target is None and not deleting
         dialog.withdraw()
         dialog.title("Unsaved vehicle edits")
         dialog.transient(self.root)
@@ -2206,14 +2210,17 @@ class LapSimDesktop:
         panel.pack(fill="both", expand=True)
         tk.Label(
             panel, text=(
-                f"Keep edits to {current} before closing LapSim?" if target is None
+                f"Keep edits to {current} before deleting this profile?" if deleting
+                else f"Keep edits to {current} before closing LapSim?" if target is None
                 else f"Switch from {current} to {self.profile_id_to_display[target]}?"
             ),
             font=FONT_BOLD, wraplength=410, justify="left",
         ).pack(anchor="w")
         tk.Label(
             panel, text="Save all seven vehicle inputs under a new name, discard the edits, "
-            "or cancel to keep editing. The original profile stays unchanged."
+            "or cancel to keep editing."
+            + (" Nothing changes until you confirm Delete." if deleting
+               else " The original profile stays unchanged.")
             + (" LapSim waits for all lab decisions before saving." if closing else ""),
             wraplength=410, justify="left",
         ).pack(anchor="w", pady=6)
@@ -2349,26 +2356,118 @@ class LapSimDesktop:
             self.status_text.set("Profile written but unavailable on reload. Check the profile file.")
 
     def _delete_profile(self) -> None:
-        if self._profile_store_blocked or self._switching_profile or self._root_close is not None:
+        if self._profile_store_blocked or self.run_in_progress or self._launch_or_close_blocked():
             return
-        profile_id = self.profile_display_to_id.get(self.profile_var.get())
-        if profile_id not in self.saved_profiles:
+        current = self.profile_var.get()
+        profile_id = self.profile_display_to_id.get(current)
+        if profile_id is None or profile_id not in self.saved_profiles:
             return
-        name = self.saved_profiles[profile_id].name
-        if not messagebox.askyesno(
-            "Delete saved profile", f"Delete '{name}' from this computer?", parent=self.root
-        ):
-            return
+        expected = deepcopy(self.saved_profiles)
+        name = expected[profile_id].name
+        raw = self._car_text()
+        copy_name = None
+
+        def check_selection() -> None:
+            if (
+                self._closed or self.run_in_progress or self._root_close is not None
+                or self._profile_store_blocked or self.profile_var.get() != current
+                or self.profile_display_to_id.get(current) != profile_id
+                or self.saved_profiles != expected or self._car_text() != raw
+            ):
+                raise ValueError("Garage selection or edits changed. Cancel and review the car.")
+
+        def commit() -> None:
+            check_selection()
+            copy_as = (copy_name, self._read_vehicle_setup()) if copy_name is not None else None
+            verified, copy = self.profile_store.delete_selected(profile_id, expected, copy_as)
+            self._set_profile_menus(verified)
+            self._select_profile(copy.profile_id if copy is not None else "prius_2026_le")
+            self.status_text.set(DELETE_COPY_NOTICE if copy is not None else DELETE_NOTICE)
+
+        self._switching_profile = True
         try:
-            self.profile_store.delete(profile_id)
+            if raw != self._car_baseline:
+                choice = self._confirm_profile_switch(None, current, raw, deleting=True)
+                if choice is None:
+                    return
+                if choice[0] == "save":
+                    copy_name = choice[1].strip()
+                elif choice[0] != "discard":
+                    return
+            check_selection()
+            self._confirm_delete(name, copy_name, commit)
         except (OSError, ValueError, KeyError) as error:
-            detail = "Profile no longer exists. Restart LapSim to reload." if isinstance(
-                error, KeyError
-            ) else str(error)
-            messagebox.showerror("Could not delete profile", detail, parent=self.root)
-            return
-        self._refresh_profile_menus()
-        self._select_profile("prius_2026_le")
+            self.status_text.set(f"Garage could not confirm deletion. {error}")
+        finally:
+            self._switching_profile = False
+
+    def _confirm_delete(
+        self, name: str, copy_name: str | None, commit: Callable[[], None],
+    ) -> None:
+        """Only the explicit Delete button may publish the reviewed change."""
+        dialog = self.delete_dialog = tk.Toplevel(self.root)
+        try:
+            dialog.withdraw()
+            dialog.title("Delete saved profile")
+            dialog.transient(self.root)
+            panel = tk.Frame(dialog, padx=16, pady=14)
+            panel.pack(fill="both", expand=True)
+            consequence = (
+                f"Save the edits as {json.dumps(copy_name, ensure_ascii=False)} and select it."
+                if copy_name is not None else "LapSim will select the built-in Prius."
+            )
+            self.delete_message = tk.Label(
+                panel, text=f"Delete {json.dumps(name, ensure_ascii=False)} from this computer?\n"
+                f"{consequence}", font=FONT_BOLD, wraplength=410, justify="left",
+            )
+            self.delete_message.pack(anchor="w")
+            tk.Label(
+                panel, text="Saved laps and other profiles stay on disk.",
+                wraplength=410, justify="left",
+            ).pack(anchor="w", pady=6)
+            notice = self.delete_notice = tk.StringVar(master=dialog)
+            tk.Label(
+                panel, textvariable=notice, wraplength=410, justify="left", fg="#993300",
+            ).pack(anchor="w", pady=6)
+            deciding = False
+
+            def cancel() -> None:
+                if not deciding:
+                    dialog.destroy()
+
+            def confirm() -> None:
+                nonlocal deciding
+                if deciding:
+                    return
+                deciding = True
+                try:
+                    commit()
+                except (ValueError, OSError, KeyError) as error:
+                    notice.set(str(error))
+                    self.delete_buttons["delete"].configure(state="disabled")
+                    deciding = False
+                    return
+                dialog.destroy()
+
+            actions = tk.Frame(panel)
+            actions.pack(fill="x")
+            self.delete_buttons = {
+                "delete": tk.Button(actions, text="Delete", width=12, command=confirm),
+                "cancel": tk.Button(actions, text="Cancel", width=12, command=cancel),
+            }
+            for button in self.delete_buttons.values():
+                button.pack(side="left", padx=3)
+            dialog.protocol("WM_DELETE_WINDOW", cancel)
+            dialog.bind("<Escape>", lambda _event: cancel())
+            dialog.deiconify()
+            dialog.wait_visibility()
+            dialog.grab_set()
+            self.delete_buttons["cancel"].focus_set()
+            dialog.wait_window()
+        finally:
+            self.delete_dialog = None
+            if dialog.winfo_exists():
+                dialog.destroy()
 
     def _open_source_browser(self) -> None:
         try:
@@ -3918,7 +4017,7 @@ class LapSimDesktop:
         if self.ai_compare_button is not None:
             self.ai_compare_button.configure(state="disabled")
         # A switch may have just confirmed a verified Garage save.
-        if self.status_text.get() != PROFILE_COPY_NOTICE:
+        if self.status_text.get() not in (PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE):
             self.status_text.set("Inputs changed · run again")
         self._draw_plots(preserve_course_view=True)
         self._draw_driver_view()

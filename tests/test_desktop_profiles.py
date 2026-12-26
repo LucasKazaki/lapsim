@@ -342,3 +342,79 @@ class ProfileCopyTests(TestCase):
             with self.assertRaisesRegex(OSError, "written.*reload"):
                 save_profile_copy(self.store, {}, "New", self.car)
         self.assertEqual(self.store.list_profiles()[0].inputs["peak_power_kw"], 144.7)
+
+    def test_delete_refuses_corrupt_stage_and_preserves_original(self) -> None:
+        original = self.store.save("Remove", self.car)
+        other = self.store.save("Keep", self.car)
+        expected = {p.profile_id: p for p in (original, other)}
+        before = self.store.path.read_bytes()
+        read = Path.read_bytes
+
+        def corrupt(stage):
+            if stage.name.startswith(".car_profiles_"):
+                stage.write_bytes(b"{")
+            return read(stage)
+
+        with patch.object(Path, "read_bytes", corrupt):
+            with self.assertRaisesRegex(OSError, "staged Garage"):
+                self.store.delete_selected(original.profile_id, expected, ("Edited", self.car))
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.assertEqual(list(self.store.path.parent.glob(".car_profiles_*")), [])
+
+    def test_delete_refuses_replaced_stage_even_with_identical_bytes(self) -> None:
+        original = self.store.save("Remove", self.car)
+        before = self.store.path.read_bytes()
+        read = Path.read_bytes
+
+        def exchange(stage):
+            if stage.name.startswith(".car_profiles_"):
+                replacement = stage.with_name("replacement")
+                replacement.write_bytes(read(stage))
+                replacement.replace(stage)
+            return read(stage)
+
+        with patch.object(Path, "read_bytes", exchange):
+            with self.assertRaisesRegex(OSError, "staged Garage"):
+                self.store.delete_selected(original.profile_id, {original.profile_id: original}, None)
+        self.assertEqual(self.store.path.read_bytes(), before)
+        foreign, = self.store.path.parent.glob(".car_profiles_*")
+        self.assertEqual(json.loads(foreign.read_bytes())["profiles"], [])
+
+    def test_delete_rechecks_other_cars_after_staging(self) -> None:
+        original = self.store.save("Remove", self.car)
+        other = self.store.save("Keep", self.car)
+        expected = {p.profile_id: p for p in (original, other)}
+        current = self.store._current_profiles
+
+        def check(profiles):
+            if list(self.store.path.parent.glob(".car_profiles_*")):
+                document = json.loads(self.store.path.read_bytes())
+                document["profiles"][1]["name"] = "Renamed"
+                self.store.path.write_text(json.dumps(document), encoding="utf-8")
+            return current(profiles)
+
+        with patch.object(self.store, "_current_profiles", side_effect=check):
+            with self.assertRaisesRegex(ValueError, "changed on disk"):
+                self.store.delete_selected(original.profile_id, expected, None)
+        kept, renamed = self.store.list_profiles()
+        self.assertEqual(kept, original)
+        self.assertEqual((renamed.profile_id, renamed.name), (other.profile_id, "Renamed"))
+        self.assertEqual(list(self.store.path.parent.glob(".car_profiles_*")), [])
+
+    def test_delete_verifies_copy_against_detached_values_without_second_write(self) -> None:
+        original = self.store.save("Remove", self.car)
+        other = self.store.save("Keep", self.car)
+        expected = {p.profile_id: p for p in (original, other)}
+        write = self.store._write
+
+        def round_copy(rows, **options):
+            rows[-1].inputs["peak_power_kw"] = 144.7
+            write(rows, **options)
+
+        with patch.object(self.store, "_write", side_effect=round_copy) as writer:
+            with self.assertRaisesRegex(OSError, "written.*verified"):
+                self.store.delete_selected(original.profile_id, expected, ("Edited", self.car))
+        writer.assert_called_once()
+        kept, edited = self.store.list_profiles()
+        self.assertEqual(kept, other)
+        self.assertEqual(edited.inputs["peak_power_kw"], 144.7)

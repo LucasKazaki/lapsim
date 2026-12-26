@@ -1028,7 +1028,7 @@ def test_root_copy_consent_only_survives_same_teardown_retry(monkeypatch, tmp_pa
     d.vehicle_label_var, d.input_help_var = Var(), Var()
     d.car_entries = {key: Mock() for key in ui.CAR_INPUT_KEYS}
     d._finish_profile_switch(saved.profile_id, d.profile_var.get(), d._car_text())
-    ui.messagebox.askyesno.return_value = True
+    d._confirm_delete = lambda name, copy_name, commit: commit()
     d._delete_profile()
     assert not d.saved_profiles and not d.profile_store.list_profiles()
     d.inputs["peak_power_kw"].set("144.665775168123")

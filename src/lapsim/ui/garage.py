@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from stat import S_ISREG
@@ -126,15 +127,22 @@ class ProfileStore:
         self, name: str, setup: VehicleSetup, *, expected: dict[str, SavedCarProfile] | None,
     ) -> SavedCarProfile:
         profiles, clean_name = self._prepare_copy(name, setup, expected)
+        profile = self._new_profile(clean_name, setup, profiles)
+        profiles.append(profile)
+        self._write(profiles)
+        return profile
+
+    @staticmethod
+    def _new_profile(
+        clean_name: str, setup: VehicleSetup, profiles: list[SavedCarProfile],
+    ) -> SavedCarProfile:
         profile = SavedCarProfile(
             f"user:{uuid4().hex}",
             clean_name,
             {key: float(getattr(setup, key)) for key in CAR_INPUT_KEYS},
         )
-        if expected is not None and profile.profile_id in expected:
+        if any(p.profile_id == profile.profile_id for p in profiles):
             raise ValueError("Could not assign a new profile ID. Nothing was saved.")
-        profiles.append(profile)
-        self._write(profiles)
         return profile
 
     def validate_copy(
@@ -149,6 +157,14 @@ class ProfileStore:
         clean_name = _profile_name(name)
         if any(isinstance(getattr(setup, key), bool) for key in CAR_INPUT_KEYS):
             raise ValueError("Car profile inputs must be numbers")
+        profiles = self._current_profiles(expected)
+        if any(profile.name.casefold() == clean_name.casefold() for profile in profiles):
+            raise ValueError("A saved profile already has that name")
+        return profiles, clean_name
+
+    def _current_profiles(
+        self, expected: dict[str, SavedCarProfile] | None,
+    ) -> list[SavedCarProfile]:
         try:
             profiles = list(self.list_profiles())
         except (OSError, ValueError) as error:
@@ -159,11 +175,9 @@ class ProfileStore:
             ) from error
         if expected is not None and {p.profile_id: p for p in profiles} != expected:
             raise ValueError(
-                "Saved profiles changed on disk. Restart LapSim to reload them before saving a copy."
+                "Saved profiles changed on disk. Restart LapSim to reload them before continuing."
             )
-        if any(profile.name.casefold() == clean_name.casefold() for profile in profiles):
-            raise ValueError("A saved profile already has that name")
-        return profiles, clean_name
+        return profiles
 
     def delete(self, profile_id: str) -> None:
         profiles = list(self.list_profiles())
@@ -172,25 +186,74 @@ class ProfileStore:
             raise KeyError(profile_id)
         self._write(remaining)
 
-    def _write(self, profiles: list[SavedCarProfile]) -> None:
+    def delete_selected(
+        self, profile_id: str, expected: dict[str, SavedCarProfile],
+        copy_as: tuple[str, VehicleSetup] | None,
+    ) -> tuple[tuple[SavedCarProfile, ...], SavedCarProfile | None]:
+        """Replace the selected profile and optional new copy in one publication."""
+        if profile_id not in expected:
+            raise ValueError("Select a saved car before deleting it.")
+        copy = None
+        if copy_as is None:
+            profiles = self._current_profiles(expected)
+        else:
+            name, setup = copy_as
+            profiles, clean_name = self._prepare_copy(name, setup, expected)
+            copy = self._new_profile(clean_name, setup, profiles)
+        remaining = [p for p in profiles if p.profile_id != profile_id]
+        if copy is not None:
+            remaining.append(copy)
+        intended = deepcopy(tuple(remaining))
+        self._write(remaining, expected=expected)
+        try:
+            reloaded = self.list_profiles()
+            if reloaded != intended:
+                raise ValueError("Garage contents changed.")
+        except (OSError, ValueError) as error:
+            raise OSError(
+                "Garage written but could not be verified. Check the file before trying again."
+            ) from error
+        return reloaded, copy
+
+    def _write(
+        self, profiles: list[SavedCarProfile], *, expected: dict[str, SavedCarProfile] | None = None,
+    ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         document = {
             "schema_version": 1,
             "profiles": [asdict(profile) for profile in profiles],
         }
-        with NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=self.path.parent,
-            prefix=".car_profiles_",
-            suffix=".tmp",
-            delete=False,
-        ) as file:
-            temporary_path = Path(file.name)
-            json.dump(document, file, indent=2, allow_nan=False)
-            file.write("\n")
-        temporary_path.replace(self.path)
+        raw = (json.dumps(document, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        file = NamedTemporaryFile(
+            dir=self.path.parent, prefix=".car_profiles_", suffix=".tmp", delete=False,
+        )
+        stage = Path(file.name)
+        owner = None
+        try:
+            with file:
+                owner = os.fstat(file.fileno())
+                if file.write(raw) != len(raw):
+                    raise OSError("Incomplete Garage write.")
+            if expected is not None:
+                # Recheck after staging. This detects observed changes, but
+                # cannot lock out a concurrent writer between check and replace.
+                self._current_profiles(expected)
+            if (
+                not os.path.samestat(owner, stage.lstat()) or stage.read_bytes() != raw
+                or not os.path.samestat(owner, stage.lstat())
+            ):
+                raise OSError("Could not verify the staged Garage.")
+            stage.replace(self.path)
+        except BaseException as error:
+            if owner is not None:
+                try:
+                    if os.path.samestat(owner, stage.lstat()):
+                        stage.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup:
+                    error.add_note(f"Garage staging cleanup failed: {cleanup}")
+            raise
 
 
 def save_profile_copy(

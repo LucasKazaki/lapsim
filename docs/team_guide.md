@@ -143,6 +143,11 @@ LapSim asks about Garage edits before Four-wheel drafts. Cancel either
 prompt to keep both open without saving. After **Stop**, wait for the lap
 to stop and close again. The A/B selectors compare stored cars.
 
+**Delete saved** confirms the selected car by name. For an edited car, first
+choose **Save copy** under a new name or **Discard**. Cancel either prompt
+to keep both the saved car and the current inputs. Deleting a profile leaves
+saved laps and other cars on disk.
+
 The Prius is a simplified power-equivalent front-drive benchmark, not a hybrid
 transaxle model. The repository baseline and optional TREV scenarios have their
 own parameter provenance. TREV source profiles require the separate local
