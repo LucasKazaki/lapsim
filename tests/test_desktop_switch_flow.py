@@ -266,7 +266,15 @@ def _windows_supervisor():
     class Members(ct.Structure):
         _fields_ = [("assigned", wt.DWORD), ("listed", wt.DWORD), ("ids", ct.c_size_t * 32)]
 
-    def check():
+    def check(*, timed_out=False):
+        if timed_out:
+            # Terminate only this private Job, including its short-lived
+            # supervisor. Killing a venv redirector alone can leave inherited
+            # pipes open and block Python's communicate reader threads.
+            print("Desktop test timed out. Stopping the Windows Job.", file=sys.stderr, flush=True)
+            if not kernel.TerminateJobObject(owner, 124):
+                raise ct.WinError(ct.get_last_error())
+            raise RuntimeError("Windows Job termination returned unexpectedly")
         info = Members()
         if not kernel.QueryInformationJobObject(owner, 3, ct.byref(info), ct.sizeof(info), None):
             raise ct.WinError(ct.get_last_error())
@@ -302,7 +310,9 @@ def _run(directory: Path) -> None:
             try:
                 out, err = child.communicate(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                if os.name == "posix":
+                if verify_job:
+                    verify_job(timed_out=True)
+                elif os.name == "posix":
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError:
