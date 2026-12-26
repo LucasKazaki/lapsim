@@ -2811,14 +2811,13 @@ class LapSimDesktop:
         background, foreground = self._theme_colors()
         canvas.configure(background=background)
         canvas.delete("all")
-        width = max(
-            canvas.winfo_width() if canvas.winfo_width() > 1
-            else int(canvas.cget("width")), 2,
-        )
-        height = max(
-            canvas.winfo_height() if canvas.winfo_height() > 1
-            else int(canvas.cget("height")), 2,
-        )
+        # Before layout, options can be Tk screen distances such as "10c".
+        # Use Tk's requested pixel size until the actual geometry is available.
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width <= 1:
+            width = max(canvas.winfo_reqwidth(), 2)
+        if height <= 1:
+            height = max(canvas.winfo_reqheight(), 2)
         interior_width = max(width - 2, 0)
         if self._calculation_progress_mode in {"determinate", "complete"}:
             fill_width = round(interior_width * self._calculation_progress_fraction)

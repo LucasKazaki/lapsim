@@ -798,15 +798,9 @@ def _windows_quickstart(source: Path, output: Path, *, installed: bool) -> None:
     else:
         args = [r".\launch_lapsim.cmd"]
         log = output / "windows-before-setup.log"
-    # Resolve the system shell through Windows itself, never via a source
-    # directory, PATH, COMSPEC or another environment-provided executable.
-    import ctypes
+    from windows_launch import system_shell
 
-    folder = ctypes.create_unicode_buffer(32768)
-    length = ctypes.windll.kernel32.GetSystemDirectoryW(folder, len(folder))
-    if not 0 < length < len(folder) or not Path(folder.value).is_absolute():
-        raise RuntimeError("Cannot locate the Windows system directory")
-    cmd = Path(folder.value) / "cmd.exe"
+    cmd = system_shell()
     # Keep partial diagnostics even when the command reaches its time limit.
     with log.open("xb") as transcript:
         result = subprocess.run(
@@ -847,6 +841,23 @@ def verify(output: Path, *, desktop: bool) -> dict:
     # and installed code. Only these owned temporary environments are removed.
     with TemporaryDirectory(prefix="lapsim package λ ") as temporary:
         outside = Path(temporary)
+        # Surface recipient startup failures before running the long reference suites.
+        extracted = outside / "source space λ"
+        extracted.mkdir()
+        with tarfile.open(packages["sdist"]) as archive:
+            archive.extractall(extracted, filter="data")
+        source = next(path for path in extracted.iterdir() if path.is_dir())
+        if desktop:
+            # The editable bootstrap uses the extracted sdist's own capture.
+            capture = source / ".lapsim-source-info.json"
+            bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
+        windows_lifecycle = None
+        if desktop and os.name == "nt":
+            from windows_launch import exercise
+
+            _windows_quickstart(source, output, installed=False)
+            # The user-facing installer must be the first creator of .venv.
+            windows_lifecycle = exercise(source)
         for kind, package in packages.items():
             environment = outside / kind
             venv.EnvBuilder(with_pip=True).create(environment)
@@ -942,17 +953,6 @@ def verify(output: Path, *, desktop: bool) -> dict:
             != results["sdist"]["fused_grid_inputs"]["identity"]
         ):
             raise RuntimeError("Wheel and sdist fused-course declared inputs differ")
-        extracted = outside / "source space λ"
-        extracted.mkdir()
-        with tarfile.open(packages["sdist"]) as archive:
-            archive.extractall(extracted, filter="data")
-        source = next(path for path in extracted.iterdir() if path.is_dir())
-        if desktop:
-            # The editable bootstrap uses the extracted sdist's own capture.
-            capture = source / ".lapsim-source-info.json"
-            bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
-        if desktop and os.name == "nt":
-            _windows_quickstart(source, output, installed=False)
         launch = (
             ["--launch", "--desktop-self-test", str(output / "bootstrap-desktop.json")]
             if desktop
@@ -1047,6 +1047,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
         "source_identity_preserved_through_sdist": True,
         "source_bootstrap_from_non_ascii_snapshot": True,
         "offline_readonly_repeat": True,
+        "windows_lifecycle": windows_lifecycle,
         "windows_command_checks": True if desktop and os.name == "nt" else None,
         "desktop_switch_checked": True if desktop else None,
         "recipient_grid_inputs_match": True if desktop else None,

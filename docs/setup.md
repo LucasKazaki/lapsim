@@ -106,9 +106,17 @@ python quality/run_package_runtime.py --output-dir work/package-check-1 --deskto
 ```
 
 With `--desktop`, the extracted project also runs a real Tk course and vehicle
-switching exercise. On Windows the check exercises the missing-environment
-refusal and repeats the desktop self-test through `setup_lapsim.cmd` after
-the Python setup. The detached `pythonw` launch still needs a visible check.
+switching exercise. On Windows, use a session with a working desktop. The
+check verifies refusal before setup, creates the environment with plain
+`setup_lapsim.cmd`, and checks that a stale setup receipt blocks startup.
+It then starts `launch_lapsim.cmd` twice, waiting each time for the visible
+LapSim window to respond, close normally and release its processes. The
+Python bootstrap and CMD desktop self-tests follow on the same installation.
+
+The Windows build job also runs `python quality/windows_launch.py` from the
+checkout after building. It checks the executable in the new ZIP against the
+build checksum and tests two fresh launches with only System32 on PATH.
+These checks close idle windows. They do not establish in-run cancellation.
 
 Choose a new output directory to preserve earlier attempts. Full compiler/native
 reference checks are development qualification, separate from ordinary startup.
