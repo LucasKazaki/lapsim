@@ -143,6 +143,10 @@ LapSim asks about Garage edits before Four-wheel drafts. Cancel either
 prompt to keep both open without saving. After **Stop**, wait for the lap
 to stop and close again. The A/B selectors compare stored cars.
 
+**Save current** needs only the seven car values and a new name. Finish
+run settings later. Use one Garage editor at a time. If another editor
+has saved, note your edits before restarting to load its changes.
+
 **Delete saved** confirms the selected car by name. For an edited car, first
 choose **Save copy** under a new name or **Discard**. Cancel either prompt
 to keep both the saved car and the current inputs. Deleting a profile leaves

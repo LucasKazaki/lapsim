@@ -97,7 +97,19 @@ switches without saving, while **Cancel** or Escape keeps even unfinished
 input text. Choosing the same car leaves the edits alone. For a failed save
 or changed destination, check the message in the dialog before continuing.
 Switching clears stale plots. The separate A/B menus still use stored profiles.
-To keep editing after saving, choose **Save current**. When you close
+To keep editing after saving, choose **Save current**. Enter a unique name
+to save just the seven vehicle inputs and select the new car. You can finish
+grid spacing, road grip and torque request later. Those fields stay in the
+window and are checked before a run.
+
+Use **one Garage editor at a time**. Windows opened in the same user account
+can share the same saved cars. If a save reports that the Garage is busy,
+wait for the other save to finish. If the list has changed, note your edits,
+restart LapSim to reload the saved cars and reapply your edits. The empty
+file beside the profiles with a `.lock` suffix is normal. Leave it in place.
+Older versions and external file editors do not use this lock.
+
+When you close
 LapSim with unsaved Garage inputs, **Save copy** keeps all seven under a
 new name. **Discard** lets you exit without saving them. **Cancel** keeps
 the desktop open, including unfinished text. After stopping a lap, wait for
@@ -113,8 +125,6 @@ the named car. **Save copy** keeps the edits under a new name and selects
 that copy. **Discard** or deleting an unedited car selects the built-in Prius.
 Only the final **Delete** button writes the change. **Cancel** at either step
 keeps the original and your edits. Saved laps stay on disk.
-Use one Garage window at a time. If the saved cars have changed on disk,
-cancel, note your edits and reload the profiles by restarting LapSim.
 
 If the desktop reports **Saved profiles unavailable**, the built-in profiles
 still work. Save and Delete are disabled to protect the file. Close LapSim,

@@ -81,6 +81,7 @@ CAR_FIELDS = (
 PROFILE_COPY_NOTICE = "Copy saved · run again with the selected car"
 DELETE_COPY_NOTICE = "Saved the edited copy and deleted the original."
 DELETE_NOTICE = "Deleted the selected saved profile."
+SAVE_NOTICE = "Saved a new car profile."
 AI_SELECTION_MARGIN_S = 0.05
 AI_ROAD_UNIFORM = "Uniform (default)"
 AI_ROAD_PATCH = "One rectangular low-grip patch (assumed)"
@@ -2322,9 +2323,10 @@ class LapSimDesktop:
         self.status_text.set("Ready")
 
     def _save_profile(self) -> None:
-        if self._profile_store_blocked or self._switching_profile or self._root_close is not None:
+        if self._profile_store_blocked or self.run_in_progress or self._launch_or_close_blocked():
             return
-        profile_id = self.profile_display_to_id.get(self.profile_var.get())
+        current = self.profile_var.get()
+        profile_id = self.profile_display_to_id.get(current)
         if profile_id != "prius_2026_le" and profile_id not in self.saved_profiles:
             messagebox.showinfo(
                 "Save car profile",
@@ -2333,27 +2335,31 @@ class LapSimDesktop:
                 parent=self.root,
             )
             return
+        raw = self._car_text()
+        expected = deepcopy(self.saved_profiles)
+        self._switching_profile = True
         try:
-            setup, _step_m, _torque_fraction = self._read_run_inputs()
-            if setup is None:
-                raise ValueError("Select an editable Prius profile first")
-        except ValueError as error:
-            messagebox.showerror("Check vehicle inputs", str(error), parent=self.root)
-            return
-        name = simpledialog.askstring("Save car profile", "Profile name", parent=self.root)
-        if name is None:
-            return
-        try:
-            saved = self.profile_store.save(name, setup)
-        except (OSError, ValueError) as error:
-            messagebox.showerror("Could not save profile", str(error), parent=self.root)
-            return
-        self._refresh_profile_menus()
-        if saved.profile_id in self.saved_profiles:
+            # The seven vehicle inputs are independent of the unfinished lap settings.
+            setup = self._read_vehicle_setup()
+            name = simpledialog.askstring("Save car profile", "Profile name", parent=self.root)
+            if name is None:
+                return
+            if (
+                self._closed or self.run_in_progress or self._root_close is not None
+                or self._profile_store_blocked or self.profile_var.get() != current
+                or self.profile_display_to_id.get(current) != profile_id
+                or self.saved_profiles != expected or self._car_text() != raw
+            ):
+                raise ValueError("Garage selection or edits changed. Review the car and save again.")
+            verified = save_profile_copy(self.profile_store, expected, name, setup)
+            saved, = (p for p in verified if p.profile_id not in expected)
+            self._set_profile_menus(verified)
             self._select_profile(saved.profile_id)
-        else:
-            self._select_profile("prius_2026_le")
-            self.status_text.set("Profile written but unavailable on reload. Check the profile file.")
+            self.status_text.set(SAVE_NOTICE)
+        except (OSError, ValueError) as error:
+            self.status_text.set(f"Garage save: {error}")
+        finally:
+            self._switching_profile = False
 
     def _delete_profile(self) -> None:
         if self._profile_store_blocked or self.run_in_progress or self._launch_or_close_blocked():
@@ -4017,7 +4023,7 @@ class LapSimDesktop:
         if self.ai_compare_button is not None:
             self.ai_compare_button.configure(state="disabled")
         # A switch may have just confirmed a verified Garage save.
-        if self.status_text.get() not in (PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE):
+        if self.status_text.get() not in (PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE, SAVE_NOTICE):
             self.status_text.set("Inputs changed · run again")
         self._draw_plots(preserve_course_view=True)
         self._draw_driver_view()

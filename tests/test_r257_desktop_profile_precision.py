@@ -509,3 +509,180 @@ def test_delete_failed_replacement_leaves_no_copy_or_stage(deletion, monkeypatch
     assert len(attempts) == 1 and not attempts[0].exists()
     assert before == (_selection(d), path.read_bytes()) and not d._switching_profile
     assert d.profile_store.list_profiles() == (original, sibling)
+
+
+@pytest.fixture
+def current_car(desktop):
+    """Editable saved source with an unrelated sibling and a prior result."""
+    d = desktop
+    source = d.profile_store.save("Source", DEFAULT)
+    sibling = d.profile_store.save("Sibling", replace(DEFAULT, mass_kg=1700.0))
+    d._refresh_profile_menus()
+    d._select_profile(source.profile_id)
+    d.compare_a_var.set(d.profile_var.get())
+    d.compare_b_var.set(d.profile_id_to_display[sibling.profile_id])
+    for key, value in car(PRECISE).items():
+        d.inputs[key].set(repr(value))
+    d._last_result = object()
+    receipt = ui.RunSaveReceipt("a" * 64, "b" * 64, 12, d.profile_store.path.with_name("lap.json"))
+    d._set_displayed_run_records((("Lap result", receipt.run_id),), receipt=receipt)
+    ui.simpledialog.askstring.return_value = "  Revised  "
+    return d
+
+
+def _current_view(d):
+    return (
+        _selection(d), d.compare_a_var.get(), d.compare_b_var.get(),
+        d._last_result, d._displayed_run_records, d._displayed_save_receipt,
+    )
+
+
+@pytest.mark.parametrize("setting", ["solver_step_m", "torque_request_percent", "road_grip_percent"])
+def test_save_current_only_needs_the_seven_car_inputs(current_car, setting):
+    d = current_car
+    d.inputs[setting].set("1e-")
+    prior = d.profile_store.list_profiles()
+    compare = d.compare_a_var.get(), d.compare_b_var.get()
+    d._save_profile()
+    ui.simpledialog.askstring.assert_called_once()
+    ui.messagebox.showerror.assert_not_called()
+    profiles = ProfileStore(d.profile_store.path).list_profiles()
+    assert len(profiles) == 3 and all(p in profiles for p in prior)
+    saved, = (p for p in profiles if p not in prior)
+    assert d.status_text.get() == "Saved a new car profile."
+    assert saved.name == "Revised" and saved.inputs == car(PRECISE)
+    assert d.saved_profiles[saved.profile_id] == saved
+    assert d.profile_var.get() == d.profile_id_to_display[saved.profile_id]
+    assert fields(d) == car(PRECISE) and d._car_baseline == d._car_text()
+    assert d.inputs[setting].get() == "1e-" and not d._switching_profile
+    assert (d.compare_a_var.get(), d.compare_b_var.get()) == compare
+    ui.run_one_lap.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["invalid", "duplicate", "cancel", "busy"])
+def test_save_current_refusal_preserves_result_inputs_and_file(current_car, reason):
+    d = current_car
+    if reason == "invalid":
+        d.inputs["tire_radius_m"].set("1e-")
+    elif reason == "duplicate":
+        ui.simpledialog.askstring.return_value = " SiBLing "
+    elif reason == "cancel":
+        ui.simpledialog.askstring.return_value = None
+    else:
+        d.run_in_progress = True
+    path = d.profile_store.path
+    d.status_text.set("Prior status")
+    before = _current_view(d), path.read_bytes(), path.stat().st_mtime_ns
+    d._save_profile()
+    assert before == (_current_view(d), path.read_bytes(), path.stat().st_mtime_ns)
+    assert ui.simpledialog.askstring.call_count == int(reason in ("duplicate", "cancel"))
+    if reason in ("invalid", "duplicate"):
+        assert d.status_text.get().startswith("Garage save: ")
+        assert ("radius" if reason == "invalid" else "already") in d.status_text.get().lower()
+    elif reason == "cancel":
+        assert d.status_text.get() == "Prior status"
+    ui.messagebox.showerror.assert_not_called()
+    assert not d._switching_profile
+
+
+@pytest.mark.parametrize("change", ["source", "sibling", "added", "damaged", "missing"])
+def test_save_current_refuses_external_change_during_name_prompt(current_car, change):
+    d = current_car
+    path = d.profile_store.path
+    before = _current_view(d)
+    observed = []
+
+    def name(*args, **kwargs):
+        if change == "added":
+            ProfileStore(path).save("Other window", DEFAULT)
+        elif change == "damaged":
+            path.write_bytes(b"{")
+        elif change == "missing":
+            path.rename(path.with_suffix(".backup"))
+        else:
+            doc = json.loads(path.read_bytes())
+            doc["profiles"][int(change == "sibling")]["inputs"]["mass_kg"] = 1666.5
+            path.write_text(json.dumps(doc), encoding="utf-8")
+        observed.append(path.read_bytes() if path.exists() else None)
+        return "Revised"
+
+    ui.simpledialog.askstring.side_effect = name
+    d._save_profile()
+    assert observed == [path.read_bytes() if path.exists() else None]
+    assert _current_view(d) == before and not d._switching_profile
+    assert d.status_text.get().startswith("Garage save: ")
+    reason = "Cannot read the saved profiles" if change == "damaged" else "changed on disk"
+    assert reason in d.status_text.get()
+    ui.messagebox.showerror.assert_not_called()
+
+
+def test_save_current_preserves_another_editor_between_read_and_write(current_car, monkeypatch):
+    d = current_car
+    store = d.profile_store
+    before = _current_view(d)
+    write = store._write
+    observed = []
+
+    def intervening_save(*args, **kwargs):
+        other = ProfileStore(store.path).save("Another editor", DEFAULT)
+        assert other in ProfileStore(store.path).list_profiles()
+        observed.append(store.path.read_bytes())
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_write", intervening_save)
+    d._save_profile()
+    assert observed == [store.path.read_bytes()]
+    assert not list(store.path.parent.glob(".car_profiles_*.tmp"))
+    assert _current_view(d) == before and not d._switching_profile
+    assert d.status_text.get().startswith("Garage save: ")
+    assert "changed on disk" in d.status_text.get()
+    ui.messagebox.showerror.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["raw", "selection"])
+def test_save_current_rechecks_name_prompt_source(current_car, change):
+    d = current_car
+    before = d.profile_store.path.read_bytes()
+    latest = []
+
+    def name(*args, **kwargs):
+        if change == "raw":
+            d.inputs["mass_kg"].set("1550.000")
+        else:
+            # Same raw values, different selected profile.
+            d.profile_var.set(d.profile_id_to_display[PRIUS])
+        latest.append(_selection(d))
+        return "Revised"
+
+    ui.simpledialog.askstring.side_effect = name
+    d._save_profile()
+    assert latest == [_selection(d)] and not d._switching_profile
+    assert d.profile_store.path.read_bytes() == before
+    assert d.status_text.get().startswith("Garage save: ")
+    assert "changed" in d.status_text.get()
+    ui.messagebox.showerror.assert_not_called()
+
+
+def test_save_current_blocks_reentry_during_name_prompt(current_car):
+    d = current_car
+    before = _current_view(d)
+    d._confirm_profile_switch = Mock()
+    d._confirm_delete = Mock()
+
+    def name(*args, **kwargs):
+        assert d._switching_profile and ui.simpledialog.askstring.call_count == 1
+        d._save_profile()
+        d._delete_profile()
+        d._request_profile_switch(PRIUS)
+        d._request_close()
+        d._start_run()
+        return None
+
+    ui.simpledialog.askstring.side_effect = name
+    d._save_profile()
+    assert before == _current_view(d) and not d._switching_profile
+    ui.simpledialog.askstring.assert_called_once()
+    d._confirm_profile_switch.assert_not_called()
+    d._confirm_delete.assert_not_called()
+    d.root.destroy.assert_not_called()
+    ui.threading.Thread.assert_not_called()
