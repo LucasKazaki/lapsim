@@ -1053,7 +1053,9 @@ class LapSimDesktop:
             pady=5,
             font=("Segoe UI", 9),
         )
-        self.footer_label.pack(fill="x")
+        # Allocate the header and footer first. Only the workspace can shrink
+        # when the charts request more height than a compact screen provides.
+        self.footer_label.pack(side="bottom", fill="x", before=main)
         self._compact_options[self.footer_label] = {"pady": 2}
         self._prepare_layout(width, height)
 

@@ -198,6 +198,7 @@ def _layout_state(app, evidence, name, *, cell=None, labels=None):
         "client": client, "frame": frame, "compact": app.compact_layout,
         "buttons": {key: _fitted(button, (name, key)) for key, button in controls.items()},
         "header": _fitted(app.header, (name, "header"), natural=False),
+        "footer": _fitted(app.footer_label, (name, "footer")),
         "status": _fitted(app.status_label, (name, "status")),
         "cell_size": _fitted(app.entry_by_key["solver_step_m"], (name, "cell size"), natural=False),
     }
