@@ -405,7 +405,12 @@ def test_lab_compact_replay_and_configuration(
             def answer(action=choice):
                 dialog = lab.close_dialog
                 try:
-                    if dialog is None or dialog.grab_current() != dialog:
+                    if (
+                        dialog is None or not dialog.winfo_viewable()
+                        or dialog.grab_current() != dialog
+                        or not all(lab.close_buttons[key].winfo_viewable()
+                                   for key in ("save", "discard", "cancel"))
+                    ):
                         assert time.monotonic() < deadline, "Draft prompt did not become ready"
                         root.after(30, answer)
                         return

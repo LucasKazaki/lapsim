@@ -3105,7 +3105,8 @@ def _choose_lab_close(root, lab, action, *, desktop=False):
     def cancel_stalled():
         dialog = getattr(lab, "close_dialog", None)
         if dialog is not None and dialog.winfo_exists():
-            failures.append("Edit-protection prompt did not close")
+            if not failures:
+                failures.append("Edit-protection prompt did not close")
             dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
 
     def answer():
@@ -3122,6 +3123,17 @@ def _choose_lab_close(root, lab, action, *, desktop=False):
                 button = lab.close_buttons[choice]
                 assert button.winfo_toplevel() is dialog and button.cget("text") == label
                 assert button.cget("state") == "normal"
+                # On X11 the dialog can own the grab before its packed
+                # children are mapped. Recheck the whole row on each tick.
+                size = button.winfo_width(), button.winfo_height()
+                needed = button.winfo_reqwidth(), button.winfo_reqheight()
+                if (not button.winfo_viewable() or min(size) <= 1
+                        or size[0] < needed[0] or size[1] < needed[1]):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(("Edit control did not map or fit", choice,
+                                            button.winfo_viewable(), size, needed))
+                    root.after(15, answer)
+                    return
                 _fitted(button, ("edit protection", choice))
             lab.close_buttons[action].invoke()
             replies.append(action)
