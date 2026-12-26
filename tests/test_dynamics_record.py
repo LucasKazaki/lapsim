@@ -43,8 +43,10 @@ class _Inputs(TypedDict):
     equal_total_required: bool
 
 
-def _example(*, road: PlanarRoad | None = None) -> _Inputs:
-    config = PlanarVehicleConfig(
+def _example(
+    *, road: PlanarRoad | None = None, config: PlanarVehicleConfig | None = None,
+) -> _Inputs:
+    config = config or PlanarVehicleConfig(
         mass_kg=300.0,
         yaw_inertia_kgm2=160.0,
         cg_to_front_axle_m=0.8,
@@ -485,3 +487,109 @@ def test_cursor_rejects_wrong_index_clock_and_order(local_lab):
     saved["wheel_order"].reverse()
     with pytest.raises(ValueError, match="order"):
         cursor_text(saved, 0)
+
+
+def test_grip_map_inclusive_edges_and_source_wheel_identity(local_lab):
+    from math import nextafter
+
+    from lapsim.dynamics import RectangularGripPatch
+    from lapsim.ui.lab_grip import grip_frames
+
+    verify, _, path = local_lab
+    for end, zone in ((0.8, "patch"), (nextafter(0.8, 0), "base")):
+        # Same material ID and multiplier. Only the geometry identifies this patch.
+        road = PlanarRoad(patches=(
+            RectangularGripPatch(-0.1, end, -0.6, 0.0, 1.0, "reference_pavement"),
+        ))
+        record = capture_dynamics_comparison(**_example(road=road))
+        record.save(path.with_name(f"{record.run_id}.json"))
+        _, saved = verify(record.run_id)
+        first, later, last = grip_frames(saved)
+        assert first.run_id == record.run_id
+        assert first.index == 0 and first.time_s == 0
+        assert first.patch is not None and first.patch.xmax == end
+        assert first.multiplier == first.base == 1.0
+        for car in first.cars:
+            assert [w.label for w in car.contacts] == ["FL", "FR", "RL", "RR"]
+            assert [(w.x, w.y) for w in car.contacts] == [
+                (0.8, 0.6), (0.8, -0.6), (-0.8, 0.6), (-0.8, -0.6),
+            ]
+            assert [w.zone for w in car.contacts] == ["base", zone, "base", "base"]
+        assert all(w.zone == "base" for car in later.cars for w in car.contacts)
+        assert last.final and last.time_s == 0.02
+        assert all(w.zone == "final" and w.grip is None for c in last.cars for w in c.contacts)
+
+
+def test_grip_map_domain_overrides_patch_and_preserves_zero(local_lab):
+    from lapsim.dynamics import RectangularGripPatch
+    from lapsim.ui.lab_grip import grip_frames
+
+    verify, _, path = local_lab
+    road = PlanarRoad(
+        base_friction_multiplier=0.9,
+        patches=(RectangularGripPatch(-1, 1, -1, 1, 0.0),),
+        valid_domain=RoadDomain(-1, 1, 0, 1),
+    )
+    record = capture_dynamics_comparison(**_example(road=road))
+    record.save(path.with_name(f"{record.run_id}.json"))
+    report, saved = verify(record.run_id)
+    first = grip_frames(saved)[0]
+    assert "ranking withheld" in report and first.domain is not None
+    for car in first.cars:
+        assert [(w.zone, w.grip) for w in car.contacts] == [
+            ("patch", 0.0), ("outside", 0.9), ("patch", 0.0), ("outside", 0.9),
+        ]
+
+
+def test_grip_map_final_uses_each_pose_and_axle_geometry(local_lab):
+    from lapsim.ui.lab_grip import grip_frames
+
+    verify, _, path = local_lab
+    config = replace(
+        _example()["config"], cg_to_front_axle_m=1.1, cg_to_rear_axle_m=0.7,
+        front_track_m=1.4, rear_track_m=1.0,
+    )
+    record = capture_dynamics_comparison(**_example(config=config))
+    record.save(path.with_name(f"{record.run_id}.json"))
+    _, saved = verify(record.run_id)
+    # Isolate the final-state transform with two hand-computable quarter turns.
+    for side, angle in (("A", pi / 2), ("B", -pi / 2)):
+        saved["runs"][side]["states"][-1].update(x_m=3.0, y_m=4.0, heading_rad=angle)
+    last = grip_frames(saved)[-1]
+    assert last.patch is None and last.domain is None and last.multiplier is None
+    for car, direction in zip(last.cars, (1, -1), strict=True):
+        assert car.heading == direction * pi / 2
+        for wheel, (dx, dy) in zip(car.contacts, (
+            (-0.7, 1.1), (0.7, 1.1), (-0.5, -0.7), (0.5, -0.7),
+        ), strict=True):
+            assert wheel.x == pytest.approx(3.0 + direction * dx)
+            assert wheel.y == pytest.approx(4.0 + direction * dy)
+
+
+@pytest.mark.parametrize("field", ["world_contact_x_m", "road_valid", "road_material_id"])
+def test_grip_map_refuses_mismatched_evidence(local_lab, field):
+    from lapsim.ui.lab_grip import grip_frames
+
+    verify, _, path = local_lab
+    _, saved = verify(path.stem)
+    wheel = saved["runs"]["B"]["evaluations"][1]["wheels"][3]
+    wheel[field] = {"world_contact_x_m": 15.0, "road_valid": False, "road_material_id": "X"}[field]
+    with pytest.raises(ValueError, match="contact"):
+        grip_frames(saved)
+
+
+def test_grip_map_clip_does_not_invent_edges(local_lab):
+    from lapsim.ui.lab_grip import Box, grip_frames
+    from lapsim.ui.lab_grip_view import _clip
+
+    verify, _, path = local_lab
+    _, saved = verify(path.stem)
+    car = grip_frames(saved)[0].cars[0]
+    # The driver can configure a patch much larger than the camera.
+    fill, edges = _clip(Box(-100, 100, -100, 100), car, 95, 43.0)
+    assert fill == (1, 22, 189, 152) and not edges
+    fill, edges = _clip(Box(100, 101, -1, 0), car, 95, 43.0)
+    assert fill is None and not edges
+    fill, edges = _clip(Box(-100, 1, -1, 0), car, 95, 43.0)
+    assert fill == (1, 87, 138, 130)
+    assert set(edges) == {"xmax", "ymin", "ymax"}

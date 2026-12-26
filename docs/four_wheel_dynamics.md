@@ -170,6 +170,29 @@ returns from 0.6 to 1 at 0.02 s and the rear-right at 0.15 s. At 0.20 s
 you reach the final state. Check the run ID in the table if a different
 selection is refused. The last verified comparison stays interactive.
 
+### See where the tires meet the road
+
+Open **Grip map** at sample 14 in that example. FR (front right) has left
+the patch. RR (rear right) is still inside, where 0.6× means 60% of the
+reference grip. Press **Next** once and RR reaches base grip too. The
+front tire reaches the edge first because it sits farther forward on
+the car. FL and RL are the front and rear tires on the left.
+
+Each panel follows its car with world X pointing right and Y up. Both
+axes use metres. Heading shows where the body points, measured from +X,
+positive counterclockwise. The yaw-rate plot shows how fast that angle
+changes. Steering turns a tire about its contact center without moving
+that point. The two panels use the saved poses and axle geometry, even
+if you edit the current setup.
+
+The rectangular patch stays fixed on the road. A contact center exactly
+on an edge belongs to the patch. Outside the declared road domain, the
+model uses base grip for diagnostics and withholds the comparison result.
+With no patch, the road uses uniform base grip. A multiplier scales the
+combined tire force limit. Actual force also depends on slip and load.
+The last frame locates the wheels from the body pose alone. No new grip
+sample is inferred there.
+
 The desktop accepts bounded, constant-command lab runs with at most one
 grip patch, 2,000 intervals, 100,000 internal steps per side and a 64 MiB
 record. Early v1 comparisons omit both per-wheel radii and axle reactions.

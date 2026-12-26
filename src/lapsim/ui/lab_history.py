@@ -12,6 +12,7 @@ from tkinter import filedialog, font, ttk
 
 from lapsim.experiments.dynamics_record import default_dynamics_run_directory
 from .lab_cursor import cursor_text
+from .lab_grip_view import GripMap
 
 
 _ID = re.compile(r"[0-9a-f]{64}")
@@ -168,6 +169,8 @@ class _Cursor:
         forces = tk.Frame(self.tabs)
         self.tabs.add(summary, text="Summary")
         self.tabs.add(forces, text="Wheel forces")
+        self.grip = GripMap(self.tabs, data)
+        self.tabs.add(self.grip, text="Grip map")
         self.report = _readout(summary, text)
         self.details = _readout(forces, "", table=True)
         self.tabs.select(0)
@@ -195,6 +198,7 @@ class _Cursor:
         self.details.configure(state="normal")
         self.details.replace("1.0", "end", text)
         self.details.configure(state="disabled")
+        self.grip.show(index)
 
 
 class LabHistory:
@@ -211,7 +215,7 @@ class LabHistory:
         linespace = font.nametofont("TkDefaultFont", root=parent).metrics("linespace")
         self._unit = min(19, max(16, linespace))
         self.window.geometry("960x650")
-        self.window.minsize(46 * self._unit + 32, 29 * self._unit)
+        self.window.minsize(46 * self._unit + 32, 600)
         panel = tk.Frame(self.window, padx=16, pady=12)
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(1, weight=1)

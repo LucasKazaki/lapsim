@@ -705,6 +705,13 @@ is a multiplier. The last state has no force evaluation. Step back once
 for the last interval start. A failed file selection keeps the previous
 cursor position, table and plots under their original run ID.
 
+Switch to **Grip map** without moving the slider. Each panel follows one
+car. The road rectangle stays fixed in world coordinates, so its edge
+moves across the panel as the car drives through it. A tire changes
+surface when its contact center crosses that edge. Step through a crossing
+and compare the grip multiplier in **Wheel forces** at the same time.
+At the final state you can still see tire positions from the saved pose.
+
 The team course file is a 989 m fused GNSS/corrected-IMU recording registered
 to an earlier official centerline. It is not a surveyed ground-truth path or a
 confirmed 2026–27 competition layout. Its source stores centerline geometry,
