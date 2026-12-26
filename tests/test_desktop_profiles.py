@@ -180,3 +180,165 @@ class DesktopProfileTests(TestCase):
         summary = summarize_lap(result, 100.0)
 
         self.assertAlmostEqual(summary.peak_speed_kph, 72.0)
+
+
+class ProfileCopyTests(TestCase):
+    def setUp(self) -> None:
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = ProfileStore(Path(directory.name) / "profiles.json")
+        self.car = VehicleSetup(
+            mass_kg=1500.125, peak_power_kw=144.665775168, wheelbase_m=2.75123456789,
+            tire_radius_m=0.3175, tire_mu=0.901, drag_area_m2=0.57654,
+            top_speed_kph=172.25, torque_request_fraction=0.35,
+        )
+
+    def test_first_copy_checks_exact_values_without_run_settings(self) -> None:
+        from lapsim.ui.garage import save_profile_copy
+
+        saved, = save_profile_copy(self.store, {}, "  Loaded Prius  ", self.car)
+        self.assertEqual(saved.name, "Loaded Prius")
+        self.assertEqual(saved.setup(0.35), self.car)
+        self.assertEqual(saved.setup().torque_request_fraction, 1.0)
+        self.assertEqual(len(saved.inputs), 7)
+        self.assertNotIn("torque_request_fraction", saved.inputs)
+        self.assertEqual(ProfileStore(self.store.path).list_profiles(), (saved,))
+        before = self.store.path.read_bytes()
+        expected = {saved.profile_id: saved}
+        with self.assertRaisesRegex(ValueError, "already has that name"):
+            save_profile_copy(self.store, expected, "loaded prius", self.car)
+        with self.assertRaises(ValueError):
+            save_profile_copy(self.store, expected, "Bad", VehicleSetup(mass_kg=True))
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_legacy_id_and_integer_survive_and_reload_order_wins(self) -> None:
+        from lapsim.ui.garage import save_profile_copy
+
+        first = self.store.save("Original", VehicleSetup())
+        legacy = {"profile_id": "user:old", "name": " Older ",
+                  "inputs": {**first.inputs, "mass_kg": 1500}}
+        document = json.loads(self.store.path.read_bytes())
+        document["profiles"].append(legacy)
+        self.store.path.write_text(json.dumps(document), encoding="utf-8")
+        expected = {p.profile_id: p for p in self.store.list_profiles()}
+        write = self.store._write
+        with patch.object(self.store, "_write", side_effect=lambda rows: write(rows[::-1])):
+            loaded = save_profile_copy(self.store, expected, " New ", self.car)
+        self.assertEqual(loaded, self.store.list_profiles())
+        self.assertEqual([p.name for p in loaded], ["New", "Older", "Original"])
+        self.assertEqual(loaded[1].profile_id, "user:old")
+        self.assertEqual(loaded[1].inputs["mass_kg"], 1500.0)
+        self.assertEqual(loaded[2], first)
+        self.assertEqual(list(expected.values()), [first, loaded[1]])
+
+    def test_changed_or_missing_store_refuses_before_write(self) -> None:
+        from math import inf, nextafter
+        from lapsim.ui.garage import save_profile_copy
+
+        saved = self.store.save("Prior", VehicleSetup())
+        expected = {saved.profile_id: saved}
+        row = json.loads(self.store.path.read_bytes())["profiles"][0]
+        changed = [
+            [], [{**row, "profile_id": "user:other"}], [{**row, "name": "Changed"}],
+            [row, {**row, "profile_id": "user:other", "name": "Extra"}],
+        ]
+        for key, value in saved.inputs.items():
+            changed.append([{**row, "inputs": {**saved.inputs, key: nextafter(value, inf)}}])
+        cases = [None, b"[]"] + [
+            json.dumps({"schema_version": 1, "profiles": rows}).encode() for rows in changed
+        ]
+        with patch.object(self.store, "_write") as write:
+            for index, raw in enumerate(cases):
+                with self.subTest(index=index):
+                    if raw is None:
+                        self.store.path.unlink()
+                    else:
+                        self.store.path.write_bytes(raw)
+                    with self.assertRaises((OSError, ValueError)):
+                        save_profile_copy(self.store, expected, "New", self.car)
+                    write.assert_not_called()
+                    if raw is None:
+                        self.assertFalse(self.store.path.exists())
+                    else:
+                        self.assertEqual(self.store.path.read_bytes(), raw)
+
+    def test_reload_must_confirm_all_old_and_new_values(self) -> None:
+        from math import inf, nextafter
+        from lapsim.ui.garage import save_profile_copy
+
+        old = self.store.save("Original", VehicleSetup())
+        original = self.store.path.read_bytes()
+        write = self.store._write
+
+        def changed(rows):
+            write(rows)
+            document = json.loads(self.store.path.read_bytes())
+            profiles = document["profiles"]
+            if key == "missing":
+                del profiles[index]
+            elif key == "extra":
+                profiles.append({**profiles[0], "profile_id": "user:extra", "name": "Other"})
+            elif key in ("profile_id", "name"):
+                profiles[index][key] = "user:changed"
+            else:
+                inputs = profiles[index]["inputs"]
+                inputs[key] = nextafter(inputs[key], inf)
+            self.store.path.write_text(json.dumps(document), encoding="utf-8")
+
+        for index in (0, 1):
+            for key in ("missing", "extra", "profile_id", "name", *old.inputs):
+                with self.subTest(index=index, key=key):
+                    self.store.path.write_bytes(original)
+                    with patch.object(self.store, "_write", side_effect=changed) as writer:
+                        with self.assertRaisesRegex(OSError, "written.*reload"):
+                            save_profile_copy(self.store, {old.profile_id: old}, "New", self.car)
+                        writer.assert_called_once()
+
+    def test_unreadable_after_write_warns_before_another_save(self) -> None:
+        from lapsim.ui.garage import save_profile_copy
+
+        write = self.store._write
+
+        def unreadable(rows):
+            write(rows)
+            self.store.path.write_bytes(b"{")
+
+        with patch.object(self.store, "_write", side_effect=unreadable) as writer:
+            with self.assertRaisesRegex(OSError, "written.*reload"):
+                save_profile_copy(self.store, {}, "New", self.car)
+            writer.assert_called_once()
+        self.assertEqual(self.store.path.read_bytes(), b"{")
+
+    def test_copy_rejects_duplicate_id_before_overwriting(self) -> None:
+        from uuid import UUID
+        from lapsim.ui.garage import save_profile_copy
+
+        saved = self.store.save("Prior", VehicleSetup())
+        before = self.store.path.read_bytes()
+        with patch("lapsim.ui.garage.uuid4", return_value=UUID(saved.profile_id[5:])):
+            with self.assertRaisesRegex(ValueError, "new profile ID"):
+                save_profile_copy(self.store, {saved.profile_id: saved}, "Second", self.car)
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_write_failure_does_not_claim_publication(self) -> None:
+        from lapsim.ui.garage import save_profile_copy
+
+        with patch.object(self.store, "_write", side_effect=PermissionError("read only")):
+            with self.assertRaisesRegex(PermissionError, "read only"):
+                save_profile_copy(self.store, {}, "New", self.car)
+        self.assertFalse(self.store.path.exists())
+
+    def test_matching_returned_and_reloaded_values_still_must_match_requested_car(self) -> None:
+        from lapsim.ui.garage import save_profile_copy
+
+        write = self.store._write
+
+        def changed(rows):
+            # Simulate a writer rounding the returned profile and the file together.
+            rows[-1].inputs["peak_power_kw"] = 144.7
+            write(rows)
+
+        with patch.object(self.store, "_write", side_effect=changed):
+            with self.assertRaisesRegex(OSError, "written.*reload"):
+                save_profile_copy(self.store, {}, "New", self.car)
+        self.assertEqual(self.store.list_profiles()[0].inputs["peak_power_kw"], 144.7)

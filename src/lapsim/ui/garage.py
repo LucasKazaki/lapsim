@@ -120,10 +120,26 @@ class ProfileStore:
         return tuple(profiles)
 
     def save(self, name: str, setup: VehicleSetup) -> SavedCarProfile:
+        return self._save(name, setup, expected=None)
+
+    def _save(
+        self, name: str, setup: VehicleSetup, *, expected: dict[str, SavedCarProfile] | None,
+    ) -> SavedCarProfile:
         clean_name = _profile_name(name)
         if any(isinstance(getattr(setup, key), bool) for key in CAR_INPUT_KEYS):
             raise ValueError("Car profile inputs must be numbers")
-        profiles = list(self.list_profiles())
+        try:
+            profiles = list(self.list_profiles())
+        except (OSError, ValueError) as error:
+            if expected is None:
+                raise
+            raise ValueError(
+                "Cannot read the saved profiles. Check the profile file and restart LapSim."
+            ) from error
+        if expected is not None and {p.profile_id: p for p in profiles} != expected:
+            raise ValueError(
+                "Saved profiles changed on disk. Restart LapSim to reload them before saving a copy."
+            )
         if any(profile.name.casefold() == clean_name.casefold() for profile in profiles):
             raise ValueError("A saved profile already has that name")
         profile = SavedCarProfile(
@@ -131,6 +147,8 @@ class ProfileStore:
             clean_name,
             {key: float(getattr(setup, key)) for key in CAR_INPUT_KEYS},
         )
+        if expected is not None and profile.profile_id in expected:
+            raise ValueError("Could not assign a new profile ID. Nothing was saved.")
         profiles.append(profile)
         self._write(profiles)
         return profile
@@ -161,3 +179,32 @@ class ProfileStore:
             json.dump(document, file, indent=2, allow_nan=False)
             file.write("\n")
         temporary_path.replace(self.path)
+
+
+def save_profile_copy(
+    store: ProfileStore, expected: dict[str, SavedCarProfile], name: str, setup: VehicleSetup,
+) -> tuple[SavedCarProfile, ...]:
+    """Save a separate car before switching and verify the entire reloaded Garage.
+
+    Match profiles by ID in any order. Another process can still write
+    between our read and the atomic replacement.
+    """
+    saved = store._save(name, setup, expected=expected)
+    requested = SavedCarProfile(
+        saved.profile_id, _profile_name(name),
+        {key: float(getattr(setup, key)) for key in CAR_INPUT_KEYS},
+    )
+    warning = (
+        "Profile written, but the Garage could not verify it on reload. "
+        "Check the profile file and restart LapSim before trying again to avoid duplicates."
+    )
+    try:
+        reloaded = store.list_profiles()
+    except (OSError, ValueError) as error:
+        raise OSError(warning) from error
+    if (
+        saved != requested or len(reloaded) != len(expected) + 1
+        or {p.profile_id: p for p in reloaded} != {**expected, saved.profile_id: requested}
+    ):
+        raise OSError(warning)
+    return reloaded

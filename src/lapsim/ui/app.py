@@ -48,7 +48,7 @@ from .course_catalog import (
 )
 from .driver_view import DriverCellDecision, DriverFrame, DriverPlayback
 from .pose_driver_playback import PoseDriverLivePlayback, PoseDriverPlayback
-from .garage import CAR_INPUT_KEYS, ProfileStore, SavedCarProfile
+from .garage import CAR_INPUT_KEYS, ProfileStore, SavedCarProfile, save_profile_copy
 from .presets import VehicleSetup, make_prius_benchmark
 from .simulation import (
     SpeedPeriodicPhaseSnapshot,
@@ -78,6 +78,7 @@ CAR_FIELDS = (
     ("Drag area CdA", "drag_area_m2", "m²"),
     ("Speed limit", "top_speed_kph", "km/h"),
 )
+PROFILE_COPY_NOTICE = "Copy saved · run again with the selected car"
 AI_SELECTION_MARGIN_S = 0.05
 AI_ROAD_UNIFORM = "Uniform (default)"
 AI_ROAD_PATCH = "One rectangular low-grip patch (assumed)"
@@ -524,6 +525,9 @@ class LapSimDesktop:
     _checking_drafts = False
     _held_lap: tuple[_LapJob, tuple[str, Any, BaseException | None]] | None = None
     _profile_store_blocked = False
+    _switching_profile = False
+    profile_switch_dialog: tk.Toplevel | None = None
+    _car_baseline: tuple[str, ...] | None = None
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -751,6 +755,7 @@ class LapSimDesktop:
         job = self._lap_job
         return (
             self._closed or self._opening_lab or self._handling_result or self._receipt_dialog
+            or self._switching_profile
             or (self._comparison_view is not None and self._comparison_view.choosing)
             or self._root_close is not None
             or (job is not None and (job.prompting or job.closing))
@@ -2001,6 +2006,9 @@ class LapSimDesktop:
             self.profile_warning_label.pack(fill="x", pady=(5, 0))
             self.save_profile_button.configure(state="disabled")
             self.delete_profile_button.configure(state="disabled")
+        self._set_profile_menus(profiles)
+
+    def _set_profile_menus(self, profiles: tuple[SavedCarProfile, ...]) -> None:
         self.saved_profiles = {profile.profile_id: profile for profile in profiles}
         choices = [
             (f"Built-in: {info.name}", info.profile_id)
@@ -2024,7 +2032,7 @@ class LapSimDesktop:
                 if is_current:
                     menu.add_command(
                         label=label,
-                        command=lambda selected=profile_id: self._select_profile(selected),
+                        command=lambda selected=profile_id: self._request_profile_switch(selected),
                     )
                 else:
                     menu.add_command(
@@ -2044,48 +2052,175 @@ class LapSimDesktop:
             )
             self.compare_b_var.set(second)
 
+    def _car_text(self) -> tuple[str, ...]:
+        return tuple(self.inputs[key].get() for key in CAR_INPUT_KEYS)
+
+    def _request_profile_switch(self, target: str) -> None:
+        """A menu choice is only a request. Keep the current label until commit."""
+        if self.run_in_progress or self._launch_or_close_blocked():
+            return
+        current = self.profile_var.get()
+        if self.profile_display_to_id.get(current) == target:
+            return
+        raw = self._car_text()
+        self._switching_profile = True
+        try:
+            if self._car_baseline is not None and raw != self._car_baseline:
+                self._confirm_profile_switch(target, current, raw)
+            else:
+                self._finish_profile_switch(target, current, raw)
+        except (OSError, ValueError, KeyError) as error:
+            self.status_text.set(f"Could not switch car. {error}")
+        finally:
+            self._switching_profile = False
+
+    def _finish_profile_switch(
+        self, target: str, current: str, raw: tuple[str, ...], name: str | None = None,
+    ) -> None:
+        def check_source() -> None:
+            if (
+                self.run_in_progress or self._closed or self._root_close is not None
+                or self.profile_var.get() != current or self._car_text() != raw
+            ):
+                raise ValueError("Inputs changed. Cancel and choose the car again.")
+
+        check_source()
+        if target in self.saved_profiles:
+            profiles = {p.profile_id: p for p in self.profile_store.list_profiles()}
+            if profiles.get(target) != self.saved_profiles[target]:
+                raise ValueError("Destination changed on disk. Restart LapSim to reload it.")
+        # Resolve even a read-only source-backed car before saving or replacing anything.
+        prepared = self._profile_fields(target)
+        check_source()
+        if name is not None:
+            if self._profile_store_blocked:
+                raise ValueError("Saved profiles unavailable. Repair the file and restart.")
+            verified = save_profile_copy(
+                self.profile_store, self.saved_profiles, name, self._read_vehicle_setup()
+            )
+            self._set_profile_menus(verified)
+            check_source()
+        self._apply_profile(target, *prepared)
+        if name is not None:
+            self.status_text.set(PROFILE_COPY_NOTICE)
+
+    def _confirm_profile_switch(self, target: str, current: str, raw: tuple[str, ...]) -> None:
+        dialog = self.profile_switch_dialog = tk.Toplevel(self.root)
+        try:
+            self._show_profile_switch(dialog, target, current, raw)
+        finally:
+            self.profile_switch_dialog = None
+            if dialog.winfo_exists():
+                dialog.destroy()
+
+    def _show_profile_switch(
+        self, dialog: tk.Toplevel, target: str, current: str, raw: tuple[str, ...],
+    ) -> None:
+        dialog.withdraw()
+        dialog.title("Unsaved vehicle edits")
+        dialog.transient(self.root)
+        panel = tk.Frame(dialog, padx=16, pady=14)
+        panel.pack(fill="both", expand=True)
+        tk.Label(
+            panel, text=f"Switch from {current} to {self.profile_id_to_display[target]}?",
+            font=FONT_BOLD, wraplength=410, justify="left",
+        ).pack(anchor="w")
+        tk.Label(
+            panel, text="Save all seven vehicle inputs under a new name, discard the edits, "
+            "or cancel to keep editing. The original profile stays unchanged.",
+            wraplength=410, justify="left",
+        ).pack(anchor="w", pady=6)
+        tk.Label(panel, text="New copy name").pack(anchor="w")
+        entry = self.profile_switch_name = tk.Entry(panel)
+        entry.pack(fill="x")
+        notice = self.profile_switch_notice = tk.StringVar(master=dialog)
+        tk.Label(
+            panel, textvariable=notice, wraplength=410, justify="left", fg="#993300",
+        ).pack(anchor="w", pady=6)
+        deciding = False
+
+        def choose(action: str) -> None:
+            nonlocal deciding
+            if deciding:
+                return
+            deciding = True
+            try:
+                if action != "cancel":
+                    self._finish_profile_switch(
+                        target, current, raw, entry.get() if action == "save" else None
+                    )
+            except (ValueError, OSError, KeyError) as error:
+                notice.set(str(error))
+                deciding = False
+                return
+            dialog.destroy()
+
+        actions = tk.Frame(panel)
+        actions.pack(fill="x")
+        self.profile_switch_buttons = {}
+        for action, label in (("save", "Save copy"), ("discard", "Discard"), ("cancel", "Cancel")):
+            button = tk.Button(actions, text=label, width=12, command=lambda a=action: choose(a))
+            self.profile_switch_buttons[action] = button
+            button.pack(side="left", padx=3)
+        if self._profile_store_blocked:
+            entry.configure(state="disabled")
+            self.profile_switch_buttons["save"].configure(state="disabled")
+            notice.set("Saved profiles unavailable. To keep these edits, choose Cancel.")
+        dialog.protocol("WM_DELETE_WINDOW", lambda: choose("cancel"))
+        dialog.bind("<Escape>", lambda _event: choose("cancel"))
+        dialog.deiconify()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        self.profile_switch_buttons["cancel"].focus_set()
+        dialog.wait_window()
+
     def _select_profile(self, profile_id: str) -> None:
-        self.profile_var.set(self.profile_id_to_display[profile_id])
-        editable = profile_id == "prius_2026_le" or profile_id in self.saved_profiles
-        for entry in self.car_entries.values():
-            entry.configure(state="normal")
+        self._apply_profile(profile_id, *self._profile_fields(profile_id))
+
+    def _profile_fields(self, profile_id: str) -> tuple[str, str, dict[str, str]]:
         if profile_id in self.saved_profiles:
             setup = self.saved_profiles[profile_id].setup()
-            self.vehicle_label_var.set("Saved Prius power-equivalent setup")
-            self.input_help_var.set(
-                "Local custom profile. Its editable car inputs are model assumptions."
+            return (
+                "Saved Prius power-equivalent setup",
+                "Local custom profile. Its editable car inputs are model assumptions.",
+                _editable_car_text(setup),
             )
-        elif profile_id == "prius_2026_le":
-            setup = VehicleSetup()
-            self.vehicle_label_var.set("Toyota Prius LE · FWD benchmark")
-            self.input_help_var.set(
-                "Road-car placeholder with an idealized power curve."
+        if profile_id == "prius_2026_le":
+            return (
+                "Toyota Prius LE · FWD benchmark",
+                "Road-car placeholder with an idealized power curve.",
+                _editable_car_text(VehicleSetup()),
             )
-        else:
-            vehicle, _manifest = build_vehicle(profile_id)
-            self.vehicle_label_var.set(self.builtin_profiles[profile_id].name)
-            self.input_help_var.set(self.builtin_profiles[profile_id].description)
-            tire_mu = getattr(vehicle.tire, "constant_friction_coefficient", None)
-            speed_limit = vehicle.drivetrain.configured_speed_limit_mps
-            values = {
-                "mass_kg": f"{vehicle.mass_kg:.3f}",
-                "peak_power_kw": f"{vehicle.drivetrain.motor.peak_power_w / 1000.0:.1f}",
-                "wheelbase_m": f"{vehicle.chassis.wheelbase_m:.4f}",
-                "tire_radius_m": f"{vehicle.tire.rolling_radius_m:.4f}",
-                "tire_mu": f"{tire_mu:.2f}" if tire_mu is not None else "tire fit",
-                "drag_area_m2": f"{vehicle.aero.drag_area_m2:.3f}",
-                "top_speed_kph": f"{speed_limit * 3.6:.1f}" if speed_limit else "model",
-            }
-        if editable:
-            values = _editable_car_text(setup)
+        info = self.builtin_profiles[profile_id]
+        vehicle, _manifest = build_vehicle(profile_id)
+        tire_mu = getattr(vehicle.tire, "constant_friction_coefficient", None)
+        speed_limit = vehicle.drivetrain.configured_speed_limit_mps
+        values = {
+            "mass_kg": f"{vehicle.mass_kg:.3f}",
+            "peak_power_kw": f"{vehicle.drivetrain.motor.peak_power_w / 1000.0:.1f}",
+            "wheelbase_m": f"{vehicle.chassis.wheelbase_m:.4f}",
+            "tire_radius_m": f"{vehicle.tire.rolling_radius_m:.4f}",
+            "tire_mu": f"{tire_mu:.2f}" if tire_mu is not None else "tire fit",
+            "drag_area_m2": f"{vehicle.aero.drag_area_m2:.3f}",
+            "top_speed_kph": f"{speed_limit * 3.6:.1f}" if speed_limit else "model",
+        }
+        return info.name, info.description, values
+
+    def _apply_profile(
+        self, profile_id: str, label: str, help_text: str, values: dict[str, str],
+    ) -> None:
+        editable = profile_id == "prius_2026_le" or profile_id in self.saved_profiles
+        self.profile_var.set(self.profile_id_to_display[profile_id])
+        self.vehicle_label_var.set(label)
+        self.input_help_var.set(help_text)
         for key, value in values.items():
             self.inputs[key].set(value)
-            if not editable:
-                self.car_entries[key].configure(state="disabled")
+            self.car_entries[key].configure(state="normal" if editable else "disabled")
+        self._car_baseline = self._car_text() if editable else None
         self.status_text.set("Ready")
 
     def _save_profile(self) -> None:
-        if self._profile_store_blocked:
+        if self._profile_store_blocked or self._switching_profile:
             return
         profile_id = self.profile_display_to_id.get(self.profile_var.get())
         if profile_id != "prius_2026_le" and profile_id not in self.saved_profiles:
@@ -2119,7 +2254,7 @@ class LapSimDesktop:
             self.status_text.set("Profile written but unavailable on reload. Check the profile file.")
 
     def _delete_profile(self) -> None:
-        if self._profile_store_blocked:
+        if self._profile_store_blocked or self._switching_profile:
             return
         profile_id = self.profile_display_to_id.get(self.profile_var.get())
         if profile_id not in self.saved_profiles:
@@ -3687,7 +3822,9 @@ class LapSimDesktop:
         self.ai_result_text.set("Inputs changed · run the optional AI mode again.")
         if self.ai_compare_button is not None:
             self.ai_compare_button.configure(state="disabled")
-        self.status_text.set("Inputs changed · run again")
+        # A switch may have just confirmed a verified Garage save.
+        if self.status_text.get() != PROFILE_COPY_NOTICE:
+            self.status_text.set("Inputs changed · run again")
         self._draw_plots(preserve_course_view=True)
         self._draw_driver_view()
 
@@ -3721,6 +3858,9 @@ class LapSimDesktop:
         profile_id = self.profile_display_to_id[self.profile_var.get()]
         if profile_id != "prius_2026_le" and profile_id not in self.saved_profiles:
             return None, solver_step_m, torque_fraction
+        return self._read_vehicle_setup(torque_fraction), solver_step_m, torque_fraction
+
+    def _read_vehicle_setup(self, torque_fraction: float = 1.0) -> VehicleSetup:
         values = {}
         for label, key, unit in CAR_FIELDS:
             field_name = label if unit == "—" else f"{label} ({unit})"
@@ -3732,8 +3872,7 @@ class LapSimDesktop:
             if not isfinite(value) or value <= 0.0:
                 raise ValueError(message)
             values[key] = value
-        setup = VehicleSetup(**values, torque_request_fraction=torque_fraction)
-        return setup, solver_step_m, torque_fraction
+        return VehicleSetup(**values, torque_request_fraction=torque_fraction)
 
     def _ai_mode_selected(self) -> bool:
         return self.driving_mode_var.get() == "AI racing line (experimental)"

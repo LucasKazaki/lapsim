@@ -136,6 +136,11 @@ numbers in historical validation documents describe their stated configurations.
 | Timed sessions · WIP | A bounded synthetic feedback-steering pose preview, normally 80 m | Synthetic trace; fixed 300 kg car, separate from the chosen lap profile |
 | Python event API | Acceleration, skidpad, or endurance with a shared points/telemetry result | Read the selected event's rules, rollout, scoring, and completion contract |
 
+To keep Garage edits while switching **Car profile**, choose **Save copy**
+and give the setup a unique name. **Discard** loads the requested profile
+without saving. **Cancel** keeps the current inputs. Use **Save current**
+before quitting. The A/B selectors compare stored cars.
+
 The Prius is a simplified power-equivalent front-drive benchmark, not a hybrid
 transaxle model. The repository baseline and optional TREV scenarios have their
 own parameter provenance. TREV source profiles require the separate local
