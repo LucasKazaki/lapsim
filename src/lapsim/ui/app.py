@@ -11,7 +11,7 @@ import queue
 import threading
 import time
 import tkinter as tk
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from threading import Lock, current_thread
 from tkinter import filedialog, messagebox, simpledialog
 from typing import Any, Callable
@@ -23,6 +23,7 @@ from matplotlib.patches import Rectangle
 
 from lapsim.courses.course_bundle import CourseBundle
 from lapsim.courses.spatial_track import SpatialTrack
+from lapsim.events.endurance import LapProgressSnapshot
 from lapsim.dynamics.conditions import (
     PlanarEnvironment, PlanarRoad, RectangularGripPatch,
 )
@@ -391,6 +392,10 @@ def _editable_car_text(setup: VehicleSetup) -> dict[str, str]:
     return {key: repr(getattr(setup, key)) for key in CAR_INPUT_KEYS}
 
 
+class _LapStopped(Exception):
+    """The Centerline worker acknowledged Stop before admitting a save."""
+
+
 @dataclass
 class _LapJob:
     """One launch, its exact terminal queue entry and Tk's close decision."""
@@ -400,12 +405,36 @@ class _LapJob:
     terminal: tuple[str, Any, BaseException | None] | None = None
     prompting: bool = False
     closing: bool = False
+    accepted: LapProgressSnapshot | None = None
+    stop_requested: bool = False
+    saving: bool = False
+    _decision: Any = field(default_factory=Lock, repr=False)
+
+    def request_stop(self) -> bool:
+        """Tk can request cancellation until the worker commits to saving."""
+        with self._decision:
+            if (
+                self.kind != "single" or self.prompting or self.closing
+                or self.stop_requested or self.saving or self.terminal is not None
+            ):
+                return False
+            self.stop_requested = True
+            return True
+
+    def check_stop(self, *, before_save: bool = False) -> None:
+        # No Tk, simulation work or file I/O while holding this lock.
+        with self._decision:
+            if self.stop_requested:
+                raise _LapStopped()
+            if before_save:
+                self.saving = True
 
 
 class LapSimDesktop:
     """Build the Tk desktop application around the shared physics APIs."""
 
     _lap_job: _LapJob | None = None
+    stop_lap_button: tk.Button | None = None
     # Direct readers use the bare queue. Once a window retires a managed lap,
     # an idle queue entry can never stand in for another launch.
     _has_retired_lap = False
@@ -731,6 +760,9 @@ class LapSimDesktop:
                 return
             self._advance_root_close()
             return
+        if job.stop_requested:
+            self.status_text.set("Stopping lap. Close again when the worker exits.")
+            return
         if job.kind == "verify_receipt":
             self.status_text.set("Replay in progress. Close again when it finishes.")
             return
@@ -748,6 +780,8 @@ class LapSimDesktop:
             job.prompting = False
         if finish and self._lap_job is job and not self._closed:
             job.closing = True
+            if self.stop_lap_button is not None:
+                self.stop_lap_button.configure(state="disabled")
             self.status_text.set("LapSim will close when this run finishes saving.")
 
     def _on_root_destroy(self, event: tk.Event) -> None:
@@ -1113,8 +1147,13 @@ class LapSimDesktop:
         )
         self.saved_runs_button.grid(row=1, column=1, sticky="ew", pady=(0, 3))
         tk.Label(parent, text="Calculation progress", anchor="w", font=FONT_BOLD).grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(2, 0),
+            row=2, column=0, sticky="ew", pady=(2, 0),
         )
+        self.stop_lap_button = tk.Button(
+            parent, text="Stop lap", command=self._stop_lap, state="disabled",
+            relief="raised", bd=1, font=FONT,
+        )
+        self.stop_lap_button.grid(row=2, column=1, sticky="ew", pady=(2, 0))
         tk.Label(
             parent, textvariable=self.calculation_progress_text,
             anchor="w", justify="left", wraplength=350,
@@ -3330,6 +3369,8 @@ class LapSimDesktop:
         self.run_in_progress = busy
         state = "disabled" if busy else "normal"
         self.run_button.configure(state=state)
+        if self.stop_lap_button is not None:
+            self.stop_lap_button.configure(state="disabled")
         if self.verify_lap_button is not None:
             self.verify_lap_button.configure(state=state)
         if self.pose_preview_button is not None:
@@ -3448,6 +3489,8 @@ class LapSimDesktop:
             except queue.Empty:
                 break
         if latest is None or not self.run_in_progress:
+            return
+        if self._lap_job is not None and self._lap_job.stop_requested:
             return
         name, phase, track, snapshot = latest
         if isinstance(snapshot, (PathConstraintProgressSnapshot, SpeedPeriodicPhaseSnapshot)):
@@ -4001,6 +4044,21 @@ class LapSimDesktop:
                  + (road_grip_multiplier,)
                  + ((ai_road,) if ai_assumptions else ()),
         )
+        if ai_assumptions is None and self.stop_lap_button is not None:
+            self.stop_lap_button.configure(state="normal")
+
+    def _stop_lap(self) -> None:
+        job = self._lap_job
+        if job is None or job.kind != "single" or job.prompting or job.closing:
+            return
+        if self.stop_lap_button is not None:
+            self.stop_lap_button.configure(state="disabled")
+        if job.request_stop():
+            self._driver_live_update_serial += 1
+            self._set_calculation_progress("stopped", "Stop requested · waiting for worker")
+            self.status_text.set("Stopping at the next model boundary…")
+        elif job.saving:
+            self.status_text.set("Saving has started. Waiting for the result.")
 
     def _start_comparison(self) -> None:
         if self._launch_or_close_blocked() or self.run_in_progress:
@@ -4047,13 +4105,23 @@ class LapSimDesktop:
         torque_fraction: float,
         road_grip_multiplier: float = 1.0,
     ) -> None:
+        job = getattr(self, "_lap_job", None)
+        if job is not None and job.worker is not current_thread():
+            job = None  # Direct, synchronous readers do not own a managed lap.
         try:
+            if job is not None:
+                job.check_stop()
             solver_track = solver_track_for_course(
                 self.course_spec.course_id, self.track, step_m,
             )
             vehicle, manifest = self._vehicle_for_profile(profile_id, setup)
             apply_uniform_road_grip(vehicle, road_grip_multiplier)
             last_progress_post_s = float("-inf")
+
+            def on_constraints(snapshot: Any) -> None:
+                self._queue_live_progress(profile_name, "Centerline model", None, snapshot)
+                if job is not None:
+                    job.check_stop()
 
             def on_progress(snapshot: Any) -> None:
                 nonlocal last_progress_post_s
@@ -4066,16 +4134,20 @@ class LapSimDesktop:
                         profile_name, "Centerline model", solver_track, snapshot
                     )
                     last_progress_post_s = now
+                # Check every accepted cell, independent of the display throttle.
+                if job is not None:
+                    job.accepted = snapshot
+                    job.check_stop()
 
             result = run_one_lap(
                 vehicle,
                 solver_track,
                 torque_request_fraction=torque_fraction,
                 progress_callback=on_progress,
-                constraint_progress_callback=lambda snapshot: self._queue_live_progress(
-                    profile_name, "Centerline model", None, snapshot,
-                ),
+                constraint_progress_callback=on_constraints,
             )
+            if job is not None:
+                job.check_stop(before_save=True)
             if result.completed:
                 summarize_lap(result, self.track.length_m)
             receipts: list[RunSaveReceipt] = []
@@ -5067,6 +5139,20 @@ class LapSimDesktop:
                 # Keep diagnostic and incomplete records available for inspection.
         self._set_busy(False)
         self._active_run_input_signature = None
+        if job is not None and job.stop_requested and isinstance(error, _LapStopped):
+            self._invalidate_stale_result(force=True)
+            self._driver_preview_track = None
+            self._driver_live_update_serial += 1
+            last = job.accepted
+            where = (
+                f"at cell {last.cell_index + 1}/{last.cell_count} ({last.elapsed_time_s:.3f} s)"
+                if last is not None else "before the first cell"
+            )
+            self._set_calculation_progress("stopped", f"Lap stopped {where}")
+            self.driver_run_label.set("Lap stopped · no playback")
+            self.status_text.set("Lap stopped. Nothing saved. Run one lap to start again.")
+            self._schedule_after(100, self._poll_result)
+            return
         if stale_inputs:
             self._set_calculation_progress("idle", "Inputs changed · run again")
             self._invalidate_stale_result(force=True)

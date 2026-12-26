@@ -32,6 +32,12 @@ reopen LapSim, then use **Verify saved lap…** to select the receipt. Expect
 392 samples and 17 metrics. Check any separate provenance warning.
 Both files contain local information and should stay private.
 
+During a Centerline lap, choose **Stop lap** to cancel before saving. Wait for
+**Lap stopped** and **Nothing saved**. The solver finishes its current block or
+cell, then releases the controls. **Run one lap** starts again from the beginning.
+If saving has already started, let it finish and check the result. Closing the
+window during a run still offers to finish and save or to keep running.
+
 ## Repeat checks
 
 After setup, repeat checks without installation or environment changes:

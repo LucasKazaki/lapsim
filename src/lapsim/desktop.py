@@ -1009,7 +1009,15 @@ _RETAINED_MODE = "--replay-retained-lap"
 
 
 def _lap_file_stamp(info):
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    # On Windows, lstat can report creation time as ctime while fstat
+    # reports metadata change time. Compare creation time across views
+    # where available, and check each view's own ctime for changes.
+    clock = (
+        getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+        if os.name == "nt" else info.st_ctime_ns
+    )
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, clock)
+    return identity, info.st_ctime_ns
 
 
 def _retained_bytes(path: Path, cap: int):
@@ -1019,26 +1027,33 @@ def _retained_bytes(path: Path, cap: int):
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode) or before.st_size > cap:
         raise ValueError("expected a regular lap file within the record cap")
-    stamp = _lap_file_stamp(before)
+    path_stamp = _lap_file_stamp(before)
     with path.open("rb") as stream:
-        if _lap_file_stamp(os.fstat(stream.fileno())) != stamp:
+        handle_stamp = _lap_file_stamp(os.fstat(stream.fileno()))
+        if handle_stamp[0] != path_stamp[0]:
             raise ValueError("lap changed while opening")
         data = stream.read(cap + 1)
         if (
             len(data) > cap or len(data) != before.st_size
-            or _lap_file_stamp(os.fstat(stream.fileno())) != stamp
-            or _lap_file_stamp(path.lstat()) != stamp
+            or _lap_file_stamp(os.fstat(stream.fileno())) != handle_stamp
+            or _lap_file_stamp(path.lstat()) != path_stamp
         ):
             raise ValueError("lap changed while reading")
-    return data, stamp
+    return data, (path_stamp, handle_stamp)
 
 
 def _invalid_retained_name(path: Path) -> bool:
+    import ntpath
     from pathlib import PureWindowsPath
 
-    return isinstance(path, PureWindowsPath) and (
+    if not isinstance(path, PureWindowsPath):
+        return False
+    # Windows pathlib delegates to ntpath in 3.13–3.14. The pathlib
+    # method is gone in 3.15, while Python 3.11–3.12 still need it.
+    isreserved = getattr(ntpath, "isreserved", None)
+    return (
         any(":" in part for part in path.parts if part != path.anchor)
-        or path.is_reserved()
+        or (isreserved(path) if isreserved is not None else path.is_reserved())
         or path.name.endswith((" ", "."))
     )
 
@@ -1117,7 +1132,7 @@ def _retained_lap_report(
         from .experiments.lap_replay import _replay_loaded_lap
 
         stage = "input_changed"
-        if _lap_file_stamp(source.lstat()) != stamp:
+        if _lap_file_stamp(source.lstat()) != stamp[0]:
             report["record_unchanged"] = False
             report["failure"] = stage
             return report
