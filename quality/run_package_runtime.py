@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import argparse
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import tarfile
 import venv
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = r"""
@@ -788,6 +792,122 @@ def _desktop_grid_inputs(
         raise RuntimeError(f"Invalid {path.name}: {error}") from error
 
 
+def _recipient_zip(source: Path, outside: Path) -> tuple[Path, dict]:
+    """Build and re-read the exact Windows source kit before first use."""
+    capture_name = ".lapsim-source-info.json"
+    source = source.resolve(strict=True)
+
+    def read_file(name):
+        path = source / name
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or path.resolve(strict=True) != path):
+            raise ValueError("Aliased recipient source")
+        return path.read_bytes()
+
+    capture = _decode_evidence(read_file(capture_name))
+    hashes = capture.get("files_sha256")
+    required = {
+        "setup_lapsim.cmd", "launch_lapsim.cmd", "pyproject.toml", "setup.py",
+        "packaging/build_support.py", "scripts/bootstrap.py", "scripts/check_desktop.py",
+        "scripts/run_desktop.py", "src/lapsim/__init__.py", "src/lapsim/ui/app.py",
+        "src/lapsim/ui/dynamics_lab.py", "tests/test_desktop_switch_flow.py",
+    }
+    if (
+        capture.get("build_kind") != "installed_python_resource_bundle"
+        or capture.get("dirty_worktree") is not False
+        or not isinstance(capture.get("code_commit"), str)
+        or not re.fullmatch(r"[0-9a-f]{40}", capture["code_commit"])
+        or not isinstance(hashes, dict)
+        or not required.issubset(hashes)
+    ):
+        raise ValueError("Invalid recipient source capture")
+    identity = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
+    if sha256(identity).hexdigest() != capture.get("source_sha256"):
+        raise ValueError("Recipient source identity mismatch")
+
+    # Apply Windows naming rules even when reproducing the kit on Linux.
+    # Validate the entire namespace before reading any declared payload.
+    seen = {capture_name}
+    for name in hashes:
+        key = name.casefold()
+        if key in seen or len("LapSim/" + name) > 130:
+            raise ValueError("Duplicate or overlong recipient source path")
+        seen.add(key)
+        for part in key.split("/"):
+            if (not part or part.endswith((" ", ".", ".egg-info", ".dist-info"))
+                    or part in {".git", ".venv", "__pycache__", "pkg-info", "setup.cfg"}
+                    or re.search(r'[<>:"\\|?*\x00-\x1f]', part)
+                    or re.fullmatch(r"con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]",
+                                    part.split(".", 1)[0].rstrip(" "))):
+                raise ValueError("Invalid Windows recipient source path")
+
+    payload = {}
+    for name, digest in hashes.items():
+        data = read_file(name)
+        if sha256(data).hexdigest() != digest:
+            raise ValueError("Recipient source digest mismatch")
+        payload["LapSim/" + name] = data
+    # Normalize metadata only. Every declared source keeps its exact bytes.
+    metadata = (json.dumps(capture, sort_keys=True, indent=2) + "\n").encode()
+    payload["LapSim/" + capture_name] = metadata
+    instructions = """LapSim Desktop for Windows x64
+
+This source kit contains no bundled executable. First setup needs internet
+and a 64-bit installation of Python 3.11 or later with Tcl/Tk.
+Extract the entire ZIP to a short, fresh, writable local folder. Keep it
+there. Open the LapSim folder and double-click setup_lapsim.cmd. Wait for
+"LapSim is ready." If setup fails, stop and review the error.
+Double-click launch_lapsim.cmd to open the simulator and for later launches.
+
+To compare two torque allocations on one synthetic car, open Four-wheel
+lab and choose Compare A and B. When the save finishes, restart the app.
+In Four-wheel lab, choose Open saved A/B…, select Latest or Browse… and
+choose Verify and plot. Check the run ID, both paths and final yaw rates.
+Review any source or runtime warning separately. These are simulated data.
+
+SHA256SUMS.txt covers the files before setup. See LapSim/docs/setup.md for help.
+"""
+    payload["READ-ME-FIRST.txt"] = instructions.replace("\n", "\r\n").encode("utf-8-sig")
+    manifest = "".join(
+        f"{sha256(data).hexdigest()}  {name}\n" for name, data in sorted(payload.items())
+    ).encode()
+    payload["SHA256SUMS.txt"] = manifest
+
+    path = outside / "LapSim.zip"
+    date = (2020, 1, 1, 0, 0, 0)
+    mode = (stat.S_IFREG | 0o644) << 16
+    with ZipFile(path, "x") as archive:
+        for name, data in sorted(payload.items()):
+            entry = ZipInfo(name, date)
+            entry.create_system = 3
+            entry.external_attr = mode
+            archive.writestr(entry, data, compress_type=ZIP_STORED)
+
+    destination = outside / "recipient"
+    destination.mkdir()
+    # The summary and extraction must describe the same verified ZIP bytes.
+    snapshot = path.read_bytes()
+    with ZipFile(BytesIO(snapshot)) as archive:
+        if archive.namelist() != sorted(payload):
+            raise ValueError("Unexpected recipient ZIP members")
+        for item in archive.infolist():
+            data = payload[item.filename]
+            if (item.date_time != date or item.create_system != 3 or item.external_attr != mode
+                    or item.compress_type != ZIP_STORED or item.file_size != len(data)
+                    or archive.read(item) != data):
+                raise ValueError("Invalid recipient ZIP entry")
+            extracted = Path(archive.extract(item, destination))
+            if extracted != destination / item.filename or extracted.read_bytes() != data:
+                raise ValueError("Recipient ZIP extraction changed")
+    return destination / "LapSim", {
+        "sha256": sha256(snapshot).hexdigest(), "size": len(snapshot),
+        "source_count": len(hashes), "source_sha256": capture["source_sha256"],
+        "capture_sha256": sha256(metadata).hexdigest(),
+        "manifest_sha256": sha256(manifest).hexdigest(),
+    }
+
+
 def _windows_quickstart(source: Path, output: Path, *, installed: bool) -> None:
     """Exercise the shipped command files in a clean extraction, without a console."""
     # Only fixed command tokens enter cmd. The working directory carries the
@@ -852,9 +972,15 @@ def verify(output: Path, *, desktop: bool) -> dict:
             capture = source / ".lapsim-source-info.json"
             bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
         windows_lifecycle = None
+        recipient_zip = None
         if desktop and os.name == "nt":
             from windows_launch import exercise
 
+            # Only the on-disk CMD/desktop lane uses the ZIP. The separate pip
+            # install below still consumes the original sdist archive.
+            source, recipient_zip = _recipient_zip(source, outside)
+            if recipient_zip["source_sha256"] != bootstrap_source:
+                raise RuntimeError("Windows kit and sdist source identities differ")
             _windows_quickstart(source, output, installed=False)
             # The user-facing installer must be the first creator of .venv.
             windows_lifecycle = exercise(source)
@@ -1048,6 +1174,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
         "source_bootstrap_from_non_ascii_snapshot": True,
         "offline_readonly_repeat": True,
         "windows_lifecycle": windows_lifecycle,
+        "recipient_zip": recipient_zip,
         "windows_command_checks": True if desktop and os.name == "nt" else None,
         "desktop_switch_checked": True if desktop else None,
         "recipient_grid_inputs_match": True if desktop else None,

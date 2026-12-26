@@ -6,7 +6,9 @@ import json
 from math import cos, pi, sin
 import os
 from pathlib import Path
+from runpy import run_path
 import tkinter as tk
+from zipfile import ZIP_STORED, ZipFile
 
 import pytest
 
@@ -17,6 +19,100 @@ from lapsim.experiments import RunRecord, default_run_directory
 from lapsim.profiles import build_vehicle
 from lapsim.ui.app import LapSimDesktop
 from test_course_bundle import _manifest
+
+
+def _windows_source_fixture(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    build = run_path(str(root / "quality/run_package_runtime.py"))["_recipient_zip"]
+    source = tmp_path / "source"
+    files = {}
+    for name in (
+        "setup_lapsim.cmd", "launch_lapsim.cmd", "pyproject.toml", "setup.py",
+        "packaging/build_support.py", "scripts/bootstrap.py", "scripts/check_desktop.py",
+        "scripts/run_desktop.py", "src/lapsim/__init__.py", "src/lapsim/ui/app.py",
+        "src/lapsim/ui/dynamics_lab.py", "tests/test_desktop_switch_flow.py",
+    ):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (root / name).read_bytes()
+        path.write_bytes(data)
+        files[name] = sha256(data).hexdigest()
+    (source / "PKG-INFO").write_bytes(b"excluded")
+    return build, source, files
+
+
+def _capture_sources(source, files):
+    digest = sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode())
+    capture = {
+        "build_kind": "installed_python_resource_bundle",
+        "code_commit": "a" * 40,
+        "dirty_worktree": False,
+        "source_sha256": digest.hexdigest(),
+        "files_sha256": files,
+    }
+    (source / ".lapsim-source-info.json").write_bytes(json.dumps(capture).encode())
+    return capture
+
+
+def test_windows_recipient_zip_is_reproducible_and_exact(tmp_path):
+    build, source, files = _windows_source_fixture(tmp_path)
+    payloads = []
+    for order in (files, dict(reversed(files.items()))):
+        capture = _capture_sources(source, order)
+        folder = tmp_path / f"kit λ {len(payloads)}"
+        folder.mkdir()
+        root, receipt = build(source, folder)
+        assert root == folder / "recipient/LapSim"
+        archive = folder / "LapSim.zip"
+        payloads.append(archive.read_bytes())
+        assert receipt["sha256"] == sha256(payloads[-1]).hexdigest()
+        assert receipt["size"] == len(payloads[-1])
+        assert receipt["source_count"] == len(files)
+        assert receipt["source_sha256"] == capture["source_sha256"]
+        assert receipt["capture_sha256"] == sha256((root / ".lapsim-source-info.json").read_bytes()).hexdigest()
+        assert receipt["manifest_sha256"] == sha256((root.parent / "SHA256SUMS.txt").read_bytes()).hexdigest()
+        with ZipFile(archive) as kit:
+            names = {"READ-ME-FIRST.txt", "SHA256SUMS.txt", "LapSim/.lapsim-source-info.json"}
+            names.update("LapSim/" + name for name in files)
+            assert kit.namelist() == sorted(names)
+            assert all(i.compress_type == ZIP_STORED for i in kit.infolist())
+            assert json.loads(kit.read("LapSim/.lapsim-source-info.json")) == capture
+            sums = kit.read("SHA256SUMS.txt").decode().splitlines()
+            assert sums == [
+                f"{sha256(kit.read(name)).hexdigest()}  {name}"
+                for name in sorted(names - {"SHA256SUMS.txt"})
+            ]
+        assert not (root / "PKG-INFO").exists() and not (root / ".venv").exists()
+        for name in files:
+            assert (root / name).read_bytes() == (source / name).read_bytes()
+    assert payloads[0] == payloads[1]
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "changed", "digest", "dirty", "numeric_commit", "../outside", "a\\b", "C:/evil",
+    "a/CON.txt", "a/name:ads", "a/.", "a/b ", ".venv/bin/python",
+    "src/data.egg-info/PKG-INFO", "LAUNCH_LAPSIM.CMD",
+])
+def test_windows_recipient_zip_refuses_unsafe_source_before_writing(tmp_path, fault):
+    build, source, files = _windows_source_fixture(tmp_path)
+    if fault == "missing":
+        del files["launch_lapsim.cmd"]
+    elif fault == "changed":
+        (source / "launch_lapsim.cmd").write_bytes(b"changed")
+    elif fault not in ("digest", "dirty", "numeric_commit"):
+        files[fault] = files["launch_lapsim.cmd"]
+    capture = _capture_sources(source, files)
+    if fault in ("digest", "dirty", "numeric_commit"):
+        if fault == "digest":
+            capture["source_sha256"] = "0" * 64
+        elif fault == "numeric_commit":
+            capture["code_commit"] = 10**39
+        else:
+            capture["dirty_worktree"] = True
+        (source / ".lapsim-source-info.json").write_bytes(json.dumps(capture).encode())
+    with pytest.raises(ValueError):
+        build(source, tmp_path)
+    assert not (tmp_path / "LapSim.zip").exists() and not (tmp_path / "recipient").exists()
 
 
 @pytest.fixture

@@ -206,6 +206,186 @@ def _lab_pair(root, app, errors):
     }))
 
 
+def _pick_lab_file(root, view, path):
+    """Drive the real X11 Tk dialog's text field and Open button on hosted Xvfb."""
+    parent = str(view.window)
+    box = parent + ".__tk_filedialog"
+    field, ok, cancel = (box + ".contents.f2." + n for n in ("ent", "ok", "cancel"))
+    chosen = []
+    call = root.tk.call
+
+    def pick():
+        if not view.choosing:
+            return
+        if not call("winfo", "exists", field) or not call("winfo", "viewable", field):
+            root.after(20, pick)
+            return
+        try:
+            assert str(call("winfo", "toplevel", ok)) == box
+            assert call("winfo", "viewable", ok)
+            call(field, "delete", 0, "end")
+            call(field, "insert", 0, str(path))
+            assert call(field, "get") == str(path)
+            call(ok, "invoke")
+            chosen.append(path.stem)
+        except Exception:
+            call(cancel, "invoke")
+            raise
+
+    root.after(20, pick)
+    view.browse_button.invoke()
+    assert chosen == [path.stem] and view.entry.get() == path.stem
+
+
+def _inspect_history(view, path):
+    """Check both visible numerical summaries and all plotted state boundaries."""
+    from math import degrees, isclose
+
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    report = view.report.get("1.0", "end-1c")
+    assert view.report.winfo_viewable() and view.canvas.winfo_viewable()
+    assert view.report.cget("state") == "disabled" and "Previous" not in view.report_title.get()
+    assert report.startswith("Four-wheel replay verified\nRun ID: " + path.stem)
+    assert sha256(raw).hexdigest() in report and "20 intervals · 21 states per run" in report
+    assert "Synthetic model only" in report and "Provenance:" in report
+    assert "Step: 0.010000 s · Duration: 0.200000 s" in report
+    rates = []
+    for side in "AB":
+        run = data["runs"][side]
+        rates.append(degrees(run["states"][-1]["yaw_rate_rad_s"]))
+        assert f"{side} final yaw rate: {rates[-1]:.6f} °/s" in report
+        for series in ("path", "yaw"):
+            line, = view.canvas.find_withtag(series + "_" + side)
+            points = view.canvas.coords(line)
+            assert len(points) == 42
+            # Undo the chart's affine axes using the first and last points.
+            # Interior values must match the true shape of each nonlinear trace.
+            xs = [state["x_m"] for state in run["states"]] if series == "path" else run["times_s"]
+            ys = [state["y_m" if series == "path" else "yaw_rate_rad_s"] for state in run["states"]]
+            for values, pixels in ((xs, points[::2]), (ys, points[1::2])):
+                scale = (pixels[-1] - pixels[0]) / (values[-1] - values[0])
+                assert scale != 0
+                assert all(isclose(p, pixels[0] + (v - values[0]) * scale, abs_tol=1e-6)
+                           for p, v in zip(pixels, values, strict=True))
+    assert f"B − A: {rates[1] - rates[0]:+.6f} °/s" in report
+    return dict(run_id=path.stem, sha256=sha256(raw).hexdigest(),
+                report_sha256=sha256(report.encode()).hexdigest(), yaw_deg_s=rates)
+
+
+def _lab_history(root, app, errors):
+    """Reopen both actual records in the new desktop without touching current settings."""
+    import tkinter as tk
+    from lapsim.experiments.dynamics_record import default_dynamics_run_directory
+
+    directory = default_dynamics_run_directory().resolve(strict=True)
+    assert directory.is_relative_to(Path.cwd().resolve())
+    files = list(directory.iterdir())
+    assert len(files) == 2 and all(p.is_file() and not p.is_symlink() for p in files)
+    by_mass = {json.loads(p.read_bytes())["inputs"]["vehicle_config"]["mass_kg"]: p for p in files}
+    a, b = by_mass[320], by_mass[300]
+    button, = (w for w in app._walk_widgets(root)
+               if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
+    button.invoke()
+    root.update()
+    lab, = app._dynamics_labs
+    entry, = (w for w in lab._walk_widgets(lab.window) if isinstance(w, tk.Entry)
+              and str(w.cget("textvariable")) == str(lab.config_vars["mass_kg"]))
+    _edit(entry, "325")
+    prior_status = lab.status.get()
+    assert lab.history_button.winfo_viewable()
+    lab.history_button.invoke()
+    root.update()
+    view = lab._history
+    assert view is not None and view.window.winfo_viewable() and view.verify_button.winfo_viewable()
+    view.latest_button.invoke()
+    assert view.entry.get() == max((p.stat().st_mtime_ns, p.stem) for p in files)[1]
+    assert lab._comparison is None
+
+    # Exercise only the private GUI display created by the installed Linux CI job.
+    hosted_x11 = (
+        sys.platform == "linux" and bool(sys.flags.isolated)
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and root.tk.call("tk", "windowingsystem") == "x11"
+        and Path(os.environ.get("XAUTHORITY", "")).parent.name.startswith("xvfb-run.")
+    )
+    if hosted_x11:
+        _pick_lab_file(root, view, a)
+        view.copy_button.invoke()
+        assert view.status.get().startswith("Copied")
+        assert root.clipboard_get() == a.stem
+    else:
+        _edit(view.entry, a.stem)
+
+    def write_copy(payload):
+        payload.pop("run_id")
+        content = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        rid = sha256(content.encode()).hexdigest()
+        with (directory / (rid + ".json")).open("xb") as output:
+            output.write(json.dumps(payload | {"run_id": rid}).encode())
+        return rid
+
+    damaged = sha256(b"truncated lab copy").hexdigest()
+    with (directory / (damaged + ".json")).open("xb") as output:
+        output.write(a.read_bytes()[:144])
+    wrong = json.loads(a.read_bytes())
+    wrong["record_type"] = "another_study"
+    other = write_copy(wrong)
+    altered = json.loads(a.read_bytes())
+    altered["runs"]["B"]["states"][-1]["x_m"] += 1.0
+    resealed = write_copy(altered)
+
+    def snapshot():
+        return {p.stem: (p.read_bytes(), p.stat().st_mtime_ns) for p in directory.iterdir()}
+
+    before = snapshot()
+    workers = []
+
+    def verify():
+        view.verify_button.invoke()
+        job = lab._comparison
+        assert job is not None and job.worker is not None
+        workers.append(job.worker)
+        assert lab.run_button.cget("state") == view.entry.cget("state") == "disabled"
+        view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
+        assert view.window.winfo_exists()
+        until = time.monotonic() + 20
+        while lab._comparison is not None and not errors and time.monotonic() < until:
+            root.update()
+            time.sleep(0.01)
+        root.update()
+        assert not errors and lab._comparison is None and not job.worker.is_alive(), errors
+        assert lab.run_button.cget("state") == view.entry.cget("state") == "normal"
+        assert entry.get() == "325" and lab.settings is None and lab.runs is None
+        assert lab.status.get() == prior_status and snapshot() == before
+
+    verify()
+    first = _inspect_history(view, a)
+    canvas = view.canvas
+    previous = view.report.get("1.0", "end-1c")
+    for rid, expected in ((damaged, "missing or damaged"), (other, "Incompatible"),
+                          (resealed, "numerical replay failed")):
+        _edit(view.entry, rid)
+        verify()
+        assert expected in view.status.get(), view.status.get()
+        assert "Previous" in view.report_title.get() and view.canvas is canvas
+        assert view.report.get("1.0", "end-1c") == previous
+    _edit(view.entry, b.stem)
+    verify()
+    second = _inspect_history(view, b)
+    assert view.canvas is not canvas and len(set(workers)) == 5
+    view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
+    assert not view.window.winfo_exists()
+    lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
+    assert lab._closed and not lab.window.winfo_exists()
+    print("LAB_HISTORY=" + json.dumps(dict(
+        records=[first, second], boundaries=21, plotted_lines=8, drained=len(workers),
+        preserved=True, incompatible=True, damaged=True, resealed_refused=True,
+        file_picker=hosted_x11, clipboard=hosted_x11,
+    )))
+
+
 def _read_pairs():
     from lapsim.experiments.dynamics_record import (
         DynamicsComparisonRecord, default_dynamics_run_directory,
@@ -576,6 +756,7 @@ def _reopen_comparison(root, run_a, run_b, baseline):
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     assert _open_pair(root, app, ("", "")) is not view
+    _lab_history(root, app, errors)
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert app._closed and not app._owned_after_ids and not errors, errors
     assert len(set(workers)) == 4 and all(not worker.is_alive() for worker in workers)
@@ -896,7 +1077,12 @@ def _run(directory: Path) -> None:
         del car["path"]
     print("GARAGE=" + json.dumps(dict(comparison, damaged_preserved=True, profile_sha256=profile)))
     ids = [car["run_id"] for car in comparison["cars"]]
-    paired = payload(run(script, "--paired", *ids, receipt["run_id"]), "PAIRED=")
+    reopened = run(script, "--paired", *ids, receipt["run_id"])
+    history = payload(reopened, "LAB_HISTORY=")
+    for mass, item in zip(("320", "300"), history["records"], strict=True):
+        assert [item["run_id"], item["sha256"]] == saved[mass]
+    print("LAB_HISTORY=" + json.dumps(history))
+    paired = payload(reopened, "PAIRED=")
     assert paired["run_ids"] == ids and paired["workers_drained"] == 4
     print("PAIRED=" + json.dumps(paired))
     print(next(line for line in output.splitlines() if line.startswith("PASS desktop switch:")))

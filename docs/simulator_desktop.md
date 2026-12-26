@@ -690,6 +690,14 @@ map, dynamic load transfer, motor/inverter/pack limits, or team-car calibration,
 and its results must not be treated as lap times. See
 [Four-wheel dynamics](four_wheel_dynamics.md) for the equations and checks.
 
+After closing and reopening the app, use **Four-wheel lab → Open saved A/B…**.
+Select **Latest** or **Browse…** in the lab's own folder, or paste the full
+run ID. Choose **Verify and plot**. Check the ID above the plots against your
+selection. A refused file leaves the last verified report and current setup
+intact. Use **Copy ID** to reuse the ID in the entry. The two plotted paths
+show position in metres. The yaw-rate comparison uses degrees per second,
+with the final difference computed as B minus A.
+
 The team course file is a 989 m fused GNSS/corrected-IMU recording registered
 to an earlier official centerline. It is not a surveyed ground-truth path or a
 confirmed 2026–27 competition layout. Its source stores centerline geometry,
