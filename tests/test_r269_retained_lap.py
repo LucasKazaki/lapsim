@@ -485,3 +485,61 @@ def test_windows_retained_names_across_python_versions(leaf, invalid):
 
     path = PureWindowsPath(r"C:\saved laps") / leaf
     assert desktop._invalid_retained_name(path) is invalid
+
+
+def test_windows_path_and_handle_keep_both_clocks(monkeypatch, tmp_path):
+    # CPython 3.15 exposes creation time as path ctime and Windows
+    # ChangeTime as handle ctime. Model these two views of one real file.
+    from types import SimpleNamespace
+
+    source = tmp_path / "input.json"
+    source.write_bytes(b"{}")
+    original = source.stat()
+    fields = dict(
+        st_mode=original.st_mode, st_dev=2**49 + 17, st_ino=2**111 + 25,
+        st_size=original.st_size, st_mtime_ns=original.st_mtime_ns,
+        st_birthtime_ns=100,
+    )
+    def entry():
+        return SimpleNamespace(**fields, st_ctime_ns=100)
+
+    def descriptor(_fd):
+        return SimpleNamespace(**fields, st_ctime_ns=200)
+
+    path = SimpleNamespace(lstat=entry, open=source.open)
+    system = SimpleNamespace(name="nt", fstat=descriptor)
+    monkeypatch.setattr(desktop, "os", system)
+    data, stamp = desktop._retained_bytes(path, 2)
+    assert data == b"{}" and desktop._retained_bytes(path, 2) == (data, stamp)
+    assert stamp[0] == desktop._lap_file_stamp(entry())
+    assert stamp[1] == desktop._lap_file_stamp(descriptor(None))
+    assert stamp[0] != stamp[1]
+    for field, changed in (
+        ("st_dev", 17), ("st_ino", 25), ("st_size", 1),
+        ("st_mtime_ns", original.st_mtime_ns + 1), ("st_birthtime_ns", 101),
+    ):
+        altered = descriptor(None)
+        setattr(altered, field, changed)
+        system.fstat = lambda _: altered
+        with pytest.raises(ValueError, match="while opening"):
+            desktop._retained_bytes(path, 2)
+
+    changed_handle = descriptor(None)
+    changed_handle.st_ctime_ns += 1
+    reads = iter((descriptor(None), changed_handle))
+    system.fstat = lambda _: next(reads)
+    with pytest.raises(ValueError, match="while reading"):
+        desktop._retained_bytes(path, 2)
+    system.fstat = lambda _: changed_handle
+    assert desktop._retained_bytes(path, 2) != (data, stamp)
+    system.fstat = descriptor
+    second = entry()
+    second.st_ctime_ns += 1
+    reads = iter((entry(), second))
+    path.lstat = lambda: next(reads)
+    with pytest.raises(ValueError, match="while reading"):
+        desktop._retained_bytes(path, 2)
+    path.lstat = entry
+    system.name = "posix"
+    with pytest.raises(ValueError, match="while opening"):
+        desktop._retained_bytes(path, 2)

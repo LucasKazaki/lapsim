@@ -343,6 +343,9 @@ def _run(directory: Path) -> None:
                 else:
                     child.kill()
                 raise
+        if child.returncode == 1 and "--replay-retained-lap" in args:
+            failure = json.loads(Path(args[-1]).read_bytes())
+            print("Replay refusal", failure.get("failure"), failure.get("error_type"), flush=True)
         assert child.returncode == 0, (child.returncode, out, err)
         if verify_job:
             verify_job()
@@ -367,6 +370,14 @@ def _run(directory: Path) -> None:
     path = Path(receipt["path"])
     assert path.resolve().is_relative_to(directory)
     before = path.read_bytes(), path.stat().st_mtime_ns
+    entry = path.lstat()
+    with path.open("rb") as stream:
+        handle = os.fstat(stream.fileno())
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_birthtime_ns")
+    differences = [
+        field for field in fields if getattr(entry, field, None) != getattr(handle, field, None)
+    ]
+    print("Path/handle differences", differences, flush=True)
     report_path = directory / "replay.json"
     run("-m", "lapsim.desktop", "--replay-retained-lap", str(path),
         receipt["run_id"], receipt["file_sha256"], str(report_path))
@@ -385,7 +396,7 @@ def _run(directory: Path) -> None:
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     assert list(path.parent.iterdir()) == [path]
     print("STOP_RESTART=" + json.dumps(dict(
-        stopped, replay_samples=392, passing_metrics=17, file_sha256=receipt["file_sha256"],
+        stopped, path_handle_differences=differences, replay_samples=392, passing_metrics=17, file_sha256=receipt["file_sha256"],
         record_bytes=len(before[0]), source_runtime_match=report["source_runtime_match"],
         child_exits=[0, 0, 0],
         drained="job" if verify_job else "process groups" if os.name == "posix" else None,
