@@ -141,14 +141,20 @@ the cursor to see the tires leave the patch.
 
 ## Keep a setup for later
 
-When you close a lab with edited settings, **Save draft** records the
-35 input fields in the per-user `LapSim/dynamics_drafts` folder. It preserves
+Choose **Save draft** below **Compare A and B** to save a copy and keep
+editing. The same choice appears when you close a lab with unsaved edits.
+Each save records the 35 inputs in a new file under the per-user
+`LapSim/dynamics_drafts` folder. It preserves
 the exact text, including incomplete values, and both checkboxes. No
 trajectory is computed. Drafts are separate from `dynamics_runs`.
 **Discard** drops only the unsaved changes. **Cancel** keeps the lab open.
 
-Choose **Drafts… → Resume in new lab** to open the selected snapshot in
-a separate window. Saving again creates a new snapshot. The filename and
+Open **Drafts…** and select a snapshot to preview its settings. The preview
+quotes text exactly as entered, escapes special characters, and shows
+checkboxes as On or Off. **Cancel** leaves the current lab alone.
+**Resume in new lab** rechecks the selected file and opens the previewed
+settings in a separate window. A damaged or changed file cannot silently
+replace the previewed settings. The filename and
 content checksum help detect damaged files. A copied source ID is a lineage
 label, not authentication. Use **Open saved A/B…** to verify a result.
 A draft write or readback error keeps the form open. Check the draft folder

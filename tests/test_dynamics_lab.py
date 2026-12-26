@@ -319,6 +319,39 @@ def test_lab_compact_replay_and_configuration(
                         lab.native_note, lab.component_study_button, lab.control_study_button):
             fits(control)
 
+        assert lab.save_draft_button is not None
+        fits(lab.save_draft_button)
+        lab.save_draft_button.invoke()
+        root.update()
+        fits(lab.draft_notice_label)
+        assert lab.draft_notice.get().startswith("Saved ") and lab._comparison is None
+        assert lab.settings is None and not directory.exists()
+        lab.open_draft = lambda _snapshot: pytest.fail("Preview must not create a lab")
+        lab.drafts_button.invoke()
+        root.update()
+        dialog = lab.draft_dialog
+        assert dialog is not None
+        dialog.geometry("520x390+12+8")
+        root.update()
+        assert lab.resume_button.cget("state") == "disabled"
+        lab.draft_list.selection_set(0)
+        lab.draft_list.event_generate("<<ListboxSelect>>")
+        root.update()
+        for button in (lab.resume_button, lab.cancel_draft_button):
+            fits(button)
+        fits(lab.draft_list, natural=False)
+        fits(lab.draft_preview, natural=False)
+        assert lab.resume_button.cget("state") == "normal"
+        assert lab.draft_preview.cget("state") == "disabled"
+        assert len(lab.draft_preview.get("1.0", "end-1c").splitlines()) == 35
+        lab.draft_preview.yview_moveto(1)
+        root.update()
+        assert lab.draft_preview.yview()[1] == 1
+        lab.cancel_draft_button.invoke()
+        root.update()
+        assert not dialog.winfo_exists() and not errors
+        lab.open_draft = None
+
         def finish_worker():
             job = lab._comparison
             assert job is not None and job.worker is not None

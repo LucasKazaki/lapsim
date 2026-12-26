@@ -386,3 +386,64 @@ def test_draft_stage_cleanup_distinguishes_readable_from_unusable_save(edits, mo
     assert set(store.list_drafts()) == {saved, second}
     for draft in (saved, second):
         assert store.load_draft(draft, edits) == (edits, None)
+
+
+def test_preview_matches_form_order_units_and_wheel_columns():
+    import json
+    from lapsim.ui.lab_draft import preview_rows
+
+    # The stored object sorts its keys. It must still read like the form,
+    # including neighboring A and B requests for each physical wheel.
+    keys = [
+        "maneuver.initial_speed_mps", "maneuver.steering_angle_deg",
+        "maneuver.duration_s", "maneuver.output_step_s",
+        *(f"torque.{side}.{i}" for i in range(4) for side in "AB"),
+        "equal_total", "environment.wind_world_x_mps", "environment.wind_world_y_mps",
+        "environment.air_density_kgpm3", "environment.drag_area_m2",
+        "environment.base_friction_multiplier", "patch_enabled",
+        "environment.x_min_m", "environment.x_max_m", "environment.y_min_m",
+        "environment.y_max_m", "environment.patch_friction_multiplier",
+        *(f"config.{key}" for key in SYNTHETIC_CONFIG),
+    ]
+    fields: dict[str, str | bool] = {key: key for key in sorted(keys)}
+    fields.update(equal_total=True, patch_enabled=False)
+    rows = preview_rows(fields)
+    assert len(rows) == len(fields) == 35
+    assert [name for name, _ in rows] == [
+        "Starting speed (m/s)", "Front steer (deg)", "Duration (s)", "Output step (s)",
+        "A FL torque (N·m)", "B FL torque (N·m)", "A FR torque (N·m)", "B FR torque (N·m)",
+        "A RL torque (N·m)", "B RL torque (N·m)", "A RR torque (N·m)", "B RR torque (N·m)",
+        "Require equal total torque", "Wind world X (m/s)", "Wind world Y (m/s)",
+        "Air density (kg/m³)", "Drag area CdA (m²)", "Base grip scale (×)",
+        "Enable low-grip rectangle", "Patch X min (m)", "Patch X max (m)",
+        "Patch Y min (m)", "Patch Y max (m)", "Patch grip scale (×)", "Mass (kg)",
+        "Yaw inertia (kg·m²)", "CG to front axle (m)", "CG to rear axle (m)",
+        "Front track (m)", "Rear track (m)", "Wheel radius (m)", "Wheel inertia (kg·m²)",
+        "Tire μ (unitless)", "Longitudinal stiffness (N/slip)", "Cornering stiffness (N/rad)",
+    ]
+    for key, (_, value) in zip(keys, rows, strict=True):
+        if key in ("equal_total", "patch_enabled"):
+            assert value == ("On" if fields[key] else "Off")
+        else:
+            assert json.loads(value) == key
+
+
+def test_preview_keeps_unfinished_edits_unambiguous_and_restorable(edits):
+    import json
+    from lapsim.ui.lab_draft import load_draft, preview_rows, save_draft
+
+    tricky = 'Off\t"\\\r\n\u202e\u2028\x7f'
+    edits.update({"torque.B.3": tricky, "maneuver.output_step_s": "  "})
+    path = save_draft(edits, "a" * 64)
+    raw = path.read_bytes()
+    restored, _ = load_draft(path, edits)
+    rows = preview_rows(restored)
+    assert rows == [
+        ("Duration (s)", '"1e-"'), ("Output step (s)", '"  "'),
+        ("A FL torque (N·m)", '"-0.0"'), ("B RR torque (N·m)", json.dumps(tricky)),
+        ("Require equal total torque", "On"), ("Enable low-grip rectangle", "Off"),
+        ("Patch X min (m)", '""'), ("Mass (kg)", '" 310.000 "'),
+    ]
+    assert all(value.isprintable() for _, value in rows)
+    assert restored == edits and path.read_bytes() == raw
+    assert load_draft(path, edits) == (edits, "a" * 64)

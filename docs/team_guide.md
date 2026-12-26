@@ -20,9 +20,9 @@ to return before trying again.
 Use **New comparison** to try different settings in a separate window.
 Change just the mass, for example, and choose **Compare A and B** there.
 The original file and edits in the first window stay intact.
-To pause your work after editing, close the lab and choose **Save draft**.
-Return through **Four-wheel lab → Drafts… → Resume in new lab**. This
-restores the inputs. Choose **Compare A and B** to calculate a result.
+Use **Save draft** to keep a copy while editing. In **Four-wheel lab →
+Drafts…**, select a snapshot to preview its 35 inputs and choose **Resume
+in new lab** or **Cancel**. Use **Compare A and B** to calculate a result.
 The lab needs 984 × 666 pixels inside the window frame. The saved comparison
 needs 920 × 640. See [wheel forces and grip](simulator_desktop.md#four-wheel-lab)
 for the controls and units.
