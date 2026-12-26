@@ -862,8 +862,10 @@ Double-click launch_lapsim.cmd to open the simulator and for later launches.
 
 To compare two torque allocations on one synthetic car, open Four-wheel
 lab and choose Compare A and B. When the save finishes, restart the app.
-In Four-wheel lab, choose Open saved A/B…, select Latest or Browse… and
-choose Verify and plot. Check the run ID, both paths and final yaw rates.
+In Four-wheel lab, choose Open saved A/B… and select Latest. For another
+file, choose Recent…, select a row and press Use ID. For older files,
+use Browse…. Choose Verify and plot to check the ID and replay both
+paths. A failed verification leaves the previous plots in place.
 Open Wheel forces and drag the time slider or press Next or Previous.
 Switch to Grip map to see the wheel positions for A and B at that time.
 Use Next change or Previous change to jump to a recorded grip change.

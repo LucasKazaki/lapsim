@@ -691,8 +691,11 @@ and its results must not be treated as lap times. See
 [Four-wheel dynamics](four_wheel_dynamics.md) for the equations and checks.
 
 After closing and reopening the app, use **Four-wheel lab → Open saved A/B…**.
-Select **Latest** or **Browse…** in the lab's own folder, or paste the full
-run ID. Choose **Verify and plot**. Check the ID above the plots against your
+Select **Latest** for the newest file. To choose another, open **Recent…**
+and double-check the full ID before pressing **Use ID**. This list shows
+up to 50 local files in modification order. It works without the clipboard
+or the system file dialog. For older files, use **Browse…** in the lab's
+own folder or paste the full run ID. Choose **Verify and plot**. Check the ID above the plots against your
 selection. A refused file leaves the last verified report and current setup
 intact. Use **Copy ID** to reuse the ID in the entry. The two plotted paths
 show position in metres. The yaw-rate comparison uses degrees per second,

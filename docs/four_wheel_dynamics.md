@@ -133,8 +133,12 @@ the cursor to see the tires leave the patch.
 
 Run **Compare A and B** and let the lab finish saving. Reopen **Four-wheel lab**
 after a restart, choose **Open saved A/B…** and select **Latest** by file
-modification time. To revisit another experiment, choose **Browse…** for a
-JSON record inside the local dynamics folder or enter its 64-character run ID.
+modification time. For an earlier comparison, choose **Recent…**. Pick a
+file from the 50 most recently modified local saves and press **Use ID**.
+The list shows filenames and dates. A file can appear even if it is
+damaged. Selection fills in the ID and leaves the plots in place.
+**Cancel** keeps your existing entry. For older files, use **Browse…** in
+the local dynamics folder or enter the full 64-character run ID.
 Select **Verify and plot**. The lab checks the content ID and recomputes both
 trajectories from their saved controls. No new save is made. A failure keeps
 the last verified plots under their original ID and leaves your edits alone.

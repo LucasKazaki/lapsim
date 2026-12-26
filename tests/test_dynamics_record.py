@@ -702,3 +702,35 @@ def test_grip_jump_rejects_mixed_identity_or_ambiguous_clock(local_lab):
                 replace(second, run_id="other"), replace(second, index=2)):
         with pytest.raises(ValueError):
             GripChanges((start, bad, terminal))
+
+
+def test_recent_picker_uses_metadata_order_and_fifty_newest_names(tmp_path):
+    import os
+    from lapsim.ui.lab_history import _recent_runs
+
+    assert _recent_runs(tmp_path) == []
+    names = [f"{i:064x}" for i in range(57)]
+    # Same stamp for the last 56 names. The oldest ID was modified last.
+    for i, name in enumerate(names):
+        path = tmp_path / f"{name}.json"
+        path.write_bytes(b"not verified until selection")
+        os.utime(path, (1700000000, 1700000100 if i == 0 else 1700000000))
+    ranked = _recent_runs(tmp_path)
+    assert [rid for _, rid in ranked] == [names[0], *names[:7:-1]]
+    assert ranked[0][0] > ranked[1][0] == ranked[-1][0]
+
+
+def test_recent_picker_excludes_ineligible_names_and_aliases(local_lab):
+    from lapsim.ui.lab_history import _recent_runs
+
+    verify, _, path = local_lab
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    path.with_name("temp.json").write_bytes(b"")
+    path.with_name("a" * 64 + ".txt").write_text("ignored")
+    path.with_name("b" * 64 + ".json").mkdir()
+    extra = path.with_name("c" * 64 + ".json")
+    extra.write_bytes(b"")
+    path.with_name("d" * 64 + ".json").hardlink_to(extra)
+    assert _recent_runs(path.parent) == [(original[1], path.stem)]
+    assert verify(path.stem)[1]["run_id"] == path.stem
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original

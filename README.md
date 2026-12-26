@@ -293,7 +293,8 @@ slip and force displays. It exposes world-frame wind, air density, drag area,
 base grip, and an optional fixed low-grip rectangle for paired sensitivity
 studies. After restarting, choose **Four-wheel lab → Open saved A/B… → Latest**
 and **Verify and plot** to replay both paths and compare their final yaw
-rates. Open **Wheel forces** and move the slider to inspect signed tire
+rates. To reopen a different local comparison, pick it in **Recent…**,
+press **Use ID**, then **Verify and plot**. Open **Wheel forces** and move the slider to inspect signed tire
 forces and grip at each recorded interval start. Switch to **Grip map**
 to see which tires are inside the patch at that same instant. Use
 **Next change** or **Previous change** to jump to the samples where
