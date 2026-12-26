@@ -174,6 +174,28 @@ course map stays fixed rather than moving with the car. In the map,
 left-drag pans, the mouse wheel zooms around the cursor, and **Fit course**
 restores the full view.
 
+### Inspect a Centerline lap one cell at a time
+
+1. Choose **Synthetic loop · AI demo** under Course, keep **Centerline (default)**
+   and set **Cell size (max)** to **5 m**. This course keeps its 392 finer cells.
+2. Click **Step lap** in **Calculate**. Once speed limits are ready, Driver view
+   holds at **1/392**. Read the elapsed simulation time, distance and speed at
+   the cell exit. The force and battery readings describe the cell just solved.
+3. Click **Next cell** to calculate one more cell. The car marker and readings
+   stay on the accepted cell while you inspect it. Cells can take different
+   amounts of simulated time. Waiting at a cell adds no time to the lap.
+4. Choose **Resume lap** to finish without further pauses. Reaching the last
+   cell also finishes the lap and starts the ordinary save automatically.
+   To abandon a paused run, choose **Stop lap** and wait for **Nothing saved**
+   before starting again. No partial lap is written.
+
+Closing the window while paused offers to finish and save before closing.
+Decline to stay on the current cell. During a stepped lap the solver follows
+the selected centerline with the settings it started with. This is a single-car
+calculation. Completed-lap Play/Pause only moves through saved samples.
+
+### Read calculation progress
+
 The fixed **Calculate** strip remains visible when the input panel scrolls.
 Its labeled monochrome **Calculation progress** bar animates during path
 planning, explicitly labeled AI speed-seam probes and final-lap transitions,
@@ -193,7 +215,8 @@ tabs. Analysis remains the startup view. When a lap starts, Driver view first
 fits a static, labeled source-course map with its start marked while path and
 speed-limit preparation runs. AI dry seam-speed passes also return to this
 static preview after the preceding trial finishes; a pause of more than half
-a second between accepted cells does the same. The last accepted numeric
+a second between accepted cells does the same during continuous calculation.
+An explicit Step lap pause keeps the accepted frame in view. The last accepted numeric
 values remain visible. No vehicle pose or motion
 is implied during those periods. As the physics solver accepts cells, Driver
 view switches to the active trial's exact solver-grid path and shows its latest

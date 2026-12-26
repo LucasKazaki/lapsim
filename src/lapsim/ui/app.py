@@ -12,7 +12,7 @@ import threading
 import time
 import tkinter as tk
 from dataclasses import asdict, dataclass, field, replace
-from threading import Lock, current_thread
+from threading import Condition, Lock, current_thread
 from tkinter import filedialog, messagebox, simpledialog
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -421,7 +421,56 @@ class _LapJob:
     accepted: LapProgressSnapshot | None = None
     stop_requested: bool = False
     saving: bool = False
-    _decision: Any = field(default_factory=Lock, repr=False)
+    stepping: bool = False
+    paused: bool = field(default=False, init=False)
+    preview_failed: bool = field(default=False, init=False)
+    _decision: Condition = field(default_factory=Condition, repr=False)
+
+    def _release(self) -> None:
+        """Called with the decision lock. No advance credit survives this boundary."""
+        self.paused = False
+        self._decision.notify_all()
+
+    def wait_at_cell(self, snapshot: LapProgressSnapshot, publish: Callable[[], None]) -> None:
+        """The solver thread owns this snapshot until Tk releases it."""
+        with self._decision:
+            self.accepted = snapshot
+            self.paused = self.stepping and not self.stop_requested and not self.closing
+        # Publish after arming the wait. A wakeup during publication must stick.
+        try:
+            publish()
+            with self._decision:
+                self._decision.wait_for(lambda: not self.paused)
+        finally:
+            with self._decision:
+                self.paused = False
+
+    def advance(self, *, resume: bool = False) -> bool:
+        with self._decision:
+            if (
+                not self.paused or self.prompting or self.closing or self.stop_requested
+                or self.saving or self.terminal is not None
+            ):
+                return False
+            if resume:
+                self.stepping = False
+            self._release()
+            return True
+
+    def finish_and_close(self) -> None:
+        with self._decision:
+            self.closing = True
+            self.stepping = False
+            self._release()
+
+    def abort_steps(self) -> bool:
+        """A lost Tk owner cannot authorize another cell, even inside a prompt."""
+        with self._decision:
+            if not self.stepping or self.saving or self.terminal is not None:
+                return False
+            self.stop_requested = True
+            self._release()
+            return True
 
     def request_stop(self) -> bool:
         """Tk can request cancellation until the worker commits to saving."""
@@ -432,6 +481,7 @@ class _LapJob:
             ):
                 return False
             self.stop_requested = True
+            self._release()
             return True
 
     def check_stop(self, *, before_save: bool = False) -> None:
@@ -447,6 +497,9 @@ class LapSimDesktop:
     """Build the Tk desktop application around the shared physics APIs."""
 
     _lap_job: _LapJob | None = None
+    step_lap_button: tk.Button | None = None
+    resume_lap_button: tk.Button | None = None
+    _displayed_step: LapProgressSnapshot | None = None
     stop_lap_button: tk.Button | None = None
     # Direct readers use the bare queue. Once a window retires a managed lap,
     # an idle queue entry can never stand in for another launch.
@@ -784,16 +837,21 @@ class LapSimDesktop:
         # until the answer belongs to this same job.
         job.prompting = True
         try:
+            self._sync_step_controls()
             finish = messagebox.askyesno(
                 "Close LapSim?",
                 "Finish this run and save the results before closing?\n\n"
-                "Choose No to keep LapSim open and continue the run.",
+                + ("Choose No to stay in step mode." if job.stepping else
+                   "Choose No to keep LapSim open and continue the run."),
                 default="no", parent=self.root,
             )
         finally:
             job.prompting = False
+            if not self._closed:
+                self._sync_step_controls()
         if finish and self._lap_job is job and not self._closed:
-            job.closing = True
+            job.finish_and_close()
+            self._sync_step_controls()
             if self.stop_lap_button is not None:
                 self.stop_lap_button.configure(state="disabled")
             self.status_text.set("LapSim will close when this run finishes saving.")
@@ -802,6 +860,8 @@ class LapSimDesktop:
         if event.widget is not self.root or self._closed:
             return
         self._closed = True
+        if self._lap_job is not None:
+            self._lap_job.abort_steps()
         self._driver_playing = False
         self._driver_after_id = None
         self._pending_input_invalidation = False
@@ -1154,23 +1214,31 @@ class LapSimDesktop:
             font=FONT,
         )
         self.saved_runs_button.grid(row=1, column=1, sticky="ew", pady=(0, 3))
+        self.step_lap_button = tk.Button(
+            parent, text="Step lap", command=self._step_lap, bd=1, font=FONT,
+        )
+        self.step_lap_button.grid(row=2, column=0, sticky="ew", padx=(0, 4), pady=(0, 3))
+        self.resume_lap_button = tk.Button(
+            parent, text="Resume lap", command=self._resume_lap, state="disabled", bd=1, font=FONT,
+        )
+        self.resume_lap_button.grid(row=2, column=1, sticky="ew", pady=(0, 3))
         tk.Label(parent, text="Calculation progress", anchor="w", font=FONT_BOLD).grid(
-            row=2, column=0, sticky="ew", pady=(2, 0),
+            row=3, column=0, sticky="ew", pady=(2, 0),
         )
         self.stop_lap_button = tk.Button(
             parent, text="Stop lap", command=self._stop_lap, state="disabled",
             relief="raised", bd=1, font=FONT,
         )
-        self.stop_lap_button.grid(row=2, column=1, sticky="ew", pady=(2, 0))
+        self.stop_lap_button.grid(row=3, column=1, sticky="ew", pady=(2, 0))
         tk.Label(
             parent, textvariable=self.calculation_progress_text,
             anchor="w", justify="left", wraplength=350,
-        ).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(3, 2))
+        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(3, 2))
         self.calculation_progress_bar = tk.Canvas(
             parent, height=15, bd=1, relief="solid", highlightthickness=0,
         )
         self.calculation_progress_bar.grid(
-            row=4, column=0, columnspan=2, sticky="ew",
+            row=5, column=0, columnspan=2, sticky="ew",
         )
         self.calculation_progress_bar.bind(
             "<Configure>", lambda _event: self._draw_calculation_progress(),
@@ -1182,15 +1250,15 @@ class LapSimDesktop:
             anchor="w",
             justify="left",
             wraplength=350,
-        ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.verify_lap_button = tk.Button(
             parent, text="Verify saved lap…", font=FONT, command=self._verify_saved_lap,
         )
-        self.verify_lap_button.grid(row=6, column=0, sticky="ew", padx=(0, 4), pady=(5, 0))
+        self.verify_lap_button.grid(row=7, column=0, sticky="ew", padx=(0, 4), pady=(5, 0))
         self.open_comparison_button = tk.Button(
             parent, text="Open comparison…", font=FONT, command=self._open_comparison,
         )
-        self.open_comparison_button.grid(row=6, column=1, sticky="ew", pady=(5, 0))
+        self.open_comparison_button.grid(row=7, column=1, sticky="ew", pady=(5, 0))
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_columnconfigure(1, weight=1)
 
@@ -2728,12 +2796,17 @@ class LapSimDesktop:
             self._driver_after_id = self._schedule_after(50, self._driver_tick)
 
     def _reset_driver_playback(self) -> None:
+        if self._lap_job is not None and self._lap_job.stepping:
+            return  # The live frame belongs to the solver, not playback.
         self._pause_driver_playback()
         self._driver_playback_time_s = 0.0
         self._render_driver_frame()
 
     def _on_driver_scrub(self, value: str) -> None:
-        if self._driver_updating_scale or self.driver_playback is None:
+        if (
+            self._driver_updating_scale or self.driver_playback is None
+            or (self._lap_job is not None and self._lap_job.stepping)
+        ):
             return
         self._pause_driver_playback()
         self._driver_playback_time_s = (
@@ -3254,6 +3327,7 @@ class LapSimDesktop:
     def _watch_run_inputs(self) -> None:
         """Retire displayed runs after a user changes their defining inputs."""
 
+        self.driving_mode_var.trace_add("write", lambda *_: self._sync_step_controls())
         variables = (
             *self.inputs.values(), self.profile_var, self.driving_mode_var,
             self.ai_half_width_var, self.ai_vehicle_width_var, self.ai_margin_var,
@@ -3392,6 +3466,7 @@ class LapSimDesktop:
         return self.driving_mode_var.get() == "AI racing line (experimental)"
 
     def _on_driving_mode_change(self) -> None:
+        self._sync_step_controls()
         state = "normal" if self._ai_mode_selected() and not self.run_in_progress else "disabled"
         for entry in self.ai_entries:
             entry.configure(state=state)
@@ -3459,6 +3534,7 @@ class LapSimDesktop:
 
     def _set_busy(self, busy: bool) -> None:
         self.run_in_progress = busy
+        self._displayed_step = None
         state = "disabled" if busy else "normal"
         self.run_button.configure(state=state)
         if self.stop_lap_button is not None:
@@ -3657,7 +3733,9 @@ class LapSimDesktop:
             )
         except ValueError:
             # A malformed progress snapshot must never interrupt the physics
-            # worker or turn an incomplete lap into a displayed solution.
+            # worker in continuous mode. A step cannot await an unseen frame.
+            if self._lap_job is not None and self._lap_job.stepping:
+                raise
             return
         self.driver_playback = playback
         self._driver_preview_track = None
@@ -3683,6 +3761,14 @@ class LapSimDesktop:
                 fraction=fraction,
             )
         self._render_driver_frame()
+        job = self._lap_job
+        if job is not None and job.paused and job.accepted is snapshot:
+            self._displayed_step = snapshot
+            self.status_text.set(
+                f"Paused at cell {cell_number}/{cell_count} · Next cell, Resume lap or Stop lap."
+            )
+            self._sync_step_controls()
+            return  # An intentional pause is not a stalled calculation.
         phase_complete = snapshot.cell_index + 1 == snapshot.cell_count
         # A completed AI trial may start a dry seam-speed pass.  A longer
         # interval without accepted cells may also mean slow or failed model
@@ -3701,6 +3787,7 @@ class LapSimDesktop:
         if (
             not self.run_in_progress or not self._driver_live_mode
             or update_serial != self._driver_live_update_serial
+            or (self._lap_job is not None and self._lap_job.paused)
         ):
             return
         self._driver_preview_track = self.track
@@ -4060,9 +4147,10 @@ class LapSimDesktop:
 
     def _start_lap_worker(
         self, kind: str, *, target: Callable[..., None], args: tuple[Any, ...],
+        stepping: bool = False,
     ) -> None:
         """Give one launch either to its worker or to startup error recovery."""
-        job = self._lap_job = _LapJob(kind)
+        job = self._lap_job = _LapJob(kind, stepping=stepping and kind == "single")
 
         def startup_failure(error: Exception) -> None:
             job.terminal = (kind, None, error)
@@ -4097,8 +4185,46 @@ class LapSimDesktop:
             if claim() is not None:
                 startup_failure(error)
 
-    def _start_run(self) -> None:
+    def _sync_step_controls(self) -> None:
+        if self.step_lap_button is None or self.resume_lap_button is None:
+            return
+        job = self._lap_job
+        idle = not self.run_in_progress and job is None and not self._ai_mode_selected()
+        ready = (
+            job is not None and job.paused and not job.prompting and not job.closing
+            and self._displayed_step is not None and self._displayed_step is job.accepted
+        )
+        self.step_lap_button.configure(
+            text="Next cell" if job is not None and job.stepping else "Step lap",
+            state="normal" if idle or ready else "disabled",
+        )
+        self.resume_lap_button.configure(state="normal" if ready else "disabled")
+
+    def _step_lap(self) -> None:
+        if self._lap_job is None:
+            self._start_run(stepping=True)
+        else:
+            self._advance_lap(resume=False)
+
+    def _resume_lap(self) -> None:
+        self._advance_lap(resume=True)
+
+    def _advance_lap(self, *, resume: bool) -> None:
+        job = self._lap_job
+        if (
+            self._launch_or_close_blocked() or job is None or not job.stepping
+            or self._displayed_step is None or self._displayed_step is not job.accepted
+            or not job.advance(resume=resume)
+        ):
+            return
+        self._displayed_step = None
+        self._sync_step_controls()
+        self.status_text.set("Resuming lap…" if resume else "Calculating next cell…")
+
+    def _start_run(self, *, stepping: bool = False) -> None:
         if self._launch_or_close_blocked() or self.run_in_progress:
+            return
+        if stepping and self._ai_mode_selected():
             return
         try:
             setup, step_m, torque_fraction = self._read_run_inputs()
@@ -4138,7 +4264,10 @@ class LapSimDesktop:
                  + ((ai_assumptions,) if ai_assumptions else ())
                  + (road_grip_multiplier,)
                  + ((ai_road,) if ai_assumptions else ()),
+            **({"stepping": True} if stepping else {}),
         )
+        if stepping:
+            self._sync_step_controls()
         if ai_assumptions is None and self.stop_lap_button is not None:
             self.stop_lap_button.configure(state="normal")
 
@@ -4149,6 +4278,8 @@ class LapSimDesktop:
         if self.stop_lap_button is not None:
             self.stop_lap_button.configure(state="disabled")
         if job.request_stop():
+            self._displayed_step = None
+            self._sync_step_controls()
             self._driver_live_update_serial += 1
             self._set_calculation_progress("stopped", "Stop requested · waiting for worker")
             self.status_text.set("Stopping at the next model boundary…")
@@ -4220,6 +4351,12 @@ class LapSimDesktop:
 
             def on_progress(snapshot: Any) -> None:
                 nonlocal last_progress_post_s
+                if job is not None and job.stepping and snapshot.cell_index + 1 < snapshot.cell_count:
+                    job.wait_at_cell(snapshot, lambda: self._queue_live_progress(
+                        profile_name, "Centerline model", solver_track, snapshot,
+                    ))
+                    job.check_stop()
+                    return
                 now = time.perf_counter()
                 if (
                     now - last_progress_post_s >= 0.1
@@ -4911,7 +5048,12 @@ class LapSimDesktop:
             self._handling_result = False
 
     def _process_result(self) -> None:
-        self._poll_live_progress()
+        try:
+            self._poll_live_progress()
+        except Exception:
+            if self._lap_job is None or not self._lap_job.abort_steps():
+                raise
+            self._lap_job.preview_failed = True
         self._poll_pose_progress()
         job = self._lap_job
         if job is not None and (
@@ -5264,7 +5406,11 @@ class LapSimDesktop:
             )
             self._set_calculation_progress("stopped", f"Lap stopped {where}")
             self.driver_run_label.set("Lap stopped · no playback")
-            self.status_text.set("Lap stopped. Nothing saved. Run one lap to start again.")
+            self.status_text.set(
+                "Could not display the next cell. Lap stopped. Nothing saved."
+                if job.preview_failed else
+                "Lap stopped. Nothing saved. Run one lap to start again."
+            )
             self._schedule_after(100, self._poll_result)
             return
         if stale_inputs:
@@ -5326,7 +5472,7 @@ class LapSimDesktop:
                     profile_name, result, path_track=solver_track,
                 )
                 self.status_text.set(
-                    f"{profile_name} completed in {elapsed_s:.1f} s · "
+                    f"{profile_name} completed in {elapsed_s:.1f} s wall time · "
                     f"requested Cell size (max) {step_m:g} m · assumed grip "
                     f"{road_grip_multiplier * 100:g}% · saved run {run_id[:12]}"
                 )

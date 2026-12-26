@@ -331,6 +331,12 @@ freezes its own coherent synthetic grid. A request finer than the 0.5 m
 source analytically subdivides it; a coarser request retains the finer
 source. The preview labels the requested maximum and effective cell count,
 and rejects requests beyond its 5,000-cell UI cap.
+To inspect a lap as the solver calculates it, choose **Centerline (default)**
+and **Step lap**. Driver view holds the first completed cell. Use **Next cell**
+to inspect the next speed, force and power readings, **Resume lap** to finish
+and save, or **Stop lap** to end the run without a partial save. The ordinary
+Run button still calculates the whole lap in one go.
+
 The fixed **Calculate** strip labels its **Calculation progress** bar and
 animates it during planning. During speed preparation it shows the measured
 fraction of local corner-limit cells, then names the current cyclic braking

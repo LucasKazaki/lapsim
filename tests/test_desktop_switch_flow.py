@@ -117,6 +117,150 @@ def _stop_active_lap(root, app, runs, errors):
     }))
 
 
+def _step_laps(root, app, runs, errors, ordinary, record):
+    """Stop a held lap, then start again and resume against an unpaced reference."""
+    import tkinter as tk
+    from lapsim.ui.app import _LapStopped
+
+    step, resume, stop = app.step_lap_button, app.resume_lap_button, app.stop_lap_button
+    trace = record["telemetry"]
+    track = record["settings"]["track"]
+    assert track["cell_count"] == trace["sample_count"] == 392
+    assert not list(runs.iterdir())
+    root.update()
+
+    def visible(widget):
+        assert widget.winfo_viewable() and widget.winfo_width() > 1 and widget.winfo_height() > 1
+
+    hud = []
+    for key in ("time", "distance", "speed"):
+        label, = (w for w in _descendants(root) if isinstance(w, tk.Label)
+                  and str(w.cget("textvariable")) == str(app.driver_values[key]))
+        hud.append(label)
+
+    def until(ready):
+        limit = time.monotonic() + 15
+
+        def poll():
+            assert time.monotonic() < limit, app.status_text.get()
+            if errors or ready():
+                root.quit()
+            else:
+                root.after(15, poll)
+
+        root.after(0, poll)
+        root.mainloop()
+        assert not errors and ready(), errors
+
+    def idle():
+        for button, name, state in (
+            (step, "Step lap", "normal"), (resume, "Resume lap", "disabled"),
+            (stop, "Stop lap", "disabled"),
+        ):
+            visible(button)
+            assert button.cget("text") == name and button.cget("state") == state
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert app.run_button.cget("state") == "normal"
+
+    def read_cell(job, sample, number):
+        assert app._lap_job is job and app.run_in_progress and job.worker.is_alive()
+        assert job.stepping and job.paused and job.accepted is sample
+        assert job.terminal is None and not job.saving and not job.stop_requested
+        assert app._displayed_save_receipt is None and not list(runs.iterdir())
+        for button in (step, resume, stop):
+            visible(button)
+            assert button.cget("state") == "normal"
+        assert step.cget("text") == "Next cell" and app.run_button.cget("state") == "disabled"
+        assert f"Paused at cell {number}/392" in app.status_text.get()
+        assert f"accepted cell {number}/392" in app.driver_run_label.get()
+        assert f"{number}/392 cells" in app.calculation_progress_text.get()
+        assert app._calculation_progress_fraction == number / 392
+        assert app._driver_live_mode and app._driver_stream_active and app._driver_preview_track is None
+        visible(app.driver_canvas)
+        assert sample.lap_index == 0 and sample.cell_count == 392 and sample.cell_index == number - 1
+        assert app._driver_playback_time_s == sample.elapsed_time_s == trace["sample_time_s"][number-1]
+        assert sample.total_distance_m == trace["sample_distance_m"][number-1]
+        assert sample.lap_station_m == track["geometry"]["distance_m"][number]
+        assert sample.speed_mps == trace["channels"]["vehicle.speed_mps"]["values"][number-1]
+        for label in hud:
+            visible(label)
+        values = [str(label.cget("text")) for label in hud]
+        assert values == [
+            f"{sample.elapsed_time_s:.2f} elapsed",
+            f"{sample.lap_station_m:.1f} / {track['length_m']:.1f}",
+            f"{sample.speed_mps * 3.6:.1f}",
+        ]
+        return dict(cell=number, time_s=sample.elapsed_time_s, station_m=sample.lap_station_m,
+                    speed_mps=sample.speed_mps, hud=values)
+
+    def advance(count):
+        idle()
+        step.invoke()
+        job = app._lap_job
+        assert job is not None and job.kind == "single" and job.worker is not None
+        cells = []
+        for number in range(1, count + 1):
+            if number > 1:
+                step.invoke()
+            until(lambda: job.paused and step.cget("state") == "normal")
+            sample = job.accepted
+            cells.append(read_cell(job, sample, number))
+            # Re-read real controls on three independent Tk callbacks. At the
+            # last hold also cross the normal 500 ms stalled-preview callback.
+            readings = []
+
+            def held():
+                readings.append(read_cell(job, sample, number))
+
+            for delay in (10, 55, 650 if number == count else 125):
+                root.after(delay, held)
+            until(lambda: len(readings) == 3)
+            assert readings == [cells[-1]] * 3
+        return job, cells
+
+    cancelled, first = advance(3)
+    boundary = cancelled.accepted
+    stop.invoke()
+    assert cancelled.stop_requested and stop.cget("state") == "disabled"
+    until(lambda: not app.run_in_progress)
+    idle()
+    assert not cancelled.worker.is_alive() and cancelled.worker.ident is not None
+    assert cancelled.accepted is boundary and not cancelled.saving
+    assert cancelled.terminal[:2] == ("single", None) and isinstance(cancelled.terminal[2], _LapStopped)
+    assert "Nothing saved" in app.status_text.get() and app._calculation_progress_mode == "stopped"
+    assert app._last_result is app.driver_playback is app._displayed_save_receipt is None
+    assert not app._displayed_run_records and app.progress_queue.empty() and not list(runs.iterdir())
+
+    restarted, second = advance(5)
+    assert restarted is not cancelled and restarted.worker is not cancelled.worker
+    assert first == second[:3] and cancelled.accepted is boundary
+    resume.invoke()
+    assert not restarted.stepping and step.cget("state") == resume.cget("state") == "disabled"
+    until(lambda: not app.run_in_progress)
+    idle()
+    assert restarted.worker.ident is not None and not restarted.worker.is_alive()
+    assert restarted.terminal[2] is None and restarted.saving and not restarted.stop_requested
+    assert restarted.accepted.cell_index == 391 and app._last_result.completed
+    assert app.driver_playback is not None and app._calculation_progress_mode == "complete"
+    receipt = app._displayed_save_receipt
+    assert receipt is not ordinary and receipt is restarted.terminal[1][-1]
+    assert receipt.path == ordinary.path and receipt.run_id == ordinary.run_id
+    assert receipt.file_sha256 == ordinary.file_sha256 and receipt.byte_count == ordinary.byte_count
+    assert app._displayed_run_records == (("Lap result", receipt.run_id),)
+    assert list(runs.iterdir()) == [receipt.path]
+    result = record["result"]
+    assert restarted.accepted.elapsed_time_s == result["accepted_time_s"]
+    assert restarted.accepted.speed_mps == result["accepted_speed_mps"]
+    assert app._last_result.pack_energy_kwh == result["pack_energy_kwh"]
+    return receipt, dict(
+        stop=first, resume=second, total_cells=392, held_checks=3, stopped_files=0,
+        post_ack_advance=0, workers_exited=2, run_id=receipt.run_id,
+        file_sha256=receipt.file_sha256, ordinary_sha256=ordinary.file_sha256,
+        finish_time_s=result["lap_times_s"][0], finish_speed_mps=result["ending_speed_mps"],
+        energy_kwh=result["pack_energy_kwh"],
+    )
+
+
 def _lab_pair(root, app, errors):
     """Exercise the independent synthetic lab after changing the lap profile."""
     import tkinter as tk
@@ -1522,6 +1666,17 @@ def _exercise(root, *, stop_first=False) -> None:
     assert settings["conditions"]["road_grip_multiplier"] == 1.0
     assert "path_planning" not in settings
 
+    # Keep the ordinary Run's exact bytes outside the disposable runs folder.
+    # A matching ID alone cannot prove that Resume created a new save.
+    control = Path.cwd() / "ordinary-lap"
+    control.mkdir()
+    reference = path.rename(control / path.name)
+    assert reference.read_bytes() == saved and not path.exists()
+    receipt, steps = _step_laps(root, app, runs, errors, receipt, record)
+    assert receipt is not None
+    assert path.read_bytes() == saved == reference.read_bytes()
+    assert sha256(saved).hexdigest() == receipt.file_sha256 and not path.samefile(reference)
+
     # A changed profile retires the open evidence and playback, never the file.
     app.saved_runs_button.invoke()
     root.update_idletasks()
@@ -1541,6 +1696,8 @@ def _exercise(root, *, stop_first=False) -> None:
     assert not errors, errors
     assert app._closed and not app._owned_after_ids
     assert list(runs.iterdir()) == [path] and path.read_bytes() == saved
+    assert reference.read_bytes() == saved
+    print("LAP_STEPS=" + json.dumps(dict(steps, closed=True)))
     print("RECEIPT=" + json.dumps({
         "path": str(receipt.path), "run_id": receipt.run_id,
         "file_sha256": receipt.file_sha256, "byte_count": receipt.byte_count,
@@ -1814,6 +1971,15 @@ def _run(directory: Path) -> None:
     report, differences = verify_lap(receipt, directory / "replay.json")
     path = Path(receipt["path"])
     assert list(path.parent.iterdir()) == [path]
+    steps = payload(output, "LAP_STEPS=")
+    reference = directory / "ordinary-lap" / path.name
+    assert not path.samefile(reference) and path.read_bytes() == reference.read_bytes()
+    assert steps["run_id"] == report["run_id"]
+    assert steps["ordinary_sha256"] == steps["file_sha256"] == report["file_sha256"]
+    print("LAP_STEPS=" + json.dumps(dict(
+        steps, replay_samples=report["replay"]["replayed_sample_count"],
+        passing_metrics=len(report["replay"]["metrics"]),
+    ), separators=(",", ":")))
     print("STOP_RESTART=" + json.dumps(dict(
         stopped, path_handle_differences=differences, replay_samples=392, passing_metrics=17, file_sha256=receipt["file_sha256"],
         record_bytes=report["record_bytes"], source_runtime_match=report["source_runtime_match"],
