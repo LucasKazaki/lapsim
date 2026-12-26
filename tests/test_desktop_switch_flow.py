@@ -2238,8 +2238,14 @@ def _switch_pair(root, app, stock, loaded, saved):
         "tire_radius_m": "0.333", "tire_mu": "0.943", "drag_area_m2": "0.613", "top_speed_kph": "183.25",
     }
     assert set(draft) == set(CAR_INPUT_KEYS)
-    for key, value in {**draft, "solver_step_m": "1", "torque_request_percent": "80",
-                       "road_grip_percent": "100"}.items():
+    # Cell size stays in the fixed Calculation settings panel below the
+    # scrollable Garage. Check all its actual parents and the panel boundary.
+    step = app.entry_by_key["solver_step_m"]
+    cell = _fitted(step, "cell size", natural=False)
+    viewport = _fitted(app.settings_canvas, "settings viewport", natural=False)
+    assert cell[1] >= viewport[3], (cell, viewport)
+    _edit(step, "1")
+    for key, value in {**draft, "torque_request_percent": "80", "road_grip_percent": "100"}.items():
         entry = app.entry_by_key[key]
         _show_setting(app, {}, key, entry)
         _edit(entry, value)
