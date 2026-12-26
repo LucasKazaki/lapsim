@@ -244,3 +244,21 @@ def test_bar_finishes_on_result_and_dark_mode_and_close_cancel_animation() -> No
         root.destroy()
     assert app._closed
     assert app._calculation_progress_after_id is None
+
+
+def test_progress_before_layout_uses_requested_pixels_for_tk_distances() -> None:
+    root, app = _desktop()
+    try:
+        # A canvas can report a screen distance such as "3c" before layout.
+        bar = tk.Canvas(root, width="3c", height="5m", bd=1, highlightthickness=0)
+        app.calculation_progress_bar = bar
+        app._calculation_progress_mode = "complete"
+        app._calculation_progress_fraction = 1.0
+        assert bar.winfo_width() == bar.winfo_height() == 1
+        app._draw_calculation_progress()
+        (fill,) = bar.find_all()
+        assert bar.coords(fill) == [
+            1, 1, bar.winfo_reqwidth() - 1, bar.winfo_reqheight() - 1,
+        ]
+    finally:
+        root.destroy()
