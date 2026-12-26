@@ -97,7 +97,16 @@ switches without saving, while **Cancel** or Escape keeps even unfinished
 input text. Choosing the same car leaves the edits alone. For a failed save
 or changed destination, check the message in the dialog before continuing.
 Switching clears stale plots. The separate A/B menus still use stored profiles.
-Use **Save current** before quitting to keep vehicle edits.
+To keep editing after saving, choose **Save current**. When you close
+LapSim with unsaved Garage inputs, **Save copy** keeps all seven under a
+new name. **Discard** lets you exit without saving them. **Cancel** keeps
+the desktop open, including unfinished text. After stopping a lap, wait for
+the worker to exit and close again to see these choices.
+
+If you also have unsaved Four-wheel inputs, LapSim asks about the Garage
+first, then each edited lab. Cancelling any prompt leaves all the edits in
+place and writes no new profiles or drafts. A completed lap that you asked
+LapSim to finish saving is already on disk.
 
 If the desktop reports **Saved profiles unavailable**, the built-in profiles
 still work. Save and Delete are disabled to protect the file. Close LapSim,
@@ -772,8 +781,10 @@ If you close a lab or exit LapSim with unsaved inputs, choose **Save draft**
 to keep editing later, **Discard** to leave those edits behind, or **Cancel**
 to stay open. Close waits for any active comparison to finish first. If you
 cancelled a comparison, your edits still need a decision. When several labs
-are open, cancelling the exit keeps them all open. Drafts already saved
-during that exit remain on disk.
+are open, cancelling the exit keeps them all open. Once you confirm all
+choices, LapSim saves requested drafts before the Garage copy. If a later
+write fails, the windows stay open and earlier completed saves remain on
+disk. Retry without editing a saved draft to avoid making another copy.
 
 To continue, open **Four-wheel lab → Drafts…**. Select a snapshot by its
 UTC time, newest first. Scroll through the 35 inputs before you decide.

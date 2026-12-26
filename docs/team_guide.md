@@ -138,8 +138,10 @@ numbers in historical validation documents describe their stated configurations.
 
 To keep Garage edits while switching **Car profile**, choose **Save copy**
 and give the setup a unique name. **Discard** loads the requested profile
-without saving. **Cancel** keeps the current inputs. Use **Save current**
-before quitting. The A/B selectors compare stored cars.
+without saving. **Cancel** keeps the current inputs. When you exit,
+LapSim asks about Garage edits before Four-wheel drafts. Cancel either
+prompt to keep both open without saving. After **Stop**, wait for the lap
+to stop and close again. The A/B selectors compare stored cars.
 
 The Prius is a simplified power-equivalent front-drive benchmark, not a hybrid
 transaxle model. The repository baseline and optional TREV scenarios have their

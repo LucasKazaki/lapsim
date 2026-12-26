@@ -785,35 +785,58 @@ class DynamicsLab:
             if not self._closed and dialog.winfo_exists():
                 dialog.destroy()
 
-    def _resolve_edits(self) -> bool:
-        """Approve one exact form snapshot. Discard does not change the baseline."""
-        from .lab_draft import save_draft
-
-        if self._draft_baseline is None:
-            return True
+    def _plan_close_edits(self) -> tuple[dict[str, str | bool], str] | None:
+        """Collect consent for these exact inputs without saving during another prompt."""
         if self._draft_prompting:
-            return False
+            return None
+        if self._draft_baseline is None:
+            return {}, "keep"
         self._draft_prompting = True
         try:
             fields = self._draft_fields()
-            if fields != self._draft_baseline and fields != self._approved_draft:
-                decision = self._ask_draft()
-                if decision not in ("save", "discard") or self._closed:
-                    return False
-                if fields != self._draft_fields():
-                    return False
-                if decision == "save":
-                    save_draft(fields, self.source_run_id)
-                    self._draft_baseline = fields
+            if fields == self._draft_baseline or fields == self._approved_draft:
+                return fields, "keep"
+            decision = self._ask_draft()
+            if (decision not in ("save", "discard") or self._closed
+                    or fields != self._draft_fields()):
+                return None
+            return fields, decision
+        except (OSError, ValueError, tk.TclError) as error:
+            self._draft_error(error)
+            return None
+        finally:
+            self._draft_prompting = False
+
+    def _draft_error(self, error: Exception) -> None:
+        if not self._closed:
+            messagebox.showerror("Lab stayed open", f"Your edits are still open. {error}",
+                                 parent=self.window)
+
+    def _commit_close_edits(self, fields: dict[str, str | bool], decision: str) -> bool:
+        from .lab_draft import save_draft
+
+        if self._closed or self._draft_prompting:
+            return False
+        if self._draft_baseline is None:
+            return True
+        self._draft_prompting = True
+        try:
+            if fields != self._draft_fields():
+                return False
+            if decision == "save":
+                save_draft(fields, self.source_run_id)
+                self._draft_baseline = fields
             self._approved_draft = fields
             return True
         except (OSError, ValueError, tk.TclError) as error:
-            if not self._closed:
-                messagebox.showerror("Lab stayed open", f"Your edits are still open. {error}",
-                                     parent=self.window)
+            self._draft_error(error)
             return False
         finally:
             self._draft_prompting = False
+
+    def _resolve_edits(self) -> bool:
+        plan = self._plan_close_edits()
+        return plan is not None and self._commit_close_edits(*plan)
 
     def _save_draft_now(self) -> None:
         """Save the form without retiring the lab or accepting it as a calculation."""
