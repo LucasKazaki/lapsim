@@ -114,6 +114,39 @@ mistakes. Its external-power term includes wind-aware aerodynamic work once.
 A small equation residual alone does not validate the tire law. Paired A/B
 comparisons should use the same environment and initial state.
 
+## Check a saved pair
+
+The four-wheel lab starts with its own synthetic vehicle and road. Switching
+the lap profile or course does not apply that car or track to this lab.
+**Compare A and B** saves the inputs used at the start of the calculation.
+If you change them, **Inputs changed** marks the plots as belonging to the
+saved comparison. Revert the inputs or compare again to clear the notice.
+A failed edit leaves the old pair available for inspection.
+
+For example, set duration to 0.2 s, mass to 320 kg and wind X to `-5` m/s.
+Enable the low-grip rectangle, set X from `-1` to 1 m and Y from `-1` to 0 m,
+and keep the 0.6 multiplier. At time zero both cars have 17 m/s air speed.
+The right tires start on the patch. Inspect the four grip labels, then move
+the cursor to see the tires leave the patch.
+
+To check a trusted comparison in another Python process, use the same
+installation and select its JSON file from the per-user dynamics directory.
+The reader repeats the integration and rejects a disagreement.
+
+```python
+from lapsim.experiments.dynamics_record import (
+    DynamicsComparisonRecord, default_dynamics_run_directory,
+)
+
+folder = default_dynamics_run_directory()
+print(folder)
+record = DynamicsComparisonRecord.load(folder / "REPLACE_WITH_FULL_RUN_ID.json")
+print(record.run_id)
+```
+
+**Open native record** is for inspecting suspension records. The standard
+desktop has no live Chrono provider.
+
 ## Scope before use with a team car
 
 Replace the synthetic mass, inertia, geometry, tire stiffness, friction,

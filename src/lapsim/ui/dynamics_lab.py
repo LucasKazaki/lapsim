@@ -232,8 +232,11 @@ class DynamicsLab:
         self.runs: tuple[PlanarRun, PlanarRun] | None = None
         self.figure: Figure | None = None
         self.canvas: FigureCanvasTkAgg | None = None
+        self.view_note = tk.StringVar(master=self.window)
         self._study_host = study_host
         self._build_window()
+        self._watch_inputs()
+        self.view_notice.bind("<Destroy>", self._unwatch_inputs, add="+")
         self._apply_theme()
         self._closed = False
         self._poll_id = self.window.after(100, self._poll_result)
@@ -274,7 +277,14 @@ class DynamicsLab:
             font=FONT, padx=8, pady=4,
         )
         self.native_record_button.pack(side="left")
-        tk.Label(saved_actions, text="Saved suspension telemetry · passive inspection", font=FONT).pack(side="left", padx=10)
+        self.native_note = tk.Label(
+            saved_actions, font=FONT,
+            text=("View saved records only · Chrono unavailable here"
+                  if self._study_host is None else "Saved suspension telemetry · passive inspection"),
+        )
+        self.native_note.pack(side="left", padx=10)
+        self.view_notice = tk.Label(saved_actions, textvariable=self.view_note, font=FONT_BOLD)
+        self.view_notice.pack(side="right")
 
         if self._study_host is not None:
             from .full_study_client import FullStudyClient
@@ -380,6 +390,35 @@ class DynamicsLab:
             textvariable=self.status,
             anchor="w", padx=10, pady=5, font=("Segoe UI", 9),
         ).pack(fill="x")
+
+    def _watch_inputs(self) -> None:
+        # Successful presentation and recovery also update status. Compare
+        # the effective values to the displayed settings, even after a late edit.
+        variables = (
+            *self.config_vars.values(), *self.maneuver_vars.values(),
+            *self.environment_vars.values(), *self.torque_vars["A"],
+            *self.torque_vars["B"], self.equal_total, self.patch_enabled, self.status,
+        )
+        self._view_traces = [
+            (variable, variable.trace_add("write", self._refresh_view_note))
+            for variable in variables
+        ]
+
+    def _unwatch_inputs(self, _event=None) -> None:
+        for variable, token in self._view_traces:
+            variable.trace_remove("write", token)
+        self._view_traces.clear()
+
+    def _refresh_view_note(self, *_args: str) -> None:
+        if self.settings is None:
+            self.view_note.set("")
+            return
+        try:
+            changed = self._read_settings() != self.settings
+        except (ValueError, OverflowError):
+            # Partially typed values cannot describe the saved result.
+            changed = True
+        self.view_note.set("Inputs changed · plots show the saved comparison" if changed else "")
 
     def _open_control_study(self):
         from .control_lab import ControlLab

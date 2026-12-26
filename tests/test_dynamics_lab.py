@@ -97,3 +97,64 @@ def test_lab_worker_saves_exact_ab_conditions(monkeypatch, tmp_path) -> None:
     assert payload["runs"]["A"]["states"][-1]["yaw_rate_rad_s"] == pytest.approx(
         runs[0].states[-1].yaw_rate_rad_s,
     )
+
+
+def test_display_tracks_effective_inputs_across_edits_and_reverts():
+    """Use real Tcl traces, including intermediate edits that aren't numbers."""
+    import tkinter as tk
+    from lapsim.ui.dynamics_lab import DynamicsLab, SYNTHETIC_CONFIG
+
+    interp = tk.Tcl()
+
+    def field(value):
+        return tk.StringVar(interp, value=str(value))
+
+    lab = object.__new__(DynamicsLab)
+    lab.settings = None
+    lab.config_vars = {k: field(v) for k, v in SYNTHETIC_CONFIG.items()}
+    lab.maneuver_vars = dict(
+        initial_speed_mps=field(12), steering_angle_deg=field(1),
+        duration_s=field(0.2), output_step_s=field(0.01),
+    )
+    lab.torque_vars = {
+        label: tuple(field(t) for t in row)
+        for label, row in (("A", (0, 0, 120, 120)), ("B", (0, 0, 110, 130)))
+    }
+    lab.environment_vars = dict(
+        wind_world_x_mps=field(0), wind_world_y_mps=field(0), air_density_kgpm3=field(1.225),
+        drag_area_m2=field(0.8), base_friction_multiplier=field(1), x_min_m=field(-1),
+        x_max_m=field(1), y_min_m=field(-1), y_max_m=field(0), patch_friction_multiplier=field(0.6),
+    )
+    lab.equal_total = tk.BooleanVar(interp, value=True)
+    lab.patch_enabled = tk.BooleanVar(interp, value=False)
+    lab.status = field("Ready")
+    lab.view_note = field("")
+    lab._watch_inputs()
+    lab.settings = lab._read_settings()
+    lab.status.set("Saved A/B")
+    assert lab.view_note.get() == ""
+    lab.environment_vars["x_min_m"].set(-2)  # ignored while disabled
+    assert lab.view_note.get() == ""
+    for var, new in (
+        (lab.config_vars["mass_kg"], "320"),
+        (lab.maneuver_vars["duration_s"], "."),
+        (lab.environment_vars["wind_world_x_mps"], "-5"),
+        (lab.patch_enabled, True),
+        (lab.equal_total, False),
+        (lab.torque_vars["A"][0], "1"),
+        (lab.torque_vars["B"][3], "131"),
+    ):
+        original = var.get()
+        var.set(new)
+        assert "Inputs changed" in lab.view_note.get()
+        assert lab.status.get() == "Saved A/B"
+        var.set(original)
+        assert lab.view_note.get() == ""
+    lab.config_vars["mass_kg"].set("300.00")
+    assert lab.view_note.get() == ""
+    lab.config_vars["mass_kg"].set("320")
+    lab.settings = lab._read_settings()
+    lab.status.set("Saved new A/B")
+    assert lab.view_note.get() == ""
+    lab._unwatch_inputs()
+    assert not lab.config_vars["mass_kg"].trace_info()

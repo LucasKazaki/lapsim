@@ -130,6 +130,21 @@ def test_desktop_four_wheel_compare_saves_and_displays_pair(tmp_path, monkeypatc
         assert not errors, errors
 
         saved_bytes = saved.read_bytes()
+        # Rejected edits retain the previous rendered pair and its original ID.
+        rr = _widget(lab.window, tk.Entry, "textvariable", str(lab.torque_vars["B"][3]))
+        rr.delete(0, tk.END)
+        rr.insert(0, "131")
+        lab.run_button.invoke()
+        assert errors == [("Check dynamics inputs", "A and B must have equal total wheel torque")]
+        errors.clear()
+        assert lab._comparison is None and lab.settings is job.settings
+        assert lab.status.get().endswith(f"saved {record.run_id[:12]}")
+        assert lab.time_index.get() == 20 and lab.inspected_scenario.get() == "B"
+        assert "Inputs changed" in lab.view_note.get()
+        assert list(saved.parent.iterdir()) == [saved]
+        rr.delete(0, tk.END)
+        rr.insert(0, "130")
+        assert not lab.view_note.get()
         _window_close(lab.window)
         assert lab._closed and lab._poll_id is None
         assert not lab.window.winfo_exists() and root.winfo_exists()
