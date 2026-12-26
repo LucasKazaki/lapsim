@@ -290,6 +290,17 @@ def _garage(root, mode):
         assert app.run_button.cget("state") == "normal" and float(mass.get()) == stock.mass_kg
     elif mode == "--save-profile":
         assert not store.exists() and not warning.winfo_ismapped()
+        radius = app.entry_by_key["tire_radius_m"]
+        original_radius = radius.get()
+        _edit(radius, "0")
+        try:
+            app._read_run_inputs()
+        except ValueError as exc:
+            message = str(exc).lower()
+            assert all(part in message for part in ("radius", "m", "positive")), message
+        else:
+            raise AssertionError("Accepted a zero tire radius")
+        _edit(radius, original_radius)
         _edit(mass, str(loaded.mass_kg))
         _edit(app.entry_by_key["torque_request_percent"], "65")
 
@@ -427,9 +438,154 @@ def _compare_profiles(root, app, setups, saved_id, course):
     details, = (w for w in _descendants(app._evidence_window) if isinstance(w, tk.Text))
     text = details.get("1.0", "end")
     assert "Could not read" not in text and run_a in text and run_b in text
+    view = _open_pair(root, app, (run_a, run_b))
+    view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
+    assert not view.window.winfo_exists() and app._lap_job is None
+    assert app._displayed_run_records == (("Car A", run_a), ("Car B", run_b))
+    assert app._evidence_window.winfo_viewable()
     return dict(cars=records, displayed_kwh=shown, plotted_points=[392, 392],
                 canvas_px=[app.canvas_widget.winfo_width(), app.canvas_widget.winfo_height()],
                 driver_label=app.driver_run_label.get())
+
+
+def _open_pair(root, app, expected_ids):
+    for button in (app.verify_lap_button, app.open_comparison_button):
+        assert button.winfo_viewable() and button.cget("state") == "normal"
+        assert button.winfo_width() > 1 and button.winfo_height() > 1
+    app.open_comparison_button.invoke()
+    root.update()
+    view = app._comparison_view
+    assert view is not None
+    assert view.window.winfo_viewable() and view.verify_button.winfo_viewable()
+    assert tuple(entry.get() for entry in view.entries) == expected_ids
+    assert all(entry.winfo_viewable() for entry in view.entries)
+    assert view.report.winfo_viewable() and not view.report.get("1.0", "end-1c")
+    assert app._lap_job is None and not app.run_in_progress
+    return view
+
+
+def _reopen_comparison(root, run_a, run_b, baseline):
+    """A fresh desktop after the writer and both individual replay processes exited."""
+    import re
+
+    from lapsim.experiments import default_run_directory
+    from lapsim.ui.app import LapSimDesktop
+
+    directory = default_run_directory().resolve(strict=True)
+    assert directory.is_relative_to(Path.cwd().resolve(strict=True))
+    ids = (run_a, run_b, baseline)
+    assert len(set(ids)) == 3 and all(re.fullmatch("[0-9a-f]{64}", item) for item in ids)
+    paths = [directory / f"{item}.json" for item in ids]
+    assert set(directory.iterdir()) == set(paths)
+    assert all(not p.is_symlink() and p.is_file() for p in paths)
+    # Damage an exclusive disposable copy, never either saved record.
+    damaged = sha256(b"truncated comparison fixture").hexdigest()
+    with (directory / f"{damaged}.json").open("xb") as stream:
+        stream.write(paths[1].read_bytes()[:128])
+
+    def snapshots():
+        return {p.stem: (p.read_bytes(), p.stat().st_mtime_ns) for p in directory.iterdir()}
+
+    before = snapshots()
+    errors = []
+
+    def failed(*exc):
+        errors.append("".join(traceback.format_exception(*exc)))
+        root.quit()
+
+    root.report_callback_exception = failed
+    app = LapSimDesktop(root)
+    root.update()
+    view = _open_pair(root, app, ("", ""))
+    controls = (*view.entries, *view.browse_buttons, view.verify_button, view.copy_button)
+    workers = []
+
+    def verify(second, expected_error=None):
+        _edit(view.entries[1], second)
+        if expected_error:
+            assert "Previous" in view.report_title.get()
+        view.verify_button.invoke()
+        job = app._lap_job
+        assert job is not None and job.kind == "verify_comparison" and app.run_in_progress, errors
+        assert job.worker is not None
+        workers.append(job.worker)
+        assert all(w.cget("state") == "disabled" for w in controls)
+        view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
+        root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+        assert not app._closed and app.status_text.get() == "Replay in progress. Close again when it finishes."
+        assert view.window.winfo_exists() and app._lap_job is job
+
+        def observe():
+            if app.run_in_progress:
+                root.after(20, observe)
+            else:
+                root.quit()
+
+        root.after(20, observe)
+        root.mainloop()
+        assert not errors, errors
+        assert app._lap_job is None and job.worker.ident is not None and not job.worker.is_alive()
+        assert job.terminal is not None and app.result_queue.empty()
+        if expected_error:
+            assert isinstance(job.terminal[2], ValueError), job.terminal[2]
+            assert expected_error in view.status.get(), view.status.get()
+        else:
+            assert job.terminal[2] is None, job.terminal[2]
+        assert all(w.cget("state") == "normal" for w in controls)
+        assert view.report.cget("state") == "disabled"
+        assert app._last_result is None and app.driver_playback is None
+        assert not app._displayed_run_records and app._displayed_save_receipt is None
+        assert snapshots() == before
+        return view.report.get("1.0", "end-1c")
+
+    _edit(view.entries[0], run_a)
+    report = verify(run_b)
+    assert report.startswith("Comparison verified\n"), view.status.get()
+    assert report.count("Provenance: ") == 2 and report.count(" · limit ") == 17
+    assert "Original pairing is not authenticated" in report and "No physical telemetry" in report
+    assert "Previous" not in view.report_title.get()
+    assert report.index(run_a) < report.index(run_b)
+    a, b = (json.loads(before[item][0])["result"] for item in (run_a, run_b))
+    delta_s = b["lap_times_s"][0] - a["lap_times_s"][0]
+    delta_kwh = b["pack_energy_kwh"] - a["pack_energy_kwh"]
+    assert f"Shared start: {a['starting_speed_mps']:.6f} m/s" in report
+    assert f"B − A: {delta_s:+.6f} s · {delta_kwh:+.6f} kWh" in report
+    for letter, run_id, result in (("A", run_a, a), ("B", run_b, b)):
+        raw = before[run_id][0]
+        label = json.loads(raw)["settings"]["profile_label"]
+        assert f"{letter} · {label}" in report and f"Run ID: {run_id}" in report
+        assert f"File SHA-256: {sha256(raw).hexdigest()}" in report
+        assert f"Time: {result['lap_times_s'][0]:.6f} s" in report
+        assert f"Net energy: {result['pack_energy_kwh']:.6f} kWh" in report
+        assert f"Finish: {result['ending_speed_mps']:.6f} m/s" in report
+    assert report.count("392 samples · 17 metrics") == 2
+    for refused, expected in ((baseline, "Incompatible laps"), (damaged, "missing or damaged")):
+        assert verify(refused, expected) == report
+        assert "Previous" in view.report_title.get()
+        assert view.status.get().startswith("Verification failed"), view.status.get()
+    _edit(view.entries[1], run_b[:12])
+    view.verify_button.invoke()
+    assert app._lap_job is None and "Run B" in view.status.get()
+    assert "Previous" in view.report_title.get() and view.report.get("1.0", "end-1c") == report
+    # A retry in the same window must refresh the report, including its signs.
+    _edit(view.entries[0], run_b)
+    reversed_report = verify(run_a)
+    assert "Previous" not in view.report_title.get()
+    assert reversed_report.index(run_b) < reversed_report.index(run_a)
+    assert f"B − A: {-delta_s:+.6f} s · {-delta_kwh:+.6f} kWh" in reversed_report
+    view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
+    assert not view.window.winfo_exists()
+    assert _open_pair(root, app, ("", "")) is not view
+    root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    assert app._closed and not app._owned_after_ids and not errors, errors
+    assert len(set(workers)) == 4 and all(not worker.is_alive() for worker in workers)
+    assert snapshots() == before
+    print("PAIRED=" + json.dumps(dict(
+        run_ids=[run_a, run_b], report_sha256=sha256(report.encode("utf-8")).hexdigest(),
+        replayed_samples=[392, 392], metrics=[17, 17], incompatible_refused=True,
+        damaged_refused=True, previous_preserved=True, files_unchanged=True,
+        workers_drained=len(workers), reopened=True, reversed_retry=True,
+    )))
 
 
 def _exercise(root, *, stop_first=False) -> None:
@@ -739,6 +895,10 @@ def _run(directory: Path) -> None:
         car["metrics"] = len(replay["replay"]["metrics"])
         del car["path"]
     print("GARAGE=" + json.dumps(dict(comparison, damaged_preserved=True, profile_sha256=profile)))
+    ids = [car["run_id"] for car in comparison["cars"]]
+    paired = payload(run(script, "--paired", *ids, receipt["run_id"]), "PAIRED=")
+    assert paired["run_ids"] == ids and paired["workers_drained"] == 4
+    print("PAIRED=" + json.dumps(paired))
     print(next(line for line in output.splitlines() if line.startswith("PASS desktop switch:")))
 
 
@@ -775,6 +935,9 @@ if __name__ == "__main__":
         _garage(tk.Tk(), sys.argv[1])
     elif sys.argv[1:] == ["--read-pairs"]:
         _read_pairs()
+    elif len(sys.argv) == 5 and sys.argv[1] == "--paired":
+        import tkinter as tk
+        _reopen_comparison(tk.Tk(), *sys.argv[2:])
     elif len(sys.argv) == 1:
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp))

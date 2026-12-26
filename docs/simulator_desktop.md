@@ -82,7 +82,9 @@ evidence, locators, model use, and caveats without changing the active car.
 
 Prius profile inputs are editable: vehicle mass, power-equivalent limit,
 wheelbase, tire radius, constant tire friction coefficient, drag area (`CdA`),
-and speed limit. **Save current** creates another named local profile in
+and speed limit. Enter finite, positive numbers in the units shown. If
+a value is invalid, Run or Save identifies the field so you can correct it
+without retyping the other inputs. **Save current** creates another named local profile in
 `%LOCALAPPDATA%\LapSim\car_profiles.json`; the file is outside the repository.
 The repository and source-backed profiles are read-only so source values and
 inherited model defaults remain distinguishable from edited assumptions.
@@ -546,8 +548,7 @@ cell size to 1 m, driver request to 80% and uniform grip to 100%. Choose the
 built-in Prius for A and the saved copy for B. Click **Run comparison**,
 close the results table and return to **Analysis**. Choose **Battery power**
 and **Time** to compare both traces. In **Driver view**, select B to watch
-the saved setup. Net
-energy is displayed to five decimals in kWh so a sub-Wh difference is
+the saved setup. Net energy is displayed to five decimals in kWh so a sub-Wh difference is
 visible. This is display precision. Differences in finish speed affect the
 energy balance, and the example measures model sensitivity only.
 
@@ -568,6 +569,46 @@ cars after a comparison and follows the primary AI record's available trial
 links. The window reports a missing or invalid linked file instead of treating
 the link as a completed record. This viewer loads saved model records; it does
 not rerun the lap or establish vehicle validation.
+
+### Reopen a comparison
+
+1. After **Run comparison**, choose **Open comparison…** beside **Verify
+   saved lap…**. A new window starts with the two full IDs for the comparison
+   on screen. **Copy IDs** puts A and B on separate lines. Keep them with
+   your notes. **Saved run details** also lists the local filenames.
+2. After restarting, choose **Open comparison…** again. Paste the IDs in
+   order or use **Browse A…** and **Browse B…** to choose their JSON files
+   in the local runs folder. Use the full IDs, not the shortened table
+   labels. The reader uses the saved vehicle settings even if the Garage
+   has changed.
+3. Choose **Verify both**. Leave the window open while the desktop replays
+   each lap using its saved controls. Read the two lap times in seconds,
+   net energies in kWh and entry and exit speeds in m/s. The signed
+   differences use B minus A. Reversing the selections reverses the signs.
+
+Use two completed v2 Centerline comparison laps from different profiles
+with matching course, solver grid, driver request, road conditions and
+explicit shared starting speed. Current records have 17 metrics, including
+road grip. Early v2 comparisons saved before grip was recorded have 16.
+Choose two records from the same format. The reader only accepts the
+complete older format on both sides and displays the assumed grip of 1.0.
+A replay that disagrees with the current model fails even for a valid old
+file. The reader leaves both files unchanged.
+
+Single-lap runs with independent starts,
+AI trials and four-wheel lab records belong to their own replay tools.
+If a selection is missing, damaged or incompatible, the last good report
+stays on screen as **Previous verified comparison**. Correct the selection
+and retry. This operation leaves your current simulation and files intact.
+
+The report separates numerical agreement with the recorded model from
+source and runtime provenance. Check each lap's sample count, metric errors
+and tolerances before interpreting a difference. These are simulated
+results. The file hashes describe the files read during verification.
+Older lap files have no joint comparison ID, so successful replay alone
+cannot establish that A and B were produced together.
+
+### Check a single lap in Python
 
 For a **completed v2 one-lap** record, an engineer can check the saved cell
 commands against the current model without opening the GUI:

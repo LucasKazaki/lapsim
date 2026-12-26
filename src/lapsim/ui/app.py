@@ -14,7 +14,7 @@ import tkinter as tk
 from dataclasses import asdict, dataclass, field, replace
 from threading import Lock, current_thread
 from tkinter import filedialog, messagebox, simpledialog
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -59,9 +59,22 @@ from .simulation import (
 )
 
 
+if TYPE_CHECKING:
+    from .comparison_view import ComparisonView
+
+
 FONT = ("Segoe UI", 10)
 FONT_BOLD = ("Segoe UI", 10, "bold")
 FONT_TITLE = ("Segoe UI", 16, "bold")
+CAR_FIELDS = (
+    ("Mass", "mass_kg", "kg"),
+    ("Net system power", "peak_power_kw", "kW"),
+    ("Wheelbase", "wheelbase_m", "m"),
+    ("Tire radius", "tire_radius_m", "m"),
+    ("Tire friction μ", "tire_mu", "—"),
+    ("Drag area CdA", "drag_area_m2", "m²"),
+    ("Speed limit", "top_speed_kph", "km/h"),
+)
 AI_SELECTION_MARGIN_S = 0.05
 AI_ROAD_UNIFORM = "Uniform (default)"
 AI_ROAD_PATCH = "One rectangular low-grip patch (assumed)"
@@ -442,6 +455,8 @@ class LapSimDesktop:
     _opening_lab = False
     _receipt_dialog = False
     verify_lap_button: tk.Button | None = None
+    open_comparison_button: tk.Button | None = None
+    _comparison_view: ComparisonView | None = None
     _handling_result = False
     _root_close: str | None = None
     _lab_close_retry: tuple[Any, ...] = ()
@@ -673,6 +688,7 @@ class LapSimDesktop:
         job = self._lap_job
         return (
             self._closed or self._opening_lab or self._handling_result or self._receipt_dialog
+            or (self._comparison_view is not None and self._comparison_view.choosing)
             or self._root_close is not None
             or (job is not None and (job.prompting or job.closing))
         )
@@ -761,7 +777,7 @@ class LapSimDesktop:
         if job.stop_requested:
             self.status_text.set("Stopping lap. Close again when the worker exits.")
             return
-        if job.kind == "verify_receipt":
+        if job.kind in ("verify_receipt", "verify_comparison"):
             self.status_text.set("Replay in progress. Close again when it finishes.")
             return
         # A Tk question runs a nested event loop. Keep result handling pending
@@ -965,16 +981,7 @@ class LapSimDesktop:
             wraplength=350,
         ).grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 7))
 
-        rows = (
-            ("Mass", "mass_kg", "kg"),
-            ("Net system power", "peak_power_kw", "kW"),
-            ("Wheelbase", "wheelbase_m", "m"),
-            ("Tire radius", "tire_radius_m", "m"),
-            ("Tire friction μ", "tire_mu", "—"),
-            ("Drag area CdA", "drag_area_m2", "m²"),
-            ("Speed limit", "top_speed_kph", "km/h"),
-            ("Driver request", "torque_request_percent", "%"),
-        )
+        rows = (*CAR_FIELDS, ("Driver request", "torque_request_percent", "%"))
         self.input_entries.clear()
         for row, (label, key, unit) in enumerate(rows, start=2):
             tk.Label(box, text=label, anchor="w").grid(
@@ -1179,7 +1186,11 @@ class LapSimDesktop:
         self.verify_lap_button = tk.Button(
             parent, text="Verify saved lap…", font=FONT, command=self._verify_saved_lap,
         )
-        self.verify_lap_button.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        self.verify_lap_button.grid(row=6, column=0, sticky="ew", padx=(0, 4), pady=(5, 0))
+        self.open_comparison_button = tk.Button(
+            parent, text="Open comparison…", font=FONT, command=self._open_comparison,
+        )
+        self.open_comparison_button.grid(row=6, column=1, sticky="ew", pady=(5, 0))
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_columnconfigure(1, weight=1)
 
@@ -1267,6 +1278,51 @@ class LapSimDesktop:
             guidance.configure(text=(
                 "Receipt saved. Choose Verify saved lap… for completed laps, even after a restart."
             ))
+
+    def _open_comparison(self) -> None:
+        """Keep historical verification separate from the current lap and its inputs."""
+        if self._launch_or_close_blocked() or self.run_in_progress:
+            return
+        view = self._comparison_view
+        if view is None or not view.window.winfo_exists():
+            from .comparison_view import ComparisonView
+
+            rows = self._displayed_run_records
+            initial = None
+            if tuple(label for label, _ in rows) == ("Car A", "Car B"):
+                initial = (rows[0][1], rows[1][1])
+            self._receipt_dialog = True
+            try:
+                view = ComparisonView(self.root, self._start_comparison_check, initial)
+                self._comparison_view = view
+            finally:
+                self._receipt_dialog = False
+        view.present()
+
+    def _start_comparison_check(self, a: str, b: str) -> None:
+        view = self._comparison_view
+        if view is None or not view.window.winfo_exists() or self._launch_or_close_blocked():
+            return
+        if self.run_in_progress:
+            if self._lap_job is None or self._lap_job.kind != "verify_comparison":
+                view.finish(None, "Another task is running. Verify the pair after it finishes.")
+            return
+        view.busy(True)
+        self._set_busy(True)
+        self.status_text.set("Verifying both saved comparison laps…")
+        self._start_lap_worker(
+            "verify_comparison", target=self._calculate_comparison_check, args=(a, b),
+        )
+
+    def _calculate_comparison_check(self, a: str, b: str) -> None:
+        try:
+            from .comparison_replay import verify_comparison
+
+            report = verify_comparison(a, b)
+        except Exception as error:
+            self._post_lap_result(("verify_comparison", None, error))
+        else:
+            self._post_lap_result(("verify_comparison", report, None))
 
     def _verify_saved_lap(self) -> None:
         if self._launch_or_close_blocked() or self.run_in_progress:
@@ -3318,11 +3374,18 @@ class LapSimDesktop:
         profile_id = self.profile_display_to_id[self.profile_var.get()]
         if profile_id != "prius_2026_le" and profile_id not in self.saved_profiles:
             return None, solver_step_m, torque_fraction
-        try:
-            values = {key: float(self.inputs[key].get()) for key in CAR_INPUT_KEYS}
-            setup = VehicleSetup(**values, torque_request_fraction=torque_fraction)
-        except (ValueError, TypeError) as error:
-            raise ValueError("Enter valid finite car values in every editable field.") from error
+        values = {}
+        for label, key, unit in CAR_FIELDS:
+            field_name = label if unit == "—" else f"{label} ({unit})"
+            message = f"{field_name} must be a finite, positive number."
+            try:
+                value = float(self.inputs[key].get())
+            except (ValueError, TypeError, OverflowError) as error:
+                raise ValueError(message) from error
+            if not isfinite(value) or value <= 0.0:
+                raise ValueError(message)
+            values[key] = value
+        setup = VehicleSetup(**values, torque_request_fraction=torque_fraction)
         return setup, solver_step_m, torque_fraction
 
     def _ai_mode_selected(self) -> bool:
@@ -3402,6 +3465,8 @@ class LapSimDesktop:
             self.stop_lap_button.configure(state="disabled")
         if self.verify_lap_button is not None:
             self.verify_lap_button.configure(state=state)
+        if self.open_comparison_button is not None:
+            self.open_comparison_button.configure(state=state)
         if self.pose_preview_button is not None:
             self.pose_preview_button.configure(state=state)
         if self.pose_ai_preview_button is not None:
@@ -4889,6 +4954,25 @@ class LapSimDesktop:
     ) -> None:
         """Handle one queue result after the worker and ticket checks."""
         kind, payload, error = event
+        if kind == "verify_comparison":
+            try:
+                if job is not None and job.kind == kind:
+                    self._set_busy(False)
+                    view = self._comparison_view
+                    if view is not None and view.window.winfo_exists():
+                        view.busy(False)
+                        if error is None:
+                            view.finish(payload, None)
+                            self.status_text.set("Comparison verified. See Open comparison for results.")
+                        else:
+                            reason = str(error) if isinstance(error, ValueError) else (
+                                "Replay could not finish. Retry or check the local installation."
+                            )
+                            view.finish(None, reason)
+                            self.status_text.set("Comparison not verified. Check the selected runs.")
+            finally:
+                self._schedule_after(100, self._poll_result)
+            return
         if kind == "verify_receipt":
             if job is not None and job.kind == kind:
                 self._set_busy(False)

@@ -138,3 +138,177 @@ def test_close_during_replay_and_failure_preserve_results(receipt, monkeypatch):
     assert window._displayed_run_records is prior
     assert window._lap_job is None and not window.run_in_progress
     window._schedule_after.assert_called_once()
+
+
+@pytest.fixture(scope="module")
+def comparison_files(tmp_path_factory):
+    """Real desktop Compare production path, with no Tk or private courses."""
+    folder = tmp_path_factory.mktemp("pair")
+    window = object.__new__(app.LapSimDesktop)
+    course = "synthetic_rounded_rectangle_v1"
+    window.course_spec = next(spec for spec in app.COURSE_OPTIONS if spec.course_id == course)
+    window.track = app.load_course(course)
+    window.course_source_json = json.dumps(app.course_source_metadata(window.course_spec, window.track))
+    window.result_queue = Queue()
+    window.progress_queue = Queue(maxsize=1)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(app, "default_run_directory", lambda: folder)
+        window._calculate_comparison((
+            ("prius_2026_le", "Prius", app.VehicleSetup(torque_request_fraction=0.8)),
+            ("repository_baseline", "Baseline", None),
+        ), 1.0, 0.8)
+    kind, payload, error = window.result_queue.get_nowait()
+    assert kind == "comparison" and error is None, error
+    return tuple((folder / f"{rid}.json").read_bytes() for rid in payload[3])
+
+
+@pytest.fixture
+def comparison(tmp_path, monkeypatch, comparison_files):
+    from lapsim.ui import comparison_replay
+
+    monkeypatch.setattr(comparison_replay, "default_run_directory", lambda: tmp_path)
+    a, b = (json.loads(data)["run_id"] for data in comparison_files)
+    for rid, data in zip((a, b), comparison_files, strict=True):
+        (tmp_path / f"{rid}.json").write_bytes(data)
+    return comparison_replay.verify_comparison, a, b
+
+
+def test_verify_comparison_replays_both_and_detects_late_change(
+    comparison, comparison_files, tmp_path, monkeypatch,
+):
+    verify, a, b = comparison
+    original = desktop._retained_lap_report
+    reports = {}
+
+    def capture(path, run_id, *args, **kwargs):
+        reports[run_id] = original(path, run_id, *args, **kwargs)
+        return reports[run_id]
+
+    monkeypatch.setattr(desktop, "_retained_lap_report", capture)
+    text = verify(a, b)
+    assert list(reports) == [a, b]
+    assert text.startswith("Comparison verified\n")
+    assert "A · Prius" in text and "B · Baseline" in text
+    assert text.count("392 samples · 17 metrics") == 2
+    assert text.count("Provenance:") == 2
+    for metric in reports[a]["replay"]["metrics"]:
+        line = next(line for line in text.splitlines() if line.startswith(metric["name"] + ":"))
+        assert "A " in line and " · B " in line and f"limit {metric['tolerance']:g}" in line
+    ra, rb = (json.loads(data)["result"] for data in comparison_files)
+    assert f"Shared start: {ra['starting_speed_mps']:.6f} m/s" in text
+    assert (
+        f"B − A: {rb['driving_time_s'] - ra['driving_time_s']:+.6f} s · "
+        f"{rb['pack_energy_kwh'] - ra['pack_energy_kwh']:+.6f} kWh"
+    ) in text
+    for rid, data in zip((a, b), comparison_files, strict=True):
+        assert rid in text and sha256(data).hexdigest() in text
+        assert (tmp_path / f"{rid}.json").read_bytes() == data
+    assert len(list(tmp_path.iterdir())) == 2
+
+    def replace_during_b(path, run_id, *args, **kwargs):
+        if run_id == b:
+            (tmp_path / f"{a}.json").write_bytes(b"changed")
+        return reports[run_id]
+
+    monkeypatch.setattr(desktop, "_retained_lap_report", replace_during_b)
+    with pytest.raises(ValueError, match="changed"):
+        verify(a, b)
+    (tmp_path / f"{a}.json").write_bytes(comparison_files[0])
+    monkeypatch.setattr(desktop, "_retained_lap_report", lambda path, rid, *args, **kw: reports[rid])
+    reports[b]["replay"]["metrics"] = reports[b]["replay"]["metrics"][:-1]
+    with pytest.raises(ValueError, match="metrics"):
+        verify(a, b)
+
+
+def test_comparison_refuses_unsafe_or_damaged_identity(comparison, tmp_path, monkeypatch):
+    verify, a, b = comparison
+    replay = Mock()
+    monkeypatch.setattr(desktop, "_retained_lap_report", replay)
+    for invalid in (a, b.upper(), "../" + b, b[:-1], "0" * 64):
+        with pytest.raises(ValueError):
+            verify(a, invalid)
+    (tmp_path / f"{b}.json").write_bytes(b"broken")
+    with pytest.raises(ValueError, match="missing or damaged"):
+        verify(a, b)
+    replay.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("settings.path_planning", {"mode": "experimental_racing_line"}),
+    ("settings.endurance_config.starting_speed_mps", None),
+    ("settings.driver.torque_request_fraction", 0.7),
+    ("settings.conditions.road_grip_multiplier", 0.9),
+    ("settings.solver.requested_maximum_cell_length_m", 2.0),
+    ("settings.solver.path_constraint_settings.gravity_mps2", 9.5),
+    ("settings.endurance_config.maximum_brake_pressure_psi", 100),
+    ("settings.track.source_course.revision", "changed"),
+    ("configuration.selected_profile_id", "prius_2026_le"),
+    ("result.completed_laps", True),
+    ("torque_sample", 0.7),
+    ("opening_ceiling", 0.1),
+])
+def test_incompatible_pair_refused_before_replay(
+    comparison, comparison_files, tmp_path, monkeypatch, field, value,
+):
+    verify, a, _ = comparison
+    replay = Mock()
+    monkeypatch.setattr(desktop, "_retained_lap_report", replay)
+    payload = json.loads(comparison_files[1])
+    payload.pop("run_id")
+    channels = payload["telemetry"]["channels"]
+    if field == "torque_sample":
+        channels["endurance.torque_request_fraction"]["values"][50] = value
+    elif field == "opening_ceiling":
+        channels["endurance.path_speed_ceiling_mps"]["values"][-1] = value
+    else:
+        node = payload
+        *parents, key = field.split(".")
+        for parent in parents:
+            node = node[parent]
+        node[key] = value
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    bad = sha256(canonical.encode()).hexdigest()
+    (tmp_path / f"{bad}.json").write_text(json.dumps(payload | {"run_id": bad}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Incompatible laps"):
+        verify(a, bad)
+    replay.assert_not_called()
+
+
+def test_pre_grip_v2_requires_the_whole_legacy_schema_on_both_sides(
+    comparison, comparison_files, tmp_path,
+):
+    from lapsim.experiments.run_record import _sha256_json
+
+    verify, a, b = comparison
+
+    def legacy(data, keep=None):
+        payload = json.loads(data)
+        payload.pop("run_id")
+        config = payload["configuration"]
+        vehicle = config["effective_vehicle_config"]
+        base = config["base_profile_manifest"]["model_config"]
+        for marker, node, key in (
+            ("conditions", payload["settings"], "conditions"),
+            ("channel", payload["telemetry"]["channels"], "tire.road_grip_multiplier"),
+            ("profile", config, "profile_fields_differ_from_base"),
+            ("effective", vehicle["fields"]["tire"]["fields"], "road_grip_multiplier"),
+            ("base", base["fields"]["tire"]["fields"], "road_grip_multiplier"),
+        ):
+            if marker != keep:
+                del node[key]
+        config["effective_vehicle_config_sha256"] = _sha256_json(vehicle)
+        rid = _sha256_json(payload)
+        (tmp_path / f"{rid}.json").write_text(json.dumps(payload | {"run_id": rid}), encoding="utf-8")
+        return rid
+
+    old_a, old_b = map(legacy, comparison_files)
+    text = verify(old_a, old_b)
+    assert "Legacy v2" in text and "road grip not recorded" in text
+    assert text.count("392 samples · 16 metrics") == 2
+    assert text.count(" · limit ") == 16 and "tire.road_grip_multiplier" not in text
+    for pair in ((a, old_b), (old_a, b)):
+        with pytest.raises(ValueError, match="Incompatible laps"):
+            verify(*pair)
+    for marker in ("conditions", "channel", "profile", "effective", "base"):
+        with pytest.raises(ValueError, match="Incompatible laps"):
+            verify(old_a, legacy(comparison_files[1], keep=marker))
