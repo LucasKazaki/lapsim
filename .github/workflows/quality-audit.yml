@@ -187,6 +187,7 @@ jobs:
           python -m pip install -r requirements-build.lock
           python -m pip install --no-deps -e .
           python scripts/build_windows.py --skip-tests
+      - run: python quality/windows_launch.py
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -194,4 +195,5 @@ jobs:
           path: |
             dist/**/portable-self-test.json
             dist/**/checksums.json
+            dist/desktop-lifecycle.json
           if-no-files-found: error
