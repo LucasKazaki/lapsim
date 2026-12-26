@@ -89,6 +89,16 @@ without retyping the other inputs. **Save current** creates another named local 
 The repository and source-backed profiles are read-only so source values and
 inherited model defaults remain distinguishable from edited assumptions.
 
+If you change an editable car input and choose another **Car profile**,
+**Save copy** saves the seven values under a new name and switches to the
+car you requested. The original profile and saved runs stay intact. Torque
+request, road grip and grid spacing are separate run settings. **Discard**
+switches without saving, while **Cancel** or Escape keeps even unfinished
+input text. Choosing the same car leaves the edits alone. For a failed save
+or changed destination, check the message in the dialog before continuing.
+Switching clears stale plots. The separate A/B menus still use stored profiles.
+Use **Save current** before quitting to keep vehicle edits.
+
 If the desktop reports **Saved profiles unavailable**, the built-in profiles
 still work. Save and Delete are disabled to protect the file. Close LapSim,
 back up the file at the displayed location and restore a known good copy.

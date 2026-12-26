@@ -1496,6 +1496,8 @@ def _cancel_history(root, lab, view, errors, run_id, side):
     """Cancel on a rendered interior step and require acknowledgement on that same run and side."""
     import re
 
+    from lapsim.ui.dynamics_lab import _HistoryJob
+
     controls = (view.entry, view.verify_button, view.latest_button, view.recent_button,
                 view.browse_button, view.copy_button, lab.run_button)
     assert lab._comparison is None and view.entry.get() == run_id
@@ -1503,50 +1505,64 @@ def _cancel_history(root, lab, view, errors, run_id, side):
     assert view.draft_button.cget("state") == "disabled"
     _fitted(view.verify_button, (side, "Verify"))
     until = time.monotonic() + 40
-    view.verify_button.invoke()
-    job = lab._comparison
-    assert job is not None and job.run_id == run_id and job.worker is not None
-    assert all(widget.cget("state") == "disabled" for widget in controls)
-    while lab._comparison is job and not errors and time.monotonic() < until:
-        root.update()
-        text = view.status_label.cget("text")
-        match = re.fullmatch(rf"Verifying {side} · ([1-9][0-9]*)/800 steps", text)
-        if match and int(match[1]) < 800:
-            observed = int(match[1])
-            break
-        time.sleep(0.01)
-    else:
-        raise AssertionError((side, "no interior progress rendered", view.status.get(), job.progress, errors))
 
-    assert not errors and lab._comparison is job and view.status.get() == text
-    assert view.cancel_button.cget("text") == "Cancel" and view.cancel_button.cget("state") == "normal"
-    client = _lab_window(view.window, (side, "verification"))["client"]
-    button = _fitted(view.cancel_button, (side, "Cancel"))
-    status = _fitted(view.status_label, (side, "progress"))
-    assert button[2] <= status[0], (button, status)
-    assert job.worker.is_alive() and not job.cancel_requested
-    progress = job.progress
-    assert progress is not None and progress[0] == side and progress[2] == 800, (text, progress)
-    assert observed <= progress[1] < 800
-    view.cancel_button.invoke()
-    assert job.cancel_requested and view.cancel_button.cget("state") == "disabled"
-    assert view.status_label.cget("text") == view.status.get() == "Cancelling verification…"
-    assert all(widget.cget("state") == "disabled" for widget in controls)
+    def next_event():
+        # Keep the same absolute timeout even if the application's poller stalls.
+        wake = root.after(max(0, int(1000 * (until - time.monotonic()))), lambda: None)
+        try:
+            root.tk.dooneevent(0)
+        finally:
+            root.after_cancel(wake)
+
+    # Step 201 is integrated, but its callback has not yet published it or
+    # taken the lock. Let Tk display 200 and issue the real Cancel first.
+    with _hold_checkpoint(lab, _HistoryJob._checkpoint.__code__, (side, 201, 800)) as reached:
+        view.verify_button.invoke()
+        job = lab._comparison
+        assert job is not None and job.run_id == run_id and job.worker is not None
+        assert all(widget.cget("state") == "disabled" for widget in controls)
+        while lab._comparison is job and not errors and time.monotonic() < until:
+            root.update()
+            text = view.status_label.cget("text")
+            match = re.fullmatch(rf"Verifying {side} · ([1-9][0-9]*)/800 steps", text)
+            if reached.is_set() and match and int(match[1]) == 200:
+                observed = int(match[1])
+                break
+            next_event()
+        else:
+            raise AssertionError((side, "no interior progress rendered", view.status.get(), job.progress, errors))
+
+        assert not errors and lab._comparison is job and view.status.get() == text
+        assert view.cancel_button.cget("text") == "Cancel" and view.cancel_button.cget("state") == "normal"
+        client = _lab_window(view.window, (side, "verification"))["client"]
+        button = _fitted(view.cancel_button, (side, "Cancel"))
+        status = _fitted(view.status_label, (side, "progress"))
+        assert button[2] <= status[0], (button, status)
+        assert job.worker.is_alive() and not job.cancel_requested
+        progress = job.progress
+        assert progress is not None and progress[0] == side and progress[2] == 800, (text, progress)
+        assert observed <= progress[1] < 800
+        assert progress[1] == observed == 200
+        view.cancel_button.invoke()
+        assert job.cancel_requested and view.cancel_button.cget("state") == "disabled"
+        assert view.status_label.cget("text") == view.status.get() == "Cancelling verification…"
+        assert all(widget.cget("state") == "disabled" for widget in controls)
     while lab._comparison is job and not errors and time.monotonic() < until:
-        root.update()
-        time.sleep(0.01)
+        next_event()
     root.update()
     assert not errors and lab._comparison is None and not job.worker.is_alive(), errors
     assert job.cancelled and job.result is job.error is job.start_error is None
     stopped = job.progress
     assert stopped is not None and stopped[0] == side and stopped[2] == 800, (text, stopped)
     assert progress[1] <= stopped[1] < 800, (progress, stopped)
+    assert stopped[1] == 201
     assert view.status.get() == view.status_label.cget("text") == "Verification cancelled."
     assert view.cancel_button.cget("state") == "disabled" and not view.cancel_button.winfo_ismapped()
     assert all(widget.cget("state") == "normal" for widget in controls)
     assert view.entry.get() == run_id and view.draft_button.cget("state") == "disabled"
     return job.worker, {
         "side": side, "observed": observed, "before_click": progress[1], "stopped": stopped[1],
+        "synchronized": True, "checkpoint_entry": 201,
         "total": stopped[2], "client": client, "cancel_button": button, "status_rect": status,
         "worker_exited": True, "acknowledged": job.cancelled,
     }
@@ -2106,6 +2122,253 @@ def _descendants(widget):
         yield from _descendants(child)
 
 
+def _switch_profile(root, app, target, action, *, name=None, refusal=None, blocked=False, change=None):
+    """Answer a real Garage menu selection inside its modal Tk loop."""
+    import tkinter as tk
+
+    source = app.profile_var.get()
+    inputs = app._run_input_signature()
+    replies, failures = [], []
+    limit = time.monotonic() + 5
+
+    def dismiss():
+        dialog = getattr(app, "profile_switch_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            if not failures:
+                failures.append("Garage prompt did not close")
+            dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    def answer():
+        try:
+            dialog = app.profile_switch_dialog
+            if dialog is not None and dialog.winfo_viewable() and dialog.grab_current() is dialog:
+                buttons = app.profile_switch_buttons
+                entry = app.profile_switch_name
+                # Wait for mapped children too. A grab alone can precede
+                # the layout of the action row on X11.
+                ready = entry.winfo_viewable() and min(entry.winfo_width(), entry.winfo_height()) > 1
+                if ready and all(w.winfo_viewable() and w.winfo_width() >= w.winfo_reqwidth()
+                                 and w.winfo_height() >= w.winfo_reqheight() for w in buttons.values()):
+                    assert dialog is entry.winfo_toplevel()
+                    _fitted(entry, "Garage copy name", natural=False)
+                    assert entry.cget("state") == ("disabled" if blocked else "normal")
+                    for key, label in (("save", "Save copy"), ("discard", "Discard"), ("cancel", "Cancel")):
+                        button = buttons[key]
+                        assert button.winfo_toplevel() is dialog and button.cget("text") == label
+                        assert button.cget("state") == ("disabled" if key == "save" and blocked else "normal")
+                        _fitted(button, ("Garage switch", label))
+                    assert app.profile_var.get() == source and app._run_input_signature() == inputs
+                    if not replies:
+                        if name is not None:
+                            _edit(entry, name)
+                        if change is not None:
+                            change()
+                        if refusal is not None:
+                            previous = app.profile_switch_notice.get()
+                            buttons["save" if change is None else "discard"].invoke()
+                            notice = app.profile_switch_notice.get()
+                            assert notice != previous and refusal in notice.casefold(), notice
+                            replies.append("refused")
+                            # Let the actual error label render before the next action.
+                            root.after(15, answer)
+                            return
+                    if replies or blocked:
+                        notice = app.profile_switch_notice.get()
+                        assert (refusal or "unavailable") in notice.casefold(), notice
+                        labels = [w for w in _descendants(dialog)
+                                  if isinstance(w, tk.Label) and w.cget("text") == notice]
+                        assert len(labels) == 1
+                        label = labels[0]
+                        if (not label.winfo_viewable() or label.winfo_width() < label.winfo_reqwidth()
+                                or label.winfo_height() < label.winfo_reqheight()) and time.monotonic() < limit:
+                            root.after(15, answer)
+                            return
+                        _fitted(label, "Garage switch notice")
+                        if name is not None:
+                            assert entry.get() == name
+                    buttons[action].invoke()
+                    replies.append(action)
+                    return
+            if time.monotonic() >= limit:
+                raise TimeoutError("Garage prompt did not map or fit")
+            root.after(15, answer)
+        except (AssertionError, AttributeError, KeyError, OSError, ValueError, tk.TclError) as error:
+            failures.append(error)
+            dismiss()
+
+    if action is not None:
+        root.after(15, answer)
+    guard = root.after(5500, dismiss)
+    _select(app.profile_menu, app.profile_id_to_display[target])
+    root.after_cancel(guard)
+    expected = [] if action is None else (["refused", action] if refusal is not None else [action])
+    assert not failures and replies == expected, (target, action, failures, replies)
+    root.update()
+    assert not app._closed and app._lap_job is None and not app.run_in_progress
+    assert app.profile_switch_dialog is None
+    if action == "cancel":
+        assert app.profile_var.get() == source and app._run_input_signature() == inputs
+    else:
+        assert app.profile_display_to_id[app.profile_var.get()] == target
+
+
+def _switch_damaged(root, app):
+    from lapsim.ui.garage import default_profile_path
+
+    path = default_profile_path()
+    original = (path.read_bytes(), path.stat().st_mtime_ns)
+    assert original[0] == b"[]" and app._profile_store_blocked and not app.saved_profiles
+    assert "Saved profiles unavailable" in app.profile_warning_label.cget("text")
+    mass = app.entry_by_key["mass_kg"]
+    _show_setting(app, {}, "mass", mass)
+    _edit(mass, "1e-")
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, "repository_baseline", "cancel", blocked=True)
+    assert mass.get() == "1e-" and mass.cget("state") == "normal"
+    _switch_profile(root, app, "repository_baseline", "discard", blocked=True)
+    assert mass.cget("state") == app.save_profile_button.cget("state") == "disabled"
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
+def _switch_pair(root, app, stock, loaded, saved):
+    """Run two saved setups with a different draft still open in the Garage."""
+    from dataclasses import asdict
+
+    from lapsim.experiments import default_run_directory
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
+    from lapsim.ui.garage import CAR_INPUT_KEYS
+
+    store = app.profile_store.path
+    original = store.read_bytes(), store.stat().st_mtime_ns
+    runs = default_run_directory().resolve()
+    assert runs.is_relative_to(Path.cwd().resolve()) and not _edit_snapshot(runs)
+    profiles = app.profile_id_to_display
+    factory = "prius_2026_le"
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, saved.profile_id, None)
+    assert all(float(app.entry_by_key[k].get()) == getattr(loaded, k) for k in CAR_INPUT_KEYS)
+    _show_setting(app, {}, "course", app.course_menu)
+    _select(app.course_menu, next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID))
+    draft = {
+        "mass_kg": "1550.00", "peak_power_kw": "144.665775168123", "wheelbase_m": "2.731",
+        "tire_radius_m": "0.333", "tire_mu": "0.943", "drag_area_m2": "0.613", "top_speed_kph": "183.25",
+    }
+    assert set(draft) == set(CAR_INPUT_KEYS)
+    # Cell size stays in the fixed Calculation settings panel below the
+    # scrollable Garage. Check all its actual parents and the panel boundary.
+    step = app.entry_by_key["solver_step_m"]
+    cell = _fitted(step, "cell size", natural=False)
+    viewport = _fitted(app.settings_canvas, "settings viewport", natural=False)
+    assert cell[1] >= viewport[3], (cell, viewport)
+    _edit(step, "1")
+    for key, value in {**draft, "torque_request_percent": "80", "road_grip_percent": "100"}.items():
+        entry = app.entry_by_key[key]
+        _show_setting(app, {}, key, entry)
+        _edit(entry, value)
+    _select(app.compare_a_menu, profiles[factory])
+    _select(app.compare_b_menu, profiles[saved.profile_id])
+    root.update()
+    assert app.cell_count_text.get() == "Centerline grid: 392 cells"
+    pair = _compare_profiles(root, app, (stock, loaded), saved.profile_id, SYNTHETIC_DEMO_COURSE_ID)
+    app.tab_buttons["Analysis"].invoke()
+    root.update()
+    _show_setting(app, {}, "profile", app.profile_menu)
+    before = _edit_snapshot(runs)
+    ids = app._displayed_run_records
+    assert set(before) == {runs / (run_id + ".json") for _, run_id in ids}
+    playback, results, evidence = app.driver_playback, app._comparison_results, app._evidence_window
+    assert playback is not None and results is not None and evidence is not None
+
+    def traces():
+        return [(line.get_label(), line.get_xydata().tobytes()) for line in app.speed_ax.lines]
+
+    lines = traces()
+    assert len(lines) == 2
+
+    def retained():
+        assert app.profile_var.get() == profiles[saved.profile_id]
+        assert {key: app.entry_by_key[key].get() for key in CAR_INPUT_KEYS} == draft
+        assert app.driver_playback is playback and app._comparison_results is results
+        assert app._displayed_run_records == ids and app._evidence_window is evidence and evidence.winfo_viewable()
+        assert app.canvas_widget.winfo_viewable() and traces() == lines and _edit_snapshot(runs) == before
+        assert (store.read_bytes(), store.stat().st_mtime_ns) == original
+
+    retained()
+    _switch_profile(root, app, saved.profile_id, None)
+    retained()
+    _switch_profile(root, app, factory, "cancel")
+    retained()
+    _switch_profile(root, app, factory, "cancel", name=saved.name, refusal="already")
+    retained()
+    copy_name = "Garage precision copy"
+    _switch_profile(root, app, factory, "save", name=copy_name)
+    assert app.status_label.cget("text") == "Copy saved · run again with the selected car"
+    assert all(float(app.entry_by_key[k].get()) == getattr(stock, k) for k in CAR_INPUT_KEYS)
+    assert not app._displayed_run_records and app._comparison_results is app.driver_playback is None
+    assert app._evidence_window is None and not evidence.winfo_exists()
+    assert _edit_snapshot(runs) == before
+    previous, copied = app.profile_store.list_profiles()
+    assert previous == saved and copied.profile_id != saved.profile_id and copied.name == copy_name
+    assert copied.inputs == {k: float(v) for k, v in draft.items()}
+    assert app.saved_profiles == {saved.profile_id: saved, copied.profile_id: copied}
+    assert app.profile_var.get() == profiles[factory]
+    assert app.profile_var.get() != app.profile_id_to_display[copied.profile_id]
+    print("SWITCH_PAIR=" + json.dumps(dict(
+        pair, source=asdict(saved), copy=asdict(copied), target=factory,
+        original_sha256=sha256(original[0]).hexdigest(), profile_sha256=sha256(store.read_bytes()).hexdigest(),
+        same_selection=True, cancelled=True, duplicate_refused=True, plots_preserved=True, retired_on_switch=True,
+        stamps={p.stem: stamp for p, (_, stamp) in before.items()},
+    )))
+
+
+def _switch_reload(root, app):
+    """Reopen exact bytes, then simulate a target changing in a disposable second store."""
+    from dataclasses import asdict
+
+    from lapsim.ui.garage import CAR_INPUT_KEYS
+
+    store = app.profile_store.path.resolve(strict=True)
+    assert store == Path.cwd().resolve() / "garage-reload/LapSim/car_profiles.json"
+    original = store.read_bytes(), store.stat().st_mtime_ns
+    source, copied = app.profile_store.list_profiles()
+    for profile in (source, copied):
+        _show_setting(app, {}, "profile", app.profile_menu)
+        _switch_profile(root, app, profile.profile_id, None)
+        assert all(float(app.entry_by_key[k].get()) == profile.inputs[k] for k in CAR_INPUT_KEYS)
+    radius = app.entry_by_key["tire_radius_m"]
+    _show_setting(app, {}, "radius", radius)
+    _edit(radius, "3e-")
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, source.profile_id, "cancel", name="Invalid radius", refusal="radius")
+    assert radius.get() == "3e-" and app.profile_display_to_id[app.profile_var.get()] == copied.profile_id
+    _switch_profile(root, app, source.profile_id, "discard")
+    assert all(float(app.entry_by_key[k].get()) == source.inputs[k] for k in CAR_INPUT_KEYS)
+    assert (store.read_bytes(), store.stat().st_mtime_ns) == original
+
+    mass = app.entry_by_key["mass_kg"]
+    _show_setting(app, {}, "mass", mass)
+    _edit(mass, "1510.000")
+    _show_setting(app, {}, "profile", app.profile_menu)
+    data = json.loads(original[0])
+    assert data["profiles"][1] == asdict(copied)
+    data["profiles"][1]["inputs"]["mass_kg"] += 1.0
+    changed = (json.dumps(data, indent=2) + "\n").encode()
+
+    def change_target():
+        assert store.read_bytes() == original[0]
+        store.write_bytes(changed)
+        same, different = app.profile_store.list_profiles()
+        assert same == source and different.profile_id == copied.profile_id and different.inputs != copied.inputs
+
+    _switch_profile(root, app, copied.profile_id, "cancel", change=change_target, refusal="changed")
+    assert mass.get() == "1510.000" and store.read_bytes() == changed
+    print("SWITCH_RELOAD=" + json.dumps({
+        "source": asdict(source), "copy": asdict(copied), "profile_sha256": sha256(original[0]).hexdigest(),
+        "reloaded_fields": len(CAR_INPUT_KEYS), "invalid_refused": True, "invalid_cancelled": True,
+        "discarded": True, "changed_target_refused": True,
+    }))
+
+
 def _garage(root, mode):
     """Run each phase with a new interpreter and a real Tk root."""
     from dataclasses import replace
@@ -2120,7 +2383,7 @@ def _garage(root, mode):
     assert store.is_relative_to(Path.cwd().resolve(strict=True))
     assert default_profile_path().is_absolute()
     original = None
-    if mode == "--damaged":
+    if mode in ("--damaged", "--garage-damaged"):
         store.parent.mkdir(parents=True, exist_ok=True)
         with store.open("xb") as stream:
             stream.write(b"[]")
@@ -2143,7 +2406,15 @@ def _garage(root, mode):
     loaded = replace(stock, mass_kg=stock.mass_kg + 75)
     name = "Prius +75 kg"
 
-    if mode == "--damaged":
+    if mode == "--garage-damaged":
+        _switch_damaged(root, app)
+    elif mode == "--garage-pair":
+        saved, = app.saved_profiles.values()
+        assert saved.setup() == loaded and saved.name == name and not warning.winfo_ismapped()
+        _switch_pair(root, app, stock, loaded, saved)
+    elif mode == "--garage-reload":
+        _switch_reload(root, app)
+    elif mode == "--damaged":
         assert not app.saved_profiles and warning.winfo_ismapped()
         assert "Saved profiles unavailable" in warning.cget("text")
         assert str(store) in warning.cget("text")
@@ -2205,6 +2476,9 @@ def _garage(root, mode):
 
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert app._closed and not app._owned_after_ids
+    if mode == "--garage-damaged":
+        assert store.read_bytes() == b"[]" and store.stat().st_mtime_ns == original
+        print("SWITCH_DAMAGED=" + json.dumps({"damaged_preserved": True, "save_disabled": True}))
     if mode == "--damaged":
         assert store.read_bytes() == b"[]" and store.stat().st_mtime_ns == original
         # Only this exclusive synthetic fixture in the temporary home.
@@ -2501,7 +2775,7 @@ def _exercise(root, *, stop_first=False) -> None:
     _edit(entries["road_grip_percent"], "100")
     _edit(step, "200")
     reveal("profile", app.profile_menu)
-    _select(app.profile_menu, profiles["repository_baseline"])
+    _switch_profile(root, app, "repository_baseline", "discard")
     root.update_idletasks()
     assert app.profile_var.get() == profiles["repository_baseline"]
     assert all(entry.cget("state") == "disabled" for entry in app.car_entries.values())
@@ -2776,15 +3050,19 @@ def _windows_supervisor():
     return check, after_launch
 
 
-@contextmanager
 def _hold_creation(lab, phase):
-    """Pause the real worker at one method entry, before it takes the decision lock."""
     from lapsim.ui.dynamics_lab import _ComparisonJob
 
     target = {
         "A": _ComparisonJob._checkpoint, "B": _ComparisonJob._checkpoint,
         "commit": _ComparisonJob._begin_commit, "published": _ComparisonJob._published,
     }[phase].__code__
+    return _hold_checkpoint(lab, target, (phase, 21, 60) if phase in ("A", "B") else None)
+
+
+@contextmanager
+def _hold_checkpoint(lab, target, checkpoint):
+    """Pause only the matching real worker before its method takes the decision lock."""
     reached, release = threading.Event(), threading.Event()
 
     def synchronize(frame, *, profiling=False):
@@ -2794,7 +3072,7 @@ def _hold_creation(lab, phase):
         owner = values["self"]
         if owner is not lab._comparison or owner.worker is not threading.current_thread():
             return
-        if phase in ("A", "B") and (values["side"], values["completed"], values["total"]) != (phase, 21, 60):
+        if checkpoint is not None and (values["side"], values["completed"], values["total"]) != checkpoint:
             return
         if profiling:
             sys.setprofile(None)
@@ -3606,7 +3884,50 @@ def _protect_edits(root, *, reopen, preview=False):
     exercise(root, app, open_lab, records, drafts, errors)
 
 
-def _run(directory: Path, *, create_comparison: bool = False, protect_edits: bool = False) -> None:
+def _garage_receipt(directory, run, script, payload, verify_lap):
+    """One fresh-process Garage route, including two independent CLI replays."""
+    damaged = payload(run(script, "--garage-damaged"), "SWITCH_DAMAGED=")
+    seed, = (line.removeprefix("PROFILE=") for line in run(script, "--save-profile").splitlines()
+             if line.startswith("PROFILE="))
+    pair = payload(run(script, "--garage-pair"), "SWITCH_PAIR=")
+    assert pair["original_sha256"] == seed and len(bytes.fromhex(seed)) == 32
+    store = directory / "local/LapSim/car_profiles.json"
+    original = store.read_bytes(), store.stat().st_mtime_ns
+    assert sha256(original[0]).hexdigest() == pair["profile_sha256"] != seed
+    assert json.loads(original[0])["profiles"] == [pair["source"], pair["copy"]]
+    stamps = pair.pop("stamps")
+    cars = pair["cars"]
+    assert len(cars) == len(stamps) == 2 and {car["run_id"] for car in cars} == set(stamps)
+    paths = [Path(car["path"]) for car in cars]
+    assert all(p.resolve(strict=True) == p and p.is_relative_to(directory) for p in paths)
+    before = _edit_snapshot(paths[0].parent)
+    assert set(before) == set(paths) and {p.stem: stamp for p, (_, stamp) in before.items()} == stamps
+
+    # Load an exact copy so the mid-prompt external change cannot alter the
+    # profiles or records used by either numerical replay.
+    duplicate = directory / "garage-reload/LapSim/car_profiles.json"
+    duplicate.parent.mkdir(parents=True)
+    with duplicate.open("xb") as stream:
+        assert stream.write(original[0]) == len(original[0])
+    assert duplicate.read_bytes() == original[0] and not duplicate.samefile(store)
+    fresh = payload(run(script, "--garage-reload"), "SWITCH_RELOAD=")
+    for field in ("source", "copy", "profile_sha256"):
+        assert fresh[field] == pair[field]
+    for i, car in enumerate(cars):
+        report, _ = verify_lap(car, directory / f"switch-{i}.json")
+        car["replayed"] = report["replay"]["replayed_sample_count"]
+        car["metrics"] = len(report["replay"]["metrics"])
+        del car["path"]
+    assert _edit_snapshot(paths[0].parent) == before
+    assert (store.read_bytes(), store.stat().st_mtime_ns) == original
+    assert (directory / "garage-damaged/LapSim/car_profiles.json").read_bytes() == b"[]"
+    print("GARAGE_SWITCH=" + json.dumps({
+        **damaged, **pair, **fresh, "records_unchanged": True, "store_preserved": True,
+    }, separators=(",", ":")))
+
+
+def _run(directory: Path, *, create_comparison: bool = False, protect_edits: bool = False,
+         garage_switch: bool = False) -> None:
     # Windows may supply an 8.3 alias for the temp parent. Give both the
     # storage settings and the child cwd the same physical path.
     directory = directory.resolve(strict=True)
@@ -3624,7 +3945,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         _windows_supervisor() if os.name == "nt" and __name__ == "__main__" else (None, None)
     )
     assert not (create_comparison and protect_edits)
-    deadline = time.monotonic() + (60 if create_comparison or protect_edits else 160)
+    assert not (garage_switch and (create_comparison or protect_edits))
+    deadline = time.monotonic() + (60 if create_comparison or protect_edits or garage_switch else 160)
     preview_phase = False
 
     def run(*args):
@@ -3636,6 +3958,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
                 assert role in {"edits-child", "edits-reopen"}
         elif create_comparison:
             assert role in {"create-child", "create-reopen"}
+        elif garage_switch:
+            assert role in {"garage-damaged", "save-profile", "garage-pair", "garage-reload", "replay-retained-lap"}
         else:
             assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
                             "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
@@ -3647,9 +3971,12 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
                 role=role, remaining_ms=round(1000 * (deadline - started), 3),
             )), flush=True)
         live = None
+        child_env = env
+        if garage_switch and role in {"garage-damaged", "garage-reload"}:
+            child_env = {**env, "LOCALAPPDATA": str(directory / role), "XDG_DATA_HOME": str(directory / role)}
         with subprocess.Popen(
             [sys.executable, *flags, "-B", "-X", "utf8", *args],
-            cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=directory, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             encoding="utf-8", start_new_session=os.name == "posix",
         ) as child:
             try:
@@ -3720,18 +4047,6 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         assert reopened["files_unchanged"] and all(creation[k] == reopened[k] for k in ("prior", "saved"))
         print("LAB_CREATE=" + json.dumps({**creation, "reopen": reopened}, separators=(",", ":")))
         return
-    stopped = payload(run(script, "--stop"), "STOP=")
-    output = run(script, "--child")
-    assert "PASS desktop switch:" in output
-    saved = payload(output, "LAB_SAVES=")
-    verified = payload(run(script, "--read-pairs"), "PAIR_REPLAY=")
-    assert saved == verified and set(verified) == {"300", "310", "320"}
-    print("FULL_COMPARE=" + json.dumps({
-        "replayed": verified, "states_per_car": 21, "navigation_states_per_car": 801, "trajectories": 6,
-        "changed_inputs_marked": True, "chrono_provider": False,
-        "closed_with_pending_result": True, "reader_exit": 0,
-    }))
-    receipt = payload(output, "RECEIPT=")
 
     def verify_lap(receipt, report_path):
         path = Path(receipt["path"])
@@ -3762,6 +4077,21 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         assert (path.read_bytes(), path.stat().st_mtime_ns) == before
         return report, differences
 
+    if garage_switch:
+        _garage_receipt(directory, run, script, payload, verify_lap)
+        return
+    stopped = payload(run(script, "--stop"), "STOP=")
+    output = run(script, "--child")
+    assert "PASS desktop switch:" in output
+    saved = payload(output, "LAB_SAVES=")
+    verified = payload(run(script, "--read-pairs"), "PAIR_REPLAY=")
+    assert saved == verified and set(verified) == {"300", "310", "320"}
+    print("FULL_COMPARE=" + json.dumps({
+        "replayed": verified, "states_per_car": 21, "navigation_states_per_car": 801, "trajectories": 6,
+        "changed_inputs_marked": True, "chrono_provider": False,
+        "closed_with_pending_result": True, "reader_exit": 0,
+    }))
+    receipt = payload(output, "RECEIPT=")
     report, differences = verify_lap(receipt, directory / "replay.json")
     path = Path(receipt["path"])
     assert list(path.parent.iterdir()) == [path]
@@ -3858,6 +4188,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     for side, attempt in zip(("A", "B"), cancel["attempts"], strict=True):
         assert attempt["side"] == side and attempt["acknowledged"] and attempt["worker_exited"]
         assert 0 < attempt["observed"] <= attempt["before_click"] <= attempt["stopped"] < attempt["total"] == 800
+        assert attempt["synchronized"] and attempt["observed"] == attempt["before_click"] == 200
+        assert attempt["stopped"] == attempt["checkpoint_entry"] == 201
     print("LAB_CANCEL=" + json.dumps(cancel, separators=(",", ":")))
     lab_layout = payload(output, "LAB_LAYOUT_PAIR=")
     history_layout = payload(reopened, "LAB_LAYOUT_HISTORY=")
@@ -3912,9 +4244,13 @@ if __name__ == "__main__":
             except tk.TclError:
                 pass
             raise
-    elif sys.argv[1:] in (["--damaged"], ["--save-profile"], ["--compare-profile"]):
+    elif sys.argv[1:] in (["--damaged"], ["--save-profile"], ["--compare-profile"],
+                          ["--garage-damaged"], ["--garage-pair"], ["--garage-reload"]):
         import tkinter as tk
         _garage(tk.Tk(), sys.argv[1])
+    elif sys.argv[1:] == ["--garage-switch"]:
+        with TemporaryDirectory(dir=Path.cwd()) as temp:
+            _run(Path(temp), garage_switch=True)
     elif sys.argv[1:] == ["--read-pairs"]:
         _read_pairs()
     elif len(sys.argv) == 7 and sys.argv[1] == "--paired":

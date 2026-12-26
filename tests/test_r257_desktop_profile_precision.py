@@ -238,3 +238,72 @@ def test_invalid_settings_block_both(desktop, key, value, reason):
         ui.messagebox.showerror.assert_called_once()
         assert reason in ui.messagebox.showerror.call_args.args[1]
         ui.threading.Thread.assert_not_called()
+
+
+@pytest.mark.parametrize("key", CAR_INPUT_KEYS)
+def test_switch_only_prompts_for_different_car_and_changed_text(desktop, key):
+    d = desktop
+    d._confirm_profile_switch = Mock()
+    original = d.inputs[key].get()
+    d.inputs[key].set("1e-")
+    d._request_profile_switch(PRIUS)
+    d._confirm_profile_switch.assert_not_called()
+    d._request_profile_switch(BASE)
+    d._confirm_profile_switch.assert_called_once_with(BASE, d.profile_var.get(), d._car_text())
+    assert d.inputs[key].get() == "1e-" and not d._switching_profile
+    d.inputs[key].set(original)
+    d._request_profile_switch(BASE)
+    d._confirm_profile_switch.assert_called_once()
+    assert d.profile_var.get() == d.profile_id_to_display[BASE]
+
+
+def test_switch_save_uses_only_car_fields_and_keeps_requested_destination(desktop):
+    d = desktop
+    target = d.profile_store.save("Target", PRECISE)
+    d._refresh_profile_menus()
+    d.inputs["solver_step_m"].set("1e-")
+    d.inputs["torque_request_percent"].set("200")
+    d.inputs["peak_power_kw"].set("144.7000")
+    d._confirm_profile_switch = lambda *args: d._finish_profile_switch(*args, " New vehicle ")
+    d._request_profile_switch(target.profile_id)
+    saved, copy = d.profile_store.list_profiles()
+    assert saved == target and copy.name == "New vehicle" and copy.profile_id != target.profile_id
+    assert copy.inputs == car(replace(DEFAULT, peak_power_kw=144.7))
+    assert d.profile_var.get() == d.profile_id_to_display[target.profile_id]
+    assert fields(d) == car(PRECISE)
+    assert d.inputs["solver_step_m"].get() == "1e-" and d.inputs["torque_request_percent"].get() == "200"
+
+
+def test_missing_destination_and_late_edit_keep_draft(desktop):
+    d = desktop
+    target = d.profile_store.save("Removed", PRECISE)
+    d._refresh_profile_menus()
+    d.profile_store.delete(target.profile_id)
+    prior = d.profile_var.get(), d._car_text()
+    d._request_profile_switch(target.profile_id)
+    assert (d.profile_var.get(), d._car_text()) == prior
+    assert "changed" in d.status_text.get()
+    d.inputs["mass_kg"].set("1800")
+
+    def late_change(*args):
+        d._request_profile_switch(PRIUS)
+        d.inputs["mass_kg"].set("1900")
+        d._finish_profile_switch(*args, "Stale")
+
+    d._confirm_profile_switch = late_change
+    d._request_profile_switch(BASE)
+    assert d.profile_var.get() == prior[0] and d.inputs["mass_kg"].get() == "1900"
+    assert "Inputs changed" in d.status_text.get() and not d._switching_profile
+    assert not d.profile_store.list_profiles()
+
+
+def test_switch_unavailable_source_car_fails_before_saving(desktop, monkeypatch):
+    d = desktop
+    d.inputs["mass_kg"].set("1510")
+    prior = d.profile_var.get(), d._car_text()
+    monkeypatch.setattr(ui, "build_vehicle", Mock(side_effect=ValueError("car unavailable")))
+    d._confirm_profile_switch = lambda *args: d._finish_profile_switch(*args, "No copy")
+    d._request_profile_switch(BASE)
+    assert "car unavailable" in d.status_text.get()
+    assert (d.profile_var.get(), d._car_text()) == prior and not d._switching_profile
+    assert not d.profile_store.list_profiles()
