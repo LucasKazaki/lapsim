@@ -932,3 +932,206 @@ def test_internal_stages_match_detailed_evaluations_and_retain_road_queries(monk
     assert all(e.road_valid and len(e.wheels) == 4 for e in outputs)
     assert not run.road_valid and stages[0] == 0 and stages[-1] == 2
     assert run.invalid_road_queries == sum(stages) + 2  # Final state is outside too.
+
+
+@pytest.fixture
+def creation(local_lab, monkeypatch):
+    from lapsim.ui import dynamics_lab
+
+    verify, saved, path = local_lab
+    monkeypatch.setattr(dynamics_lab, "default_dynamics_run_directory", lambda: path.parent)
+    expected = _example()
+    settings = dynamics_lab.ManeuverSettings(
+        expected["config"], 5.0, 0.0, 0.02, 0.01,
+        expected["controls_a"][0].drive_torques_nm, expected["controls_b"][0].drive_torques_nm,
+    )
+
+    def new(derived):
+        return dynamics_lab._ComparisonJob(settings, "prior result", path.stem if derived else None)
+
+    def check(job):
+        returned, runs, rid, error = job.result
+        assert error is None and returned is settings and runs == (expected["run_a"], expected["run_b"])
+        assert job.committing and job.published and not job.cancelled and not job.cancel_requested
+        assert job.progress == ("check B", 2, 2)
+        assert not job.request_cancel()
+        _, actual = verify(rid)
+        for field in ("inputs", "runs", "validity", "wheel_order"):
+            assert actual[field] == saved[field]
+        if job.source_run_id is None:
+            assert rid == path.stem and "derived_from" not in actual
+        else:
+            assert rid != path.stem and actual["derived_from"]["run_id"] == path.stem
+        assert set(path.parent.iterdir()) == {path, path.with_name(rid + ".json")}
+        return actual
+
+    return new, check, path
+
+
+def _run_creation(job, while_running=None):
+    from threading import Thread
+
+    job.worker = Thread(target=job.run, daemon=True)
+    job.worker.start()
+    job.starting = False
+    try:
+        if while_running is not None:
+            while_running()
+    finally:
+        job.worker.join(timeout=15)
+    assert not job.worker.is_alive() and job.result is not None
+    assert not job.claim() and not job.request_cancel()
+
+
+def _file_snapshot(path):
+    stat = path.stat()
+    return path.read_bytes(), stat.st_mtime_ns, stat.st_ino
+
+
+@pytest.mark.parametrize("derived", [False, True])
+@pytest.mark.parametrize("boundary", ["A", "B", "check A", "check B", "staged", "published"])
+def test_lab_create_cancel_and_commit_boundaries(creation, monkeypatch, derived, boundary):
+    from os import utime
+    from threading import Event
+    from lapsim.dynamics import planar
+
+    new, check, path = creation
+    # A completed fresh comparison intentionally replaces this same-ID save.
+    # Mark it so the old bytes alone cannot satisfy the publication check.
+    utime(path, (1_000_000_000, 1_000_000_000))
+    prior = _file_snapshot(path)
+    job = new(derived)
+    entered, resume = Event(), Event()
+    events = []
+    labels = ("A", "B", "check A", "check B")
+    progress = [(s, i, 2) for s in labels for i in range(3)]
+    step = planar._step_planar_with_status
+    holds = 0
+
+    def count_step(*args, **kwargs):
+        nonlocal holds
+        result = step(*args, **kwargs)
+        holds += 1
+        return result
+
+    monkeypatch.setattr(planar, "_step_planar_with_status", count_step)
+    checkpoint, begin, published = job._checkpoint, job._begin_commit, job._published
+
+    def pause():
+        entered.set()
+        if not resume.wait(timeout=15):
+            raise TimeoutError("test did not release comparison worker")
+
+    def observe(side, completed, total):
+        events.append((side, completed, total))
+        if side == boundary and completed == 1:
+            pause()
+        checkpoint(side, completed, total)
+
+    def before_commit():
+        if boundary == "staged":
+            pause()
+        begin()
+
+    def after_commit():
+        if boundary == "published":
+            pause()
+        published()
+
+    monkeypatch.setattr(job, "_checkpoint", observe)
+    monkeypatch.setattr(job, "_begin_commit", before_commit)
+    monkeypatch.setattr(job, "_published", after_commit)
+
+    def request():
+        try:
+            assert entered.wait(timeout=15), job.result
+            assert job.worker.is_alive() and job.result is None
+            if boundary == "published":
+                # The final name exists even before the worker records publication.
+                assert job.committing and not job.published
+                files = list(path.parent.glob("*.json"))
+                assert len(files) == (2 if derived else 1)
+                destination, = [p for p in files if not derived or p != path]
+                assert json.loads(destination.read_bytes())["run_id"] == destination.stem
+                if not derived:
+                    assert destination.stat().st_mtime_ns != prior[1]
+                assert not job.request_cancel()
+            else:
+                if boundary == "staged":
+                    stage, = path.parent.glob(".lapsim-comparison-*/record.json")
+                    staged = json.loads(stage.read_bytes())
+                    assert staged["runs"] == json.loads(prior[0])["runs"]
+                    assert set(path.parent.glob("*.json")) == {path}
+                assert _file_snapshot(path) == prior
+                assert job.request_cancel() and not job.request_cancel()
+        finally:
+            resume.set()
+
+    _run_creation(job, request)
+    if boundary == "published":
+        assert events == progress and holds == 8
+        check(job)
+    else:
+        if boundary != "staged":
+            progress = progress[:progress.index((boundary, 1, 2)) + 1]
+        assert events == progress and job.progress == progress[-1]
+        assert holds == 2 * labels.index(progress[-1][0]) + progress[-1][1]
+        assert job.cancel_requested and job.cancelled and not job.committing and not job.published
+        assert job.result[:3] == (None, None, None) and isinstance(job.result[3], CancelledError)
+        assert list(path.parent.iterdir()) == [path] and _file_snapshot(path) == prior
+        retry = new(derived)
+        _run_creation(retry)
+        check(retry)
+    if derived:
+        assert _file_snapshot(path) == prior
+
+
+def test_lab_create_derived_refuses_collision(creation, monkeypatch):
+    from uuid import UUID
+    from lapsim.experiments import dynamics_record
+
+    new, check, path = creation
+    first = new(True)
+    _run_creation(first)
+    child = check(first)
+    saved = {p: _file_snapshot(p) for p in path.parent.iterdir()}
+    monkeypatch.setattr(dynamics_record, "uuid4", lambda: UUID(child["derived_from"]["comparison_id"]))
+    duplicate = new(True)
+    _run_creation(duplicate)
+    assert duplicate.result[:3] == (None, None, None)
+    assert isinstance(duplicate.result[3], FileExistsError)
+    assert duplicate.committing and not duplicate.published and not duplicate.cancelled
+    assert {p: _file_snapshot(p) for p in path.parent.iterdir()} == saved
+
+
+def test_lab_create_storage_error_is_not_cancellation(creation, monkeypatch):
+    from lapsim.ui import dynamics_lab
+
+    new, _, path = creation
+    prior = _file_snapshot(path)
+    # A real regular file blocks creation of the save directory.
+    monkeypatch.setattr(dynamics_lab, "default_dynamics_run_directory", lambda: path)
+    job = new(False)
+    _run_creation(job)
+    assert job.result[:3] == (None, None, None) and isinstance(job.result[3], OSError)
+    assert not job.cancelled and not job.published and not job.committing
+    assert list(path.parent.iterdir()) == [path] and _file_snapshot(path) == prior
+
+
+def test_lab_create_post_commit_cleanup_warning_keeps_saved_result(creation, monkeypatch):
+    from tempfile import TemporaryDirectory
+    from lapsim.experiments import dynamics_record
+
+    class CleanupError(TemporaryDirectory):
+        def cleanup(self):
+            super().cleanup()
+            raise OSError("cleanup failed after link")
+
+    new, check, path = creation
+    prior = _file_snapshot(path)
+    monkeypatch.setattr(dynamics_record, "TemporaryDirectory", CleanupError)
+    job = new(True)
+    _run_creation(job)
+    assert "cleanup failed after link" in job.save_warning
+    check(job)
+    assert _file_snapshot(path) == prior

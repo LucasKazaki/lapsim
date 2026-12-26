@@ -10,7 +10,9 @@ car followed that path or cleared cones.
 ## Choose the experiment
 
 For a quick four-wheel comparison, open **Four-wheel lab** and choose
-**Compare A and B** below the scrollable settings. Check the saved ID,
+**Compare A and B** below the scrollable settings. While the lab runs
+and checks each trajectory, **Cancel** stops the comparison and keeps your
+edits. Once saving starts, wait for the result. Check the saved ID,
 then choose **Open saved A/B… → Latest → Verify and plot** to revisit it.
 For longer records, watch the step count for A and then B. Choose **Cancel**
 to stop verification and keep the previous plots. Wait for the controls

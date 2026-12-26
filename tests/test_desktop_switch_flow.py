@@ -2776,7 +2776,318 @@ def _windows_supervisor():
     return check, after_launch
 
 
-def _run(directory: Path) -> None:
+@contextmanager
+def _hold_creation(lab, phase):
+    """Pause the real worker at one method entry, before it takes the decision lock."""
+    from lapsim.ui.dynamics_lab import _ComparisonJob
+
+    target = {
+        "A": _ComparisonJob._checkpoint, "B": _ComparisonJob._checkpoint,
+        "commit": _ComparisonJob._begin_commit, "published": _ComparisonJob._published,
+    }[phase].__code__
+    reached, release = threading.Event(), threading.Event()
+
+    def synchronize(frame, *, profiling=False):
+        if frame.f_code is not target or reached.is_set():
+            return
+        values = frame.f_locals
+        owner = values["self"]
+        if owner is not lab._comparison or owner.worker is not threading.current_thread():
+            return
+        if phase in ("A", "B") and (values["side"], values["completed"], values["total"]) != (phase, 21, 60):
+            return
+        if profiling:
+            sys.setprofile(None)
+        reached.set()
+        if not release.wait(12):
+            raise TimeoutError("Comparison observation was never released")
+
+    monitor = getattr(sys, "monitoring", None)
+    if monitor is not None and hasattr(sys, "_getframe"):
+        tool, event = monitor.PROFILER_ID, monitor.events.PY_START
+
+        def entering(code, offset):
+            if code is target:
+                synchronize(sys._getframe(1))
+
+        try:
+            monitor.use_tool_id(tool, "LapSim comparison checkpoint")
+        except ValueError:
+            pass  # Leave the occupied slot alone.
+        else:
+            try:
+                monitor.register_callback(tool, event, entering)
+                monitor.set_local_events(tool, target, event)
+                yield reached
+            finally:
+                release.set()
+                monitor.set_local_events(tool, target, 0)
+                monitor.register_callback(tool, event, None)
+                monitor.free_tool_id(tool)
+            return
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code is target:
+            synchronize(frame, profiling=True)
+
+    previous = threading.getprofile()
+    threading.setprofile(profile)
+    try:
+        yield reached
+    finally:
+        release.set()
+        threading.setprofile(previous)
+
+
+def _creation_identity(raw):
+    data = json.loads(raw)
+    run_id = data.pop("run_id")
+    assert _draft_hash(data) == run_id
+    inputs, runs = data["inputs"], data["runs"]
+    mass = inputs["vehicle_config"]["mass_kg"]
+    count = {300: 20, 310: 60}[mass]
+    assert inputs["output_step_s"] == 0.01 and set(runs) == {"A", "B"}
+    for side, run in runs.items():
+        assert len(inputs["controls"][side]) == len(run["evaluations"]) == count
+        assert len(run["states"]) == count + 1
+        assert run["times_s"] == [i * 0.01 for i in range(count + 1)]
+    return {
+        "run_id": run_id, "sha256": sha256(raw).hexdigest(), "bytes": len(raw),
+        "inputs_sha256": _draft_hash(inputs), "runs_sha256": _draft_hash(runs),
+        "mass_kg": mass, "steps": count, "states_per_car": count + 1,
+    }
+
+
+def _reopen_creation():
+    """Reintegrate both saved pairs after the creator and all five workers have exited."""
+    from lapsim.experiments.dynamics_record import (
+        DynamicsComparisonRecord,
+        default_dynamics_run_directory,
+    )
+
+    directory = default_dynamics_run_directory().resolve(strict=True)
+    assert directory.is_relative_to(Path.cwd().resolve())
+    paths = set(directory.iterdir())
+    assert len(paths) == 2 and all(p.is_file() and not p.is_symlink() and p.suffix == ".json" for p in paths)
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
+    records = {}
+    for path, (raw, _) in before.items():
+        record = DynamicsComparisonRecord.load(path)
+        identity = _creation_identity(raw)
+        assert path.stem == record.run_id == identity["run_id"]
+        assert _draft_hash(record.to_dict()) == _draft_hash(json.loads(raw))
+        records[{300: "prior", 310: "saved"}[identity["mass_kg"]]] = identity
+    assert set(records) == {"prior", "saved"}
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in directory.iterdir()}
+    stamps = {p.stem: stamp for p, (_, stamp) in before.items()}
+    print("CREATE_REOPEN=" + json.dumps({**records, "stamps": stamps, "files_unchanged": True}))
+
+
+def _create_comparison(root):
+    """Exercise real mid-run, pre-commit and post-publication Cancel actions on one edited draft."""
+    import tkinter as tk
+    from concurrent.futures import CancelledError
+    from dataclasses import asdict, replace
+
+    from lapsim.experiments.dynamics_record import (
+        _run_payload,
+        default_dynamics_run_directory,
+    )
+    from lapsim.ui.app import LapSimDesktop
+
+    errors = []
+
+    def failed(*exc):
+        errors.append("".join(traceback.format_exception(*exc)))
+
+    root.report_callback_exception = failed
+    directory = default_dynamics_run_directory().resolve()
+    assert directory.is_relative_to(Path.cwd().resolve()) and not list(directory.glob("*"))
+    app = LapSimDesktop(root)
+    root.update()
+    button, = (w for w in app._walk_widgets(root)
+               if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
+    _fitted(button, "Four-wheel lab")
+    button.invoke()
+    root.update()
+    lab, = app._dynamics_labs
+    assert lab.runs is None and lab.source_run_id is None and not lab.patch_enabled.get()
+
+    def edit(variable, value, fraction):
+        field, = (w for w in _descendants(lab.settings_canvas)
+                  if isinstance(w, tk.Entry) and str(w.cget("textvariable")) == str(variable))
+        bar = lab.settings_scrollbar
+        bar.tk.call(bar.cget("command"), "moveto", fraction)
+        root.update_idletasks()
+        _fitted(field, "comparison input")
+        _edit(field, value)
+
+    def saved(job):
+        settings, runs, rid, error = job.result
+        assert error is None and settings is lab.settings is job.settings and runs is lab.runs
+        assert rid[:12] in lab.status.get() and lab.status_label.cget("text") == lab.status.get()
+        path = directory / (rid + ".json")
+        raw = path.read_bytes()
+        data = json.loads(raw)
+        identity = _creation_identity(raw)
+        assert identity["run_id"] == rid and identity["steps"] == settings.step_count
+        inputs = data["inputs"]
+        assert _draft_hash(inputs["vehicle_config"]) == _draft_hash(asdict(settings.config))
+        assert _draft_hash(inputs["environment"]) == _draft_hash(asdict(settings.environment))
+        assert inputs["equal_total_required"] is settings.equal_total_required
+        assert inputs["output_step_s"] == settings.output_step_s
+        for side, run in zip("AB", runs, strict=True):
+            commands = [asdict(settings.controls(side))] * settings.step_count
+            assert _draft_hash(inputs["controls"][side]) == _draft_hash(commands)
+            assert _draft_hash(inputs["initial_state"]) == _draft_hash(asdict(run.states[0]))
+            assert _draft_hash(data["runs"][side]) == _draft_hash(_run_payload(settings.config, run))
+        return identity
+
+    edit(lab.maneuver_vars["duration_s"], "0.2", 0)
+    first = _draft_job(root, lab, lab.run_button, errors)
+    prior = saved(first)
+    path, = directory.iterdir()
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    assert prior["mass_kg"] == 300 and first.committing and first.published
+    lab.time_scale.set(3)
+    _select(lab.scenario_menu, "B")
+    edit(lab.maneuver_vars["duration_s"], "0.6", 0)
+    edit(lab.config_vars["mass_kg"], "310", 1)
+    root.update()
+    draft = lab._read_settings()
+    assert draft == replace(first.settings, config=replace(first.settings.config, mass_kg=310.0), duration_s=0.6)
+    assert draft.step_count == 60 and draft.output_step_s == 0.01
+    metrics = {k: v.get() for k, v in lab.metric_values.items()}
+    assert metrics["time"] == "0.030" and metrics["forward"] == f"{first.result[1][1].states[3].u_mps:.3f}"
+
+    def plots():
+        return [line.get_xydata().tobytes() for axis in lab.figure.axes for line in axis.lines]
+
+    previous = plots()
+    assert previous
+
+    def retained():
+        assert lab.settings is first.settings and lab.runs is first.result[1]
+        assert lab._read_settings() == draft and "Inputs changed" in lab.view_note.get()
+        assert lab.inspected_scenario.get() == "B" and lab.time_index.get() == lab.time_scale.get() == 3
+        assert lab.canvas.get_tk_widget().winfo_viewable() and plots() == previous
+        assert metrics == {k: v.get() for k, v in lab.metric_values.items()}
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+    attempts, workers = [], [first.worker]
+    staged = None
+    published_stamp = None
+    for phase in ("A", "B", "commit", "published"):
+        retained()
+        assert set(directory.iterdir()) == {path} and lab._comparison is None
+        assert lab.run_button.cget("state") == "normal" and lab.run_button.winfo_viewable()
+        late = phase == "published"
+        requested = not late
+        interior = phase in ("A", "B")
+        with _hold_creation(lab, phase) as reached:
+            lab.run_button.invoke()
+            job = lab._comparison
+            assert job is not None and job.worker is not None and job.settings == draft
+            workers.append(job.worker)
+            root.update_idletasks()
+            assert reached.wait(15), (phase, job.progress, errors)
+            if interior:
+                expected = f"Comparing {phase} · 20/60 steps"
+                until = time.monotonic() + 3
+                while lab.status.get() != expected and time.monotonic() < until and not errors:
+                    root.update()
+                    time.sleep(0.01)
+                assert lab.status_label.cget("text") == lab.status.get() == expected
+            # At the two filesystem boundaries do not pump the poller before
+            # invoking Cancel. The worker's commit decision must settle the race.
+            progress = job.progress
+            assert progress == ((phase, 20, 60) if interior else ("check B", 60, 60))
+            assert job.worker.is_alive() and job.result is None and not errors, errors
+            assert job.committing is late and not job.published and not job.cancel_requested
+            assert lab.run_button.cget("state") == "disabled"
+            button = lab.cancel_button
+            assert button.cget("text") == "Cancel" and button.cget("state") == "normal"
+            client = _lab_window(lab.window, phase)["client"]
+            cancel_button = _fitted(button, (phase, "Cancel"))
+            status_rect = _fitted(lab.status_label, (phase, "status"))
+            others = set(directory.iterdir()) - {path}
+            observed_path = None
+            if interior:
+                assert not others
+            else:
+                stage, = (p for p in others if p.is_dir())
+                assert stage.name.startswith(".lapsim-comparison-") and not stage.is_symlink()
+                if late:
+                    assert staged is not None and not list(stage.iterdir())
+                    destination = directory / (_creation_identity(staged)["run_id"] + ".json")
+                    assert others == {stage, destination} and destination.read_bytes() == staged
+                    observed_path = destination
+                else:
+                    assert others == {stage}
+                    staged_file, = stage.iterdir()
+                    assert staged_file.name == "record.json" and not staged_file.is_symlink()
+                    staged = staged_file.read_bytes()
+                    assert _creation_identity(staged)["mass_kg"] == 310
+                    observed_path = staged_file
+            stamp = observed_path.stat().st_mtime_ns if observed_path is not None else None
+            button.invoke()
+            assert button.cget("state") == "disabled" and job.cancel_requested is requested
+            assert lab.status.get() == ("Saving comparison…" if late else "Cancelling comparison…")
+            assert lab.status_label.cget("text") == lab.status.get()
+            assert lab._comparison is job and job.worker.is_alive() and job.result is None
+            retained()
+            if observed_path is not None:
+                assert (observed_path.read_bytes(), observed_path.stat().st_mtime_ns) == (staged, stamp)
+                if late:
+                    published_stamp = stamp
+        until = time.monotonic() + 15
+        while lab._comparison is job and not errors and time.monotonic() < until:
+            root.update()
+            time.sleep(0.01)
+        root.update()
+        assert not errors and lab._comparison is None and not job.worker.is_alive(), errors
+        assert lab.run_button.cget("state") == "normal" and lab.run_button.winfo_viewable()
+        assert not button.winfo_ismapped() and lab._read_settings() == draft
+        assert job.cancel_requested is job.cancelled is requested
+        assert job.committing is job.published is late and job.start_error is None
+        assert job.progress == ((phase, 21, 60) if interior else progress)
+        if not late:
+            assert job.result[:3] == (None, None, None) and isinstance(job.result[3], CancelledError)
+            assert lab.status.get().startswith("Comparison cancelled · nothing saved")
+            assert prior["run_id"][:12] in lab.status.get()
+            assert set(directory.iterdir()) == {path}
+            retained()
+        attempts.append({
+            "phase": phase, "progress": progress, "stopped": job.progress,
+            "cancel_requested": job.cancel_requested, "cancelled": job.cancelled,
+            "committing": job.committing, "published": job.published, "worker_exited": True,
+            "files": len(list(directory.iterdir())), "client": client,
+            "cancel_button": cancel_button, "status_rect": status_rect,
+        })
+    assert len(set(workers)) == 5 and all(not worker.is_alive() for worker in workers)
+    assert staged is not None and not lab.view_note.get() and lab.time_index.get() == 0
+    final = saved(job)
+    assert final == _creation_identity(staged) and final["run_id"] != prior["run_id"]
+    assert lab.runs is not first.result[1] and plots() != previous
+    lab.window.tk.call(lab.window.protocol("WM_DELETE_WINDOW"))
+    assert lab._closed and not lab.window.winfo_exists()
+    root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    assert app._closed and not app._owned_after_ids and not errors, errors
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    published = directory / (final["run_id"] + ".json")
+    assert set(directory.iterdir()) == {path, published}
+    assert (published.read_bytes(), published.stat().st_mtime_ns) == (staged, published_stamp)
+    print("CREATE_SAVED=" + json.dumps({
+        "prior": prior, "saved": final, "attempts": attempts,
+        "stamps": {path.stem: before[1], published.stem: published_stamp},
+        "stage": {k: final[k] for k in ("run_id", "sha256", "bytes")},
+        "cursor": {"scenario": "B", "index": 3}, "workers_drained": len(workers),
+        "draft_preserved": True, "prior_unchanged": True, "no_orphans": True,
+        "late_refused": True, "closed": True,
+    }, separators=(",", ":")))
+
+
+def _run(directory: Path, *, create_comparison: bool = False) -> None:
     # Windows may supply an 8.3 alias for the temp parent. Give both the
     # storage settings and the child cwd the same physical path.
     directory = directory.resolve(strict=True)
@@ -2793,12 +3104,15 @@ def _run(directory: Path) -> None:
     verify_job, after_launch = (
         _windows_supervisor() if os.name == "nt" and __name__ == "__main__" else (None, None)
     )
-    deadline = time.monotonic() + 160
+    deadline = time.monotonic() + (60 if create_comparison else 160)
 
     def run(*args):
         role = "replay-retained-lap" if args[0] == "-m" else args[1].removeprefix("--")
-        assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
-                        "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
+        if create_comparison:
+            assert role in {"create-child", "create-reopen"}
+        else:
+            assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
+                            "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
         started = time.monotonic()
         if verify_job:
             # The Windows timeout terminates the supervisor with its child.
@@ -2851,6 +3165,13 @@ def _run(directory: Path) -> None:
         return json.loads(row.removeprefix(prefix))
 
     script = str(Path(__file__).resolve())
+    if create_comparison:
+        creation = payload(run(script, "--create-child"), "CREATE_SAVED=")
+        reopened = payload(run(script, "--create-reopen"), "CREATE_REOPEN=")
+        assert creation.pop("stamps") == reopened.pop("stamps")
+        assert reopened["files_unchanged"] and all(creation[k] == reopened[k] for k in ("prior", "saved"))
+        print("LAB_CREATE=" + json.dumps({**creation, "reopen": reopened}, separators=(",", ":")))
+        return
     stopped = payload(run(script, "--stop"), "STOP=")
     output = run(script, "--child")
     assert "PASS desktop switch:" in output
@@ -3054,6 +3375,22 @@ if __name__ == "__main__":
     elif len(sys.argv) == 8 and sys.argv[1] == "--draft-reopen":
         import tkinter as tk
         _draft_reopen(tk.Tk(), *sys.argv[2:])
+    elif sys.argv[1:] == ["--create-child"]:
+        import tkinter as tk
+        desktop = tk.Tk()
+        try:
+            _create_comparison(desktop)
+        except BaseException:
+            try:
+                desktop.destroy()
+            except tk.TclError:
+                pass
+            raise
+    elif sys.argv[1:] == ["--create-reopen"]:
+        _reopen_creation()
+    elif sys.argv[1:] == ["--create-comparison"]:
+        with TemporaryDirectory(dir=Path.cwd()) as temp:
+            _run(Path(temp), create_comparison=True)
     elif len(sys.argv) == 1:
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp))

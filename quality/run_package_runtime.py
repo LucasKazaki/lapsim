@@ -861,7 +861,9 @@ there. Open the LapSim folder and double-click setup_lapsim.cmd. Wait for
 Double-click launch_lapsim.cmd to open the simulator and for later launches.
 
 To compare two torque allocations on one synthetic car, open Four-wheel
-lab and choose Compare A and B. When the save finishes, restart the app.
+lab and choose Compare A and B. Watch the step count while the lab runs
+and checks each trajectory. Cancel keeps your draft and the previous plot.
+Once saving starts, wait for the result. After a successful save, restart.
 In Four-wheel lab, choose Open saved A/B… and select Latest. For another
 file, choose Recent…, select a row and press Use ID. For older files,
 use Browse…. Choose Verify and plot to check the ID and replay both
@@ -1158,6 +1160,13 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 output / "desktop-switch.log",
                 timeout=180,
             )
+            run(
+                [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
+                 "--create-comparison"],
+                outside,
+                output / "desktop-create.log",
+                timeout=80,
+            )
         marker = source / ".venv/.lapsim-ready.json"
         previous = (marker.read_bytes(), marker.stat().st_mtime_ns)
         run(
@@ -1185,6 +1194,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
         "recipient_zip": recipient_zip,
         "windows_command_checks": True if desktop and os.name == "nt" else None,
         "desktop_switch_checked": True if desktop else None,
+        "comparison_creation_checked": True if desktop else None,
         "recipient_grid_inputs_match": True if desktop else None,
         "catalog_grid_inputs_match": True if desktop else None,
         "fused_grid_declared_inputs_match": True if desktop else None,

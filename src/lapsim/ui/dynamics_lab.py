@@ -7,6 +7,7 @@ import threading
 from concurrent.futures import CancelledError
 import tkinter as tk
 from dataclasses import dataclass, field
+from functools import partial
 from math import degrees, isfinite, radians
 from tkinter import messagebox
 from typing import TYPE_CHECKING, Any, Callable
@@ -118,7 +119,9 @@ class ManeuverSettings:
         )
 
 
-def run_maneuver_pair(settings: ManeuverSettings) -> tuple[PlanarRun, PlanarRun]:
+def run_maneuver_pair(
+    settings: ManeuverSettings, *, progress: Callable[[str, int, int], None] | None = None,
+) -> tuple[PlanarRun, PlanarRun]:
     """Run the same synthetic car/steering maneuver with two torque vectors."""
 
     starting_wheel_speed = settings.initial_speed_mps / settings.config.wheel_radius_m
@@ -136,6 +139,7 @@ def run_maneuver_pair(settings: ManeuverSettings) -> tuple[PlanarRun, PlanarRun]
                 (controls,) * settings.step_count,
                 settings.output_step_s,
                 environment=settings.environment,
+                progress=None if progress is None else partial(progress, scenario),
             )
         )
     return runs[0], runs[1]
@@ -234,15 +238,60 @@ class _ComparisonJob(_LabJob):
         self.settings = settings
         self.previous_status = previous_status
 
+        self._progress: tuple[str, int, int] | None = None
+        self.cancel_requested = False
+        self.cancelled = False
+        self.committing = False
+        self.published = False
+        self.save_warning: str | None = None
+
+    @property
+    def progress(self) -> tuple[str, int, int] | None:
+        with self._lock:
+            return self._progress
+
+    def request_cancel(self) -> bool:
+        with self._lock:
+            if (self.cancel_requested or self.committing
+                    or self._terminal is not None or self.start_error is not None):
+                return False
+            self.cancel_requested = True
+            return True
+
+    def _checkpoint(self, side: str, completed: int, total: int) -> None:
+        with self._lock:
+            self._progress = (side, completed, total)
+            if self.cancel_requested:
+                raise CancelledError
+
+    def _begin_commit(self) -> None:
+        # The worker and Tk contend only for this decision. Never hold the
+        # lock across disk I/O, even if the filesystem stalls or rejects it.
+        with self._lock:
+            if self.cancel_requested:
+                raise CancelledError
+            self.committing = True
+
+    def _published(self) -> None:
+        self.published = True
+
     def run(self) -> None:
         if not self.claim():
             return
         try:
-            self._terminal = (self._token, DynamicsLab._compare_and_save(self.settings, self.source_run_id))
+            if self.cancel_requested:
+                result = (None, None, None, CancelledError())
+            else:
+                result = DynamicsLab._compare_and_save(self.settings, self.source_run_id, job=self)
         except BaseException as error:
             # Keep even an interrupted worker's failure tied to this job.
-            self._terminal = (self._token, (None, None, None, error))
+            with self._lock:
+                self._terminal = (self._token, (None, None, None, error))
             raise
+        with self._lock:
+            self.cancelled = (self.cancel_requested and not self.committing
+                              and isinstance(result[3], CancelledError))
+            self._terminal = (self._token, result)
 
 
 class DynamicsLab:
@@ -418,6 +467,12 @@ class DynamicsLab:
             font=FONT_BOLD, relief="raised", bd=1, pady=5,
         )
         self.run_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        self.cancel_button = tk.Button(
+            sidebar, text="Cancel", command=self._cancel_comparison, state="disabled",
+            font=FONT_BOLD, relief="raised", bd=1, pady=5,
+        )
+        self.cancel_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        self.cancel_button.grid_remove()
         x11 = self.window.tk.call("tk", "windowingsystem") == "x11"
         for widget in (scroll_canvas, panel, *self._walk_widgets(panel)):
             widget.bind(
@@ -897,6 +952,34 @@ class DynamicsLab:
             return
         self._launch_job(_ComparisonJob(settings, self.status.get(), self.source_run_id))
 
+    def _cancel_comparison(self) -> None:
+        job = self._comparison
+        if self._closed or self._close_requested or not isinstance(job, _ComparisonJob):
+            return
+        self.cancel_button.configure(state="disabled")
+        if job.request_cancel():
+            self.status.set("Cancelling comparison…")
+        elif job.committing:
+            self.status.set("Saving comparison…")
+
+    def _show_comparison_progress(self, job: _ComparisonJob) -> None:
+        if job.cancel_requested:
+            return
+        if job.committing:
+            self.cancel_button.configure(state="disabled")
+            self.status.set("Saving comparison…")
+            return
+        progress = job.progress
+        if progress is None:
+            return
+        phase, completed, total = progress
+        if phase == "check B" and completed == total:
+            self.status.set("Preparing comparison record…")
+        else:
+            action = "Checking" if phase.startswith("check ") else "Comparing"
+            side = phase.removeprefix("check ")
+            self.status.set(f"{action} {side} · {completed}/{total} steps")
+
     def _launch_job(self, job: _ComparisonJob | _HistoryJob) -> None:
         # Root and lab shutdown both wait on this owner until Thread.run exits.
         self._comparison = job
@@ -907,7 +990,10 @@ class DynamicsLab:
             if self._history is not None:
                 self._history.busy(True, job.request_cancel)
         else:
-            self.status.set("Calculating two four-wheel maneuvers…")
+            self.run_button.grid_remove()
+            self.cancel_button.configure(state="normal")
+            self.cancel_button.grid()
+            self.status.set("Starting comparison…")
         try:
             job.worker = threading.Thread(target=job.run, daemon=True)
             job.worker.start()
@@ -925,9 +1011,13 @@ class DynamicsLab:
         self.result_queue.put(self._compare_and_save(settings, self.source_run_id))
 
     @staticmethod
-    def _compare_and_save(settings: ManeuverSettings, source_run_id: str | None = None):
+    def _compare_and_save(
+        settings: ManeuverSettings, source_run_id: str | None = None, *,
+        job: _ComparisonJob | None = None,
+    ):
         try:
-            runs = run_maneuver_pair(settings)
+            progress = job._checkpoint if job is not None else None
+            runs = run_maneuver_pair(settings, progress=progress)
             record = capture_dynamics_comparison(
                 config=settings.config,
                 environment=settings.environment,
@@ -939,15 +1029,20 @@ class DynamicsLab:
                 run_b=runs[1],
                 equal_total_required=settings.equal_total_required,
                 source_run_id=source_run_id,
+                progress=progress,
             )
             path = default_dynamics_run_directory() / f"{record.run_id}.json"
-            if source_run_id is None:
-                record.save(path)
-            else:
-                # The desktop publisher verifies staged bytes and refuses an
-                # occupied name, even if a file appeared after verification.
-                from lapsim.desktop import _publish_lap_report
-                _publish_lap_report(path, record.to_dict())
+            try:
+                record.save(
+                    path, exclusive=source_run_id is not None,
+                    before_commit=job._begin_commit if job is not None else None,
+                    after_commit=job._published if job is not None else None,
+                )
+            except Exception as error:
+                if job is None or not job.published:
+                    raise
+                # A cleanup failure after publication cannot unsave the file.
+                job.save_warning = f"Temporary file cleanup failed: {error}"
             return settings, runs, record.run_id, None
         except Exception as error:
             return None, None, None, error
@@ -961,7 +1056,9 @@ class DynamicsLab:
             if job is None or job.starting:
                 return
             if job.worker is not None and job.worker.is_alive():
-                if isinstance(job, _HistoryJob) and not self._close_requested:
+                if isinstance(job, _ComparisonJob) and not self._close_requested:
+                    self._show_comparison_progress(job)
+                elif isinstance(job, _HistoryJob) and not self._close_requested:
                     view = self._history
                     progress = job.progress
                     if view is not None and progress is not None and not job.cancel_requested:
@@ -973,6 +1070,8 @@ class DynamicsLab:
             ):
                 self.status.set("Worker exited without a matching result · save outcome unknown")
                 return
+            if isinstance(job, _ComparisonJob):
+                self.cancel_button.configure(state="disabled")
             # Keep the owner through any nested Tk loop in a result dialog.
             try:
                 if isinstance(job, _HistoryJob):
@@ -985,6 +1084,9 @@ class DynamicsLab:
                     if self._close_requested:
                         self.close()
                     else:
+                        if isinstance(job, _ComparisonJob):
+                            self.cancel_button.grid_remove()
+                            self.run_button.grid()
                         self.run_button.configure(state="normal")
                         if self.history_button is not None:
                             self.history_button.configure(state="normal")
@@ -1010,6 +1112,14 @@ class DynamicsLab:
             view.finish(job.result, None)
 
     def _present_comparison(self, job: _ComparisonJob) -> None:
+        if job.cancelled:
+            text = "Comparison cancelled · nothing saved"
+            if self.runs is not None and not job.previous_status.startswith(text):
+                text += " · Previous: " + job.previous_status
+            elif self.runs is not None:
+                text = job.previous_status
+            self.status.set(text)
+            return
         if job.start_error is not None:
             detail = f"Could not start comparison. Try again. {job.start_error}"
             self.status.set(job.previous_status if self.runs is not None else detail)
@@ -1040,6 +1150,8 @@ class DynamicsLab:
                 # A display failure cannot undo a save or justify another one.
                 self.settings, self.runs, index, limit = previous
                 detail = f"Saved {record_id[:12]}, but the new view failed: {failure}"
+                if job.save_warning:
+                    detail += "\n" + job.save_warning
                 if not all(run.road_valid for run in runs):
                     detail += "\nINVALID ROAD DOMAIN · A/B ranking withheld"
                 try:
@@ -1075,6 +1187,9 @@ class DynamicsLab:
                     f"B − A {yaw_b - yaw_a:+.2f}°/s · "
                     f"max equation residual {residual:.2e} W · saved {record_id[:12]}"
                 )
+
+            if job.save_warning and not self._closed:
+                messagebox.showwarning("Comparison saved", job.save_warning, parent=self.window)
 
     def _theme_colors(self) -> tuple[str, str]:
         return ("#000000", "#ffffff") if self.is_dark.get() else ("#ffffff", "#000000")
