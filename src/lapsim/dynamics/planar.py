@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import atan2, ceil, cos, hypot, isfinite, pi, sin
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .conditions import DEFAULT_PLANAR_ENVIRONMENT, PlanarEnvironment
 
@@ -749,21 +749,34 @@ def run_planar_dynamics(
     dt_s: float,
     *,
     environment: PlanarEnvironment | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> PlanarRun:
-    """Run held controls and retain invalid road-query status from RK stages."""
+    """Run held controls and retain invalid road-query status from RK stages.
+
+    Optional progress reports (completed holds, total) starting at zero.
+    A callback exception interrupts the run without returning a partial result.
+    """
 
     conditions = DEFAULT_PLANAR_ENVIRONMENT if environment is None else environment
     if not isinstance(conditions, PlanarEnvironment):
         raise TypeError("environment must be PlanarEnvironment or None")
     if not isfinite(dt_s) or dt_s <= 0.0:
         raise ValueError("dt_s must be finite and positive")
-    if len(controls) > MAX_RUN_STEPS:
+    total = len(controls)
+    if total > MAX_RUN_STEPS:
         raise ValueError("controls sequence is too long")
-    if len(controls) * ceil(dt_s / config.integration_step_limit_s) > MAX_INTERNAL_SUBSTEPS:
+    if total * ceil(dt_s / config.integration_step_limit_s) > MAX_INTERNAL_SUBSTEPS:
         raise ValueError("run requests too many internal integration steps")
     states = [initial_state]
     evaluations: list[PlanarEvaluation] = []
     invalid_road_queries = 0
+    if progress is not None:
+        # The observer may own the original list. Freeze the bounded sequence
+        # before handing it control so it cannot add or drop an approved hold.
+        controls = tuple(controls)
+        if len(controls) != total:
+            raise ValueError("controls length changed before integration")
+        progress(0, total)
     for command in controls:
         evaluation = evaluate_planar_dynamics(
             config, states[-1], command, environment=conditions
@@ -775,6 +788,8 @@ def run_planar_dynamics(
         )
         invalid_road_queries += invalid_in_substeps
         states.append(next_state)
+        if progress is not None:
+            progress(len(states) - 1, total)
     invalid_road_queries += _road_invalid_queries_at_state(
         config, states[-1], conditions
     )

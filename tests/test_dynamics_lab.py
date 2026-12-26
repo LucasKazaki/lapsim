@@ -38,7 +38,7 @@ def test_history_worker_starts_once_even_if_entry_is_late(monkeypatch) -> None:
 
     calls = []
 
-    def read(run_id):
+    def read(run_id, *, progress):
         calls.append(run_id)
         return "verified", {"run_id": run_id}
 
@@ -54,6 +54,52 @@ def test_history_worker_starts_once_even_if_entry_is_late(monkeypatch) -> None:
     retry.run()
     assert calls == ["b" * 64]
     assert retry.result == ("verified", {"run_id": "b" * 64})
+
+
+def test_cancel_before_history_claim_skips_reader(monkeypatch) -> None:
+    from lapsim.ui import dynamics_lab
+
+    job = dynamics_lab._HistoryJob("a" * 64)
+    monkeypatch.setattr(dynamics_lab, "verify_lab_record", lambda *a, **kw: pytest.fail("read"))
+    assert job.request_cancel()
+    assert not job.request_cancel()
+    job.run()
+    assert job.cancelled and not job.request_cancel()
+    assert job.result is job.error is job.progress is None
+
+
+@pytest.mark.parametrize("after_last_step", [False, True])
+def test_cancel_owns_history_until_acknowledged(monkeypatch, after_last_step) -> None:
+    from lapsim.ui import dynamics_lab
+
+    job = dynamics_lab._HistoryJob("a" * 64)
+
+    def read(run_id, *, progress):
+        progress("A", 1, 1)
+        progress("B", int(after_last_step), 1)
+        assert job.progress == ("B", int(after_last_step), 1)
+        assert job.request_cancel() and not job.request_cancel()
+        assert not job.cancelled and job.result is None
+        if not after_last_step:
+            progress("B", 1, 1)
+            pytest.fail("worker continued after the cancellation checkpoint")
+        return "verified", {"run_id": run_id}
+
+    monkeypatch.setattr(dynamics_lab, "verify_lab_record", read)
+    job.run()
+    assert job.cancelled and job.progress == ("B", 1, 1)
+    assert job.result is job.error is None
+
+
+def test_completed_history_cannot_be_relabelled_as_cancelled(monkeypatch) -> None:
+    from lapsim.ui import dynamics_lab
+
+    job = dynamics_lab._HistoryJob("b" * 64)
+    result = ("verified", {"run_id": job.run_id})
+    monkeypatch.setattr(dynamics_lab, "verify_lab_record", lambda run_id, *, progress: result)
+    job.run()
+    assert not job.request_cancel()
+    assert not job.cancelled and not job.cancel_requested and job.result is result
 
 
 def test_default_pair_uses_same_total_request_and_initial_state() -> None:

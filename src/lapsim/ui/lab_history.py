@@ -329,6 +329,7 @@ class LabHistory:
         open_draft: Callable[[tuple[str, ManeuverSettings]], bool] | None = None,
     ) -> None:
         self._submit = submit
+        self._cancel: Callable[[], bool] | None = None
         self._open_draft = open_draft
         self._draft: tuple[str, ManeuverSettings] | None = None
         self._busy = False
@@ -368,6 +369,9 @@ class LabHistory:
         self.verify_button.pack(side="left")
         self.copy_button = tk.Button(actions, text="Copy ID", command=self._copy)
         self.copy_button.pack(side="left", padx=8)
+        self.cancel_button = tk.Button(
+            actions, text="Cancel", command=self._request_cancel, state="disabled",
+        )
         self.status = tk.StringVar(self.window, "Choose a saved comparison or paste its full ID.")
         self.status_label = tk.Label(
             actions, textvariable=self.status, anchor="w", justify="left", wraplength=370,
@@ -607,11 +611,33 @@ class LabHistory:
             else:
                 self.status.set("Copied the run ID from the entry.")
 
-    def busy(self, active: bool) -> None:
+    def busy(self, active: bool, cancel: Callable[[], bool] | None = None) -> None:
         self._busy = active
+        self._cancel = cancel if active else None
         self._controls()
         if active:
-            self._previous("Verifying the saved comparison and replaying A and B…")
+            self._previous("Checking saved comparison…")
+        if self._cancel is not None:
+            self.cancel_button.configure(state="normal")
+            self.cancel_button.pack(side="left", before=self.status_label, padx=(0, 8))
+        else:
+            self.cancel_button.configure(state="disabled")
+            self.cancel_button.pack_forget()
+
+    def show_progress(self, side: str, completed: int, total: int) -> None:
+        if self._cancel is not None and self._live():
+            self.status.set(f"Verifying {side} · {completed}/{total} steps")
+
+    def _request_cancel(self) -> None:
+        cancel = self._cancel
+        if cancel is not None:
+            self._cancel = None
+            self.cancel_button.configure(state="disabled")
+            if cancel():
+                self.status.set("Cancelling verification…")
+
+    def cancelled(self) -> None:
+        self._previous("Verification cancelled.")
 
     def finish(self, result: tuple[str, dict] | None, error: str | None) -> bool:
         if not self._live():

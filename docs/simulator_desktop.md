@@ -762,6 +762,18 @@ intact. Use **Copy ID** to reuse the ID in the entry. The two plotted paths
 show position in metres. The yaw-rate comparison uses degrees per second,
 with the final difference computed as B minus A.
 
+During a long verification the status shows which trajectory is running and
+how many simulation steps have finished. For example, **Verifying B ·
+200/800 steps** means that A has finished replaying and B is a quarter of
+the way through its saved controls. The final file check still has to pass.
+
+Choose **Cancel** beside the status to stop verification. The lab waits
+for the current step or file check and for the worker to exit before
+enabling the controls again. **Verification cancelled.** leaves your edits,
+saved files, previous plot and time cursor intact. Choose **Verify and plot**
+to restart from A. If the result was already complete when you clicked,
+the lab reports that outcome.
+
 To try a variation, check the full ID in the verified summary and choose
 **New comparison**. A separate lab opens with a copy of the verified
 settings. Your first lab keeps its edits. Close the copy before running
