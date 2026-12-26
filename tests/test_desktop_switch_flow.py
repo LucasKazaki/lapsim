@@ -497,6 +497,8 @@ def _step_laps(root, app, runs, errors, ordinary, record, evidence):
         assert restored["client"] == before["client"] and restored["panel"] == before["panel"]
         assert evidence["states"]["resize"]["canvas"] != restored["canvas"]
 
+    next_display_ms = []
+
     def advance(count, through):
         idle()
         step.invoke()
@@ -504,6 +506,7 @@ def _step_laps(root, app, runs, errors, ordinary, record, evidence):
         assert job is not None and job.kind == "single" and job.worker is not None
         cells = []
         for number in range(1, through + 1):
+            started = time.monotonic()
             if number > 1:
                 step.invoke()
             cleared()
@@ -512,6 +515,8 @@ def _step_laps(root, app, runs, errors, ordinary, record, evidence):
             root.update_idletasks()
             sample = job.accepted
             cell = read_cell(job, sample, number)
+            if number > 1:
+                next_display_ms.append(round(1000 * (time.monotonic() - started), 3))
             if number == 5:
                 resize_held(job, sample, cell)
             if number <= count:
@@ -572,6 +577,8 @@ def _step_laps(root, app, runs, errors, ordinary, record, evidence):
     assert restarted.accepted.speed_mps == result["accepted_speed_mps"]
     assert app._last_result.pack_energy_kwh == result["pack_energy_kwh"]
     assert layout["panel_on_screen"] and layout["button_centers_on_screen"], layout
+    assert len(next_display_ms) == 91
+    evidence["next_display_ms"] = next_display_ms
     locator = dict(
         **layout, run_id=receipt.run_id, file_sha256=receipt.file_sha256,
         samples=[frames[n] for n in (1, 2, 3, 4, 5, 83, 90)],
@@ -2232,6 +2239,12 @@ def _run(directory: Path) -> None:
         assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
                         "compare-profile", "replay-retained-lap", "paired"}
         started = time.monotonic()
+        if verify_job:
+            # The Windows timeout terminates the supervisor with its child.
+            # Retain the launch boundary even if no exit observation follows.
+            print("WINDOWS_STAGE=" + json.dumps(dict(
+                role=role, remaining_ms=round(1000 * (deadline - started), 3),
+            )), flush=True)
         live = None
         with subprocess.Popen(
             [sys.executable, *flags, "-B", "-X", "utf8", *args],

@@ -5300,6 +5300,7 @@ class LapSimDesktop:
             self._handling_result = False
 
     def _process_result(self) -> None:
+        previous_step = self._displayed_step
         try:
             self._poll_live_progress()
         except Exception:
@@ -5312,8 +5313,17 @@ class LapSimDesktop:
         if job is not None and (
             job.prompting or (job.worker is not None and job.worker.is_alive())
         ):
+            # A rapid Next click just after a new frame should not wait a full
+            # idle poll. Use one short follow-up on this same chain. Leaving a
+            # cell on screen returns to the ordinary interval, with no advance.
+            step = self._displayed_step
+            fresh_hold = (
+                step is not None and step is not previous_step and step is job.accepted
+                and job.stepping and job.paused and not job.prompting
+                and not job.closing and not job.stop_requested
+            )
             # Even a posted save receipt does not mean Thread.run has returned.
-            self._schedule_after(100, self._poll_result)
+            self._schedule_after(25 if fresh_hold else 100, self._poll_result)
             return
         try:
             event = self.result_queue.get_nowait()
