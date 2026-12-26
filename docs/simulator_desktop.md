@@ -762,6 +762,17 @@ intact. Use **Copy ID** to reuse the ID in the entry. The two plotted paths
 show position in metres. The yaw-rate comparison uses degrees per second,
 with the final difference computed as B minus A.
 
+To try a variation, check the full ID in the verified summary and choose
+**New comparison**. A separate lab opens with a copy of the verified
+settings. Your first lab keeps its edits. Close the copy before running
+to discard it without saving. To keep a new result, choose **Compare A
+and B** in the copy. Even unchanged inputs get a new record with its own
+ID. Its summary shows **Settings copied from** and the original ID.
+
+Editing the ID or failing verification disables the copy action. Verify
+the intended file again to enable it. Setups that cannot be represented
+exactly in the editor stay view-only. See [copying a verified setup](four_wheel_dynamics.md#copy-a-verified-setup).
+
 Choose **Wheel forces** to inspect both allocations. The slider and
 **Previous** and **Next** move through the saved samples. Wheel-frame
 forces are in newtons, with positive forward and left directions. Grip

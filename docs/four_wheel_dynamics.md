@@ -150,6 +150,36 @@ battery draw. Out-of-domain runs retain diagnostics with the difference withheld
 A missing domain means coverage is unknown. Runtime details describe provenance
 and a content hash alone cannot authenticate the author.
 
+### Copy a verified setup
+
+Choose **New comparison** after **Verify and plot**. Check the short
+source ID in the new window title against the full ID in the verified
+report. The new lab uses the settings that were verified in memory.
+It starts with empty plots. Closing this window before comparing discards
+only the copy. The original file and the first lab's unsaved inputs stay
+where they were.
+
+For a controlled comparison, first run **Compare A and B** without
+editing. Reopen the new result and compare the trajectories. Then edit
+one input such as mass and run again. Each run in the copy saves a
+separate file. Both identify the verified source under **Settings copied
+from**. Verification checks each record independently, even when the
+source is no longer available.
+
+The editor recovers duration from interval count and step, and converts
+front steering back to degrees only if the angle round-trips exactly.
+Inputs outside the editor, such as a custom road domain or a different
+material ID, remain available for inspection only. This also applies to
+API records that use integers in decimal input fields, since rewriting
+320 as 320.0 would change the input hash. Selecting another file
+or changing the ID requires fresh verification before copying.
+
+Copied comparisons add an optional `derived_from` object to the v1 record.
+The content hash covers the parent `run_id` and a fresh `comparison_id`
+for each calculation. This records the origin claimed by the file. It
+cannot authenticate the parent. New copies require exclusive publication
+on a filesystem supporting hard links. An occupied output path is refused.
+
 ### Inspect the saved wheel forces
 
 Open **Wheel forces** under the plots. Drag the time slider, or use

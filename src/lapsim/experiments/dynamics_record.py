@@ -15,6 +15,7 @@ from math import isclose, isfinite
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 from typing import Any, Sequence
 from uuid import uuid4
@@ -32,6 +33,8 @@ from lapsim.dynamics import (
     evaluate_planar_dynamics,
     run_planar_dynamics,
 )
+
+from .run_record import _reject_duplicate_keys
 
 
 DYNAMICS_RECORD_SCHEMA_VERSION = 1
@@ -225,6 +228,18 @@ def _validate_serialized_payload(
 ) -> None:
     """Reject a damaged or internally contradictory record after hash checking."""
 
+    # Ordinary v1 records have no parent. Derived records bind the selected
+    # content ID and a fresh comparison ID without changing either trajectory.
+    if "derived_from" in payload:
+        link = payload["derived_from"]
+        if (
+            not isinstance(link, dict) or set(link) != {"run_id", "comparison_id"}
+            or not isinstance(link["run_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", link["run_id"])
+            or not isinstance(link["comparison_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", link["comparison_id"])
+        ):
+            raise ValueError("invalid comparison lineage")
     try:
         inputs = payload["inputs"]
         config = PlanarVehicleConfig(**inputs["vehicle_config"])
@@ -384,7 +399,9 @@ class DynamicsComparisonRecord:
     @classmethod
     def load(cls, path: str | Path) -> DynamicsComparisonRecord:
         with Path(path).open("r", encoding="utf-8") as stream:
-            payload = json.load(stream, parse_constant=_reject_json_constant)
+            payload = json.load(
+                stream, parse_constant=_reject_json_constant, object_pairs_hook=_reject_duplicate_keys,
+            )
         if (
             not isinstance(payload, dict)
             or type(payload.get("schema_version")) is not int
@@ -404,6 +421,7 @@ def capture_dynamics_comparison(
     initial_state: PlanarState, controls_a: Sequence[PlanarControls],
     controls_b: Sequence[PlanarControls], output_step_s: float,
     run_a: PlanarRun, run_b: PlanarRun, equal_total_required: bool = True,
+    source_run_id: str | None = None,
 ) -> DynamicsComparisonRecord:
     """Freeze exact A/B commands and all time-aligned model outputs."""
 
@@ -452,6 +470,8 @@ def capture_dynamics_comparison(
             ],
         },
     }
+    if source_run_id is not None:
+        payload["derived_from"] = {"run_id": source_run_id, "comparison_id": uuid4().hex}
     # The typed runs have already been replayed by _validate_run_inputs.
     _validate_serialized_payload(payload, verify_replay=False)
     return DynamicsComparisonRecord(_content_id(payload), _canonical_json(payload))
