@@ -63,6 +63,14 @@ class SavedCarProfile:
         )
 
 
+class UnconfirmedCopy(OSError):
+    """A specific new car was published but its save could not be verified."""
+
+    def __init__(self, message: str, candidate: SavedCarProfile) -> None:
+        super().__init__(message)
+        self.candidate = candidate
+
+
 class ProfileStore:
     """Versioned local profile store with validated, atomic writes."""
 
@@ -131,7 +139,10 @@ class ProfileStore:
     ) -> SavedCarProfile:
         profiles, clean_name = self._prepare_copy(name, setup, expected)
         profile = self._new_profile(clean_name, setup, profiles)
-        self._write([*profiles, profile], expected={p.profile_id: p for p in profiles})
+        self._write(
+            [*profiles, profile], expected={p.profile_id: p for p in profiles},
+            new_copy=deepcopy(profile),
+        )
         return profile
 
     @staticmethod
@@ -258,7 +269,7 @@ class ProfileStore:
 
     def _write(
         self, profiles: list[SavedCarProfile], *, expected: dict[str, SavedCarProfile],
-        before_publish: Callable[[], None] | None = None,
+        before_publish: Callable[[], None] | None = None, new_copy: SavedCarProfile | None = None,
     ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         document = {
@@ -271,6 +282,7 @@ class ProfileStore:
         )
         stage = Path(file.name)
         owner = None
+        published = False
         try:
             with file:
                 owner = os.fstat(file.fileno())
@@ -288,14 +300,17 @@ class ProfileStore:
                 ):
                     raise OSError("Could not verify the staged Garage.")
                 stage.replace(self.path)
-                try:
-                    if self.path.read_bytes() != raw:
-                        raise ValueError("Published Garage bytes differ.")
-                except (OSError, ValueError) as error:
-                    raise OSError(
-                        "Garage written but could not be verified. Check the file before trying again."
-                    ) from error
+                published = True
+                if self.path.read_bytes() != raw:
+                    raise ValueError("Published Garage bytes differ.")
         except BaseException as error:
+            # Include errors leaving the writer guard, but never report a copy
+            # for a failed staging write, stale store, busy lock or failed replace.
+            if published and isinstance(error, (OSError, ValueError)):
+                warning = "Garage written but could not be verified. Check the file before trying again."
+                if new_copy is not None:
+                    raise UnconfirmedCopy(warning, new_copy) from error
+                raise OSError(warning) from error
             if owner is not None:
                 try:
                     if os.path.samestat(owner, stage.lstat()):
@@ -327,10 +342,10 @@ def save_profile_copy(
     try:
         reloaded = store.list_profiles()
     except (OSError, ValueError) as error:
-        raise OSError(warning) from error
+        raise UnconfirmedCopy(warning, requested) from error
     if (
         saved != requested or len(reloaded) != len(expected) + 1
         or {p.profile_id: p for p in reloaded} != {**expected, saved.profile_id: requested}
     ):
-        raise OSError(warning)
+        raise UnconfirmedCopy(warning, requested)
     return reloaded
