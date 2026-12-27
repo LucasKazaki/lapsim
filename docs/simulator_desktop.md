@@ -127,16 +127,30 @@ new name. **Discard** lets you exit without saving them. **Cancel** keeps
 the desktop open, including unfinished text. After stopping a lap, wait for
 the worker to exit and close again to see these choices.
 
-If you also have unsaved Four-wheel inputs, LapSim asks about the Garage
-first, then each edited lab. Cancelling any prompt leaves all the edits in
-place and writes no new profiles or drafts. A completed lap that you asked
-LapSim to finish saving is already on disk.
+If you also have unsaved Centerline settings or Four-wheel inputs, LapSim
+reviews Garage edits first, then the Centerline setup, then each edited lab.
+Cancelling any prompt leaves all edits in place and saves none of these
+choices. A completed lap you asked LapSim to finish saving stays on disk.
 
-**Delete saved** asks what to do with edits before it asks you to confirm
-the named car. **Save copy** keeps the edits under a new name and selects
-that copy. **Discard** or deleting an unedited car selects the built-in Prius.
-Only the final **Delete** button writes the change. **Cancel** at either step
-keeps the original and your edits. Saved laps stay on disk.
+### Check which setups use a car before deleting it
+
+Choose **Delete saved** for the selected Garage car. If **Keep saved
+profile** opens, the list shows the name and short ID of each Centerline
+setup that uses this car. **Cancel** returns to your edits. The car must
+stay available for those setups to reopen. Even a new car with exactly the
+same name and values gets a different ID.
+
+If the list shows **Unavailable**, LapSim could not reliably identify the
+source car for a setup file. Deletion stays blocked. Check the listed file
+in `centerline_setups` beside `car_profiles.json` against your backup.
+Keep the original files and use one Garage editor at a time.
+
+For an unreferenced car, review any edits, then confirm the named car.
+**Save copy** keeps the edits under a new name and selects that copy.
+**Discard** or deleting an unedited car selects the built-in Prius. Only
+the final **Delete** button writes the change. If the saved setups change
+during confirmation, cancel and start the review again. Saved laps,
+other cars and setup files stay on disk.
 
 If the desktop reports **Saved profiles unavailable**, the built-in profiles
 still work. Save and Delete are disabled to protect the file. Back up the

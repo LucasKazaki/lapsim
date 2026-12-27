@@ -2397,7 +2397,8 @@ def _switch_pair(root, app, stock, loaded, saved, *, deleting=False):
     )))
 
 
-def _delete_choice(root, app, selected, action, final=None, *, name=None, refusal=None, damage=None):
+def _delete_choice(root, app, selected, action, final=None, *, name=None, refusal=None, damage=None,
+                   setup_change=None):
     """Drive the real two decisions and check the file before each consent."""
     import tkinter as tk
 
@@ -2436,7 +2437,10 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
             widgets = [message, buttons["delete"], buttons["cancel"]]
             if choices:
                 notice = app.delete_notice.get()
-                assert ("changed" if damage == "changed" else "Cannot read") in notice, notice
+                if setup_change is not None:
+                    assert "Centerline setups changed" in notice, notice
+                else:
+                    assert ("changed" if damage == "changed" else "Cannot read") in notice, notice
                 label, = (w for w in _descendants(dialog) if isinstance(w, tk.Label) and w.cget("text") == notice)
                 widgets.append(label)
             if any(not w.winfo_viewable() or w.winfo_width() < w.winfo_reqwidth()
@@ -2454,6 +2458,14 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
             assert buttons["delete"].cget("text") == "Delete" and buttons["cancel"].cget("text") == "Cancel"
             assert buttons["cancel"].cget("state") == "normal"
             assert buttons["delete"].cget("state") == ("disabled" if choices else "normal")
+            if setup_change is not None and not choices:
+                assert damage is None and final == "cancel"
+                setup_change()
+                buttons["delete"].invoke()
+                unchanged()
+                choices.append("refused")
+                root.after(15, answer, replies)
+                return
             if damage is not None and not choices:
                 # Only the fixture edits this temporary file. Do it after the
                 # named confirmation maps, then require refusal through Cancel.
@@ -2486,9 +2498,12 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
 
     deadline = time.monotonic() + 5
     _switch_profile(root, app, None, action, name=name, refusal=refusal, unchanged=unchanged, delete_request=request)
-    assert not errors and choices == ([] if final is None else (["refused", "cancel"] if damage else [final])), (
-        action, final, errors, choices,
-    )
+    if setup_change is not None:
+        assert not errors and choices == ["refused", "cancel"], (errors, choices)
+    else:
+        assert not errors and choices == ([] if final is None else (["refused", "cancel"] if damage else [final])), (
+            action, final, errors, choices,
+        )
     if final != "delete":
         unchanged()
         if damage:
@@ -2504,6 +2519,117 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
     assert app.status_label.cget("text") == app.status_text.get() == status, app.status_text.get()
     confirmation, = messages
     return confirmation
+
+
+def _dependency_folder():
+    folder = _delete_home() / "local/LapSim/centerline_setups"
+    assert folder.resolve() == folder
+    return folder
+
+
+def _save_dependency(root, app, profile, name, cells):
+    """Bind a genuine setup, including edits, to its selected Garage source."""
+    folder = _dependency_folder()
+    assert app.profile_store.path.parent == folder.parent
+    prior, store = _edit_snapshot(folder), _current_stamp(app.profile_store.path)
+    fields = {key: value.get() for key, value in app.inputs.items()}
+    parts = (app.profile_id_to_display[profile.profile_id], f"{cells} cells", fields["mass_kg"])
+    _setup_dialog(root, app, "save", dependency=(name, parts))
+    after = _edit_snapshot(folder)
+    path, = after.keys() - prior.keys()
+    raw, _ = after.pop(path)
+    assert after == prior and _current_stamp(app.profile_store.path) == store
+    assert path.name == sha256(raw).hexdigest() + ".json"
+    data = json.loads(raw)
+    assert data["name"] == name and data["format"] == "lapsim.centerline.v1"
+    assert data["setup"]["profile_id"] == profile.profile_id and data["setup"]["cells"] == cells
+    assert data["setup"]["inputs"] == fields
+    return path
+
+
+def _keep_dependency(root, app, selected, matches, *, damaged=None, switch_to=None):
+    """The first modal must explain the block, even for a car with unsaved edits."""
+    import tkinter as tk
+
+    button = app.delete_profile_button
+    _show_setting(app, {}, "delete", button)
+    assert button.cget("state") == "normal" and button.cget("text") == "Delete saved"
+    assert app.profile_display_to_id[app.profile_var.get()] == selected.profile_id
+    folder = _dependency_folder()
+    setups, store = _edit_snapshot(folder), _current_stamp(app.profile_store.path)
+    signature, profiles = app._run_input_signature(), app.saved_profiles.copy()
+    errors, answers = [], []
+    deadline = time.monotonic() + 5
+
+    def dismiss():
+        if not errors:
+            errors.append("Unexpected nested prompt or unresolved dependency review")
+        for prompt in (app.profile_switch_dialog, app.delete_dialog):
+            if prompt is not None and prompt.winfo_exists():
+                prompt.tk.call(prompt.protocol("WM_DELETE_WINDOW"))
+
+    def answer():
+        nonlocal pending
+        dialog = app.delete_dialog
+        try:
+            assert app.profile_switch_dialog is None, "Unexpected car-edit prompt before dependency review"
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Dependency review did not map and fit")
+            if dialog is None or not dialog.winfo_viewable() or dialog.grab_current() is not dialog:
+                pending = root.after(15, answer)
+                return
+            assert dialog.title() == "Keep saved profile" and set(app.delete_buttons) == {"cancel"}
+            cancel, message, body = app.delete_buttons["cancel"], app.delete_message, app.delete_dependencies
+            if (not body.winfo_viewable() or min(body.winfo_width(), body.winfo_height()) <= 1
+                    or any(not w.winfo_viewable() or w.winfo_width() < w.winfo_reqwidth()
+                           or w.winfo_height() < w.winfo_reqheight() for w in (message, cancel))):
+                pending = root.after(15, answer)
+                return
+            for widget in (message, body, cancel):
+                assert widget.winfo_toplevel() is dialog
+                _fitted(widget, "Keep saved profile", natural=widget is not body)
+            assert cancel.cget("text") == "Cancel" and cancel.cget("state") == "normal"
+            assert [w for w in _descendants(dialog) if isinstance(w, tk.Button)] == [cancel]
+            assert body.cget("state") == "disabled"
+            rows = body.get("1.0", "end-1c").splitlines()
+            heading = f"Keep “{selected.name}”\n"
+            if damaged is not None:
+                heading += "Cannot check 1 setup file."
+                assert rows[0] == f"Unavailable · {damaged.name}"
+            else:
+                heading += ("1 saved setup uses this car." if len(matches) == 1
+                            else f"{len(matches)} saved setups use this car.")
+                assert sorted(rows) == sorted(f"{p.stem[:12]} · {name}" for p, name in matches.items())
+            assert message.cget("text") == heading, message.cget("text")
+            # X11 may map the Text before it has laid out the visible lines.
+            if not all(body.bbox(f"{line}.0") and body.bbox(f"{line}.end-1c")
+                       for line in range(1, (len(matches) or 1) + 1)):
+                pending = root.after(15, answer)
+                return
+            if switch_to is not None:
+                _select(app.profile_menu, app.profile_id_to_display[switch_to.profile_id])
+                assert app.profile_display_to_id[app.profile_var.get()] == selected.profile_id
+                assert dialog.grab_current() is dialog
+            if damaged is None:
+                cancel.invoke()
+            else:
+                dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+            answers.append(heading)
+        except (AssertionError, AttributeError, KeyError, OSError, ValueError, tk.TclError) as exc:
+            errors.append(exc)
+            dismiss()
+
+    pending = root.after(15, answer)
+    guard = root.after(5500, dismiss)
+    try:
+        button.invoke()
+    finally:
+        root.after_cancel(pending)
+        root.after_cancel(guard)
+    root.update()
+    assert not errors and len(answers) == 1 and app.delete_dialog is app.profile_switch_dialog is None, errors
+    assert app._run_input_signature() == signature and app.saved_profiles == profiles
+    assert _edit_snapshot(folder) == setups and _current_stamp(app.profile_store.path) == store
 
 
 def _delete_pair(root, app, source, pair, before, evidence, retained):
@@ -2527,6 +2653,33 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
     ):
         _delete_choice(root, app, selected, action, final, **options)
         retained()
+    folder = _dependency_folder()
+    assert not _edit_snapshot(folder) and app._car_text() != app._car_baseline
+    blocked = {}
+    for label in ("First lap plan", "Second lap plan"):
+        blocked[_save_dependency(root, app, selected, label, 392)] = label
+        retained()
+    _keep_dependency(root, app, selected, blocked, switch_to=survivor)
+    retained()
+    # Move only our own fixtures out of the scanned directory. A setup
+    # appearing after the final confirmation opens must still veto deletion.
+    parked = _delete_home() / "parked"
+    parked.mkdir()
+    originals = _edit_snapshot(folder)
+    first, second = blocked
+    for item in blocked:
+        item.rename(parked / item.name)
+    with first.open("xb") as stream:
+        stream.write(b"[]")
+    _keep_dependency(root, app, selected, {}, damaged=first)
+    retained()
+    first.rename(parked / "damaged")
+    _delete_choice(root, app, selected, "discard", "cancel",
+                   setup_change=lambda: (parked / first.name).rename(first))
+    assert _edit_snapshot(folder) == {first: originals[first]}
+    retained()
+    first.rename(parked / first.name)
+    assert not _edit_snapshot(folder)
     assert sha256(store.path.read_bytes()).hexdigest() == original
     confirmations = {"save": _delete_choice(root, app, selected, "save", "delete", name=name)}
     assert not app._displayed_run_records and app._comparison_results is app.driver_playback is None
@@ -2540,6 +2693,25 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
     assert len(profiles) == 4 and all(p in profiles for p in (survivor, discard, clean))
     runs = next(iter(before)).parent
     assert _edit_snapshot(runs) == before
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, survivor.profile_id, None)
+    step = app.entry_by_key["solver_step_m"]
+    _fitted(step, "cell size", natural=False)
+    _edit(step, "0.25")
+    root.update()
+    label = "Keep this setup"
+    kept = _save_dependency(root, app, survivor, label, 785)
+    saved = _edit_snapshot(folder)
+    assert set(saved) == {kept}
+    _edit(step, "1")
+    root.update()
+
+    def replace_setup():
+        # Both files were genuinely saved, neither refers to the deletion
+        # target. Even a readable, unrelated replacement requires review.
+        kept.rename(parked / kept.name)
+        (parked / second.name).rename(second)
+
     for target, dirty in ((discard, True), (clean, False)):
         _show_setting(app, {}, "profile", app.profile_menu)
         _switch_profile(root, app, target.profile_id, None)
@@ -2550,11 +2722,29 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
             confirmations["discard"] = _delete_choice(root, app, target, "discard", "delete")
         else:
             _delete_choice(root, app, target, None, "cancel")
+            _delete_choice(root, app, target, None, "cancel", setup_change=lambda: kept.rename(parked / kept.name))
+            assert not _edit_snapshot(folder)
+            (parked / kept.name).rename(kept)
+            assert _edit_snapshot(folder) == saved
+            _delete_choice(root, app, target, None, "cancel", setup_change=replace_setup)
+            assert _edit_snapshot(folder) == {second: originals[second]}
+            second.rename(parked / second.name)
+            (parked / kept.name).rename(kept)
+            assert _edit_snapshot(folder) == saved
             confirmations["clean"] = _delete_choice(root, app, target, None, "delete")
         assert app.profile_var.get() == app.profile_id_to_display["prius_2026_le"]
         assert all(float(app.entry_by_key[k].get()) == getattr(VehicleSetup(), k) for k in CAR_INPUT_KEYS)
         assert _edit_snapshot(runs) == before
+        assert _edit_snapshot(folder) == saved
     assert store.list_profiles() == (survivor, copied)
+    print("DEPENDENCIES_SAVED=" + json.dumps({
+        "source_id": source.profile_id, "count": len(blocked),
+        "blocked": [{"setup_id": p.stem, "name": n} for p, n in blocked.items()],
+        "retained": {"profile_id": survivor.profile_id, "setup_id": kept.stem, "name": label, "cells": 785},
+        "stamp": saved[kept][1], "damaged_refused": True, "guarded_selection": True,
+        "late_addition_refused": True, "late_removal_refused": True, "late_replacement_refused": True,
+        "dirty_preserved": True, "plots_preserved": True, "unrelated_deleted": True,
+    }))
     print("DELETE_PAIR=" + json.dumps({
         **pair, "source": asdict(source), "copy": asdict(copied), "survivor": asdict(survivor),
         "original_sha256": original, "profile_sha256": sha256(store.path.read_bytes()).hexdigest(),
@@ -3290,7 +3480,7 @@ def _setup_home():
     return home
 
 
-def _setup_dialog(root, app, case, *, intervene=None, joint=False):
+def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None):
     """Use the visible controls and the dialog's nested Tk event loop."""
     import tkinter as tk
 
@@ -3339,10 +3529,12 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False):
                 _fitted(widget, (case, widget.winfo_class()), natural=isinstance(widget, tk.Button))
             assert buttons["Cancel"].cget("state") == "normal"
             if isinstance(field, tk.Entry):
-                _edit(field, _SETUP_NAME)
+                _edit(field, dependency[0] if dependency is not None else _SETUP_NAME)
             else:
                 assert field.size() == 1 and not field.curselection() and buttons[verb].cget("state") == "disabled"
-                if joint:
+                if dependency is not None:
+                    assert dependency[0] in field.get(0)
+                elif joint:
                     assert _JOINT_SETUP in field.get(0)
                 else:
                     assert ("Unavailable" if case == "damaged" else _SETUP_NAME) in field.get(0)
@@ -3358,6 +3550,8 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False):
                 parts = ((app.profile_id_to_display["prius_2026_le"], course, "392 cells", "max 1 m",
                           "80%", "100%", *_garage_values().values()) if joint else
                          (_SETUP_CAR, course, "785 cells", "0.25 m", "75%", "85%", "1550.25"))
+                if dependency is not None:
+                    parts = (course, "80%", "100%", *dependency[1])
                 for part in parts:
                     assert part in text, (case, part)
             assert (app._run_input_signature(), app._car_baseline, app.saved_profiles) == previous
@@ -3759,6 +3953,23 @@ def _garage(root, mode):
             _show_setting(app, {}, "profile", app.profile_menu)
             _switch_profile(root, app, profile.profile_id, None)
             assert {k: float(app.entry_by_key[k].get()) for k in CAR_INPUT_KEYS} == profile.inputs
+        setups = _edit_snapshot(_dependency_folder())
+        kept, = setups
+        raw, _ = setups[kept]
+        assert kept.name == sha256(raw).hexdigest() + ".json"
+        setup = json.loads(raw)["setup"]
+        assert setup["profile_id"] == survivor.profile_id and setup["cells"] == 785
+        label = "Keep this setup"
+        parts = (app.profile_id_to_display[survivor.profile_id], "785 cells", "max 0.25 m")
+        _setup_dialog(root, app, "restore", dependency=(label, parts))
+        assert app.profile_var.get() == app.profile_id_to_display[survivor.profile_id]
+        assert {k: v.get() for k, v in app.inputs.items()} == setup["inputs"]
+        assert app._car_text() == app._car_baseline
+        _keep_dependency(root, app, survivor, {kept: label})
+        assert _edit_snapshot(_dependency_folder()) == setups
+        print("DEPENDENCIES_REOPEN=" + json.dumps({
+            "profile_id": survivor.profile_id, "setup_id": kept.stem, "name": label, "cells": setup["cells"],
+        }))
         print("DELETE_REOPEN=" + json.dumps({"reloaded_fields": len(CAR_INPUT_KEYS),
                                              "profile_sha256": sha256(store.read_bytes()).hexdigest()}))
     elif mode == "--garage-damaged":
@@ -5561,7 +5772,18 @@ def _garage_receipt(directory, run, script, payload, verify_lap):
 def _delete_receipt(directory, run, script, payload, verify_lap):
     """The deleted setup's saved lap must still replay in its own process."""
     assert directory.name.startswith("lapsim-delete-") and not list(directory.iterdir())
-    pair = payload(run(script, "--garage-delete-pair"), "DELETE_PAIR=")
+    first = run(script, "--garage-delete-pair")
+    pair = payload(first, "DELETE_PAIR=")
+    dependencies = payload(first, "DEPENDENCIES_SAVED=")
+    folder = directory / "local/LapSim/centerline_setups"
+    setups = _edit_snapshot(folder)
+    kept, = setups
+    raw, stamp = setups[kept]
+    assert stamp == dependencies.pop("stamp")
+    assert dependencies["source_id"] == pair["source"]["profile_id"]
+    assert dependencies["count"] == len({row["setup_id"] for row in dependencies["blocked"]}) == 2
+    assert dependencies["retained"]["profile_id"] == pair["survivor"]["profile_id"]
+    assert dependencies["retained"]["setup_id"] == kept.stem == sha256(raw).hexdigest()
     store = directory / "local/LapSim/car_profiles.json"
     assert store.resolve(strict=True) == store
     after = store.read_bytes(), store.stat().st_mtime_ns
@@ -5578,7 +5800,10 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
     cars = pair["cars"]
     assert {Path(car["path"]) for car in cars} == set(before) and len(cars) == len(before) == 2
     assert {p.stem: stamp for p, (_, stamp) in before.items()} == pair.pop("stamps")
-    reopened = payload(run(script, "--garage-delete-reopen"), "DELETE_REOPEN=")
+    second = run(script, "--garage-delete-reopen")
+    reopened = payload(second, "DELETE_REOPEN=")
+    assert payload(second, "DEPENDENCIES_REOPEN=") == dependencies["retained"]
+    assert _edit_snapshot(folder) == setups
     assert reopened["reloaded_fields"] == 7 and reopened["profile_sha256"] == pair["profile_sha256"]
     for i, car in enumerate(cars):
         assert Path(car["path"]).stem == car["run_id"]
@@ -5587,6 +5812,13 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
         car["metrics"] = len(report["replay"]["metrics"])
         del car["path"]
     assert _edit_snapshot(runs) == before and (store.read_bytes(), store.stat().st_mtime_ns) == after
+    assert _edit_snapshot(folder) == setups
+    print("SETUP_DEPENDENCIES=" + json.dumps({
+        **dependencies, "restored": True, "setup_unchanged": True, "store_preserved": True,
+        "records_unchanged": True,
+        "replays": [{"run_id": car["run_id"], "samples": car["replayed"], "metrics": car["metrics"]}
+                    for car in cars],
+    }, separators=(",", ":")))
     print("GARAGE_DELETE=" + json.dumps({
         **pair, **reopened, "records_unchanged": True, "store_preserved": True,
     }, separators=(",", ":")))
