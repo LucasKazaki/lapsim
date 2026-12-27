@@ -7252,7 +7252,15 @@ def _peer_capture(raw, peer):
     assert host["machine"] in ("AMD64", "x86_64") and runtime["python"]["implementation"] == "CPython"
     for version in [runtime["python"]["version"], *runtime["dependencies"].values()]:
         assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version)
-    assert re.fullmatch(r"[0-9.]+(?:-[0-9]+-azure|Server)?", host["release"])
+    if system == "Linux":
+        # The hosted kernel flavor may vary. Only permit a bounded ASCII
+        # kernel release from the same interpreter verified above.
+        assert len(host["release"]) <= 64 and re.fullmatch(
+            r"[0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,4}(?:[-.+~][A-Za-z0-9_]{1,16}){0,6}\+?",
+            host["release"],
+        )
+    else:
+        assert re.fullmatch(r"[0-9.]+(?:-[0-9]+-azure|Server)?", host["release"])
     assert re.fullmatch(r"[-#0-9.A-Za-z~ :+_]{1,128}", host["version"])
     # Covers every remaining property and value, including empty overrides,
     # profile, solver, 1 m/80%/100% settings, vehicle, labels and result.
