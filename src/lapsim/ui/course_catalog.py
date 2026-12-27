@@ -12,6 +12,8 @@ from hashlib import sha256
 from math import pi
 import os
 from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
 
 from lapsim.courses.course_bundle import CourseBundle, course_geometry_sha256
 from lapsim.courses.spatial_track import SpatialTrack
@@ -163,44 +165,172 @@ def imported_course_spec(bundle: CourseBundle) -> CourseSpec:
     )
 
 
+class ImportedCourseError(ValueError):
+    """A portable copy needs attention in the courses folder, not in the setup."""
+
+    def status(self) -> str:
+        """Short version for the desktop status bar after the preview closes."""
+        problem = str(self).removesuffix(_RECOVERY).strip()
+        if "conflicts" in problem:
+            problem = "Course conflicts found."
+        return f"{problem} Check courses against a trusted backup."
+
+
+_RECOVERY = (
+    "Check the courses folder against a trusted backup. Move suspect copies "
+    "aside before importing the original again. Use a new revision for edits."
+)
+
+
+def _conflict(course_id: str) -> str:
+    return f"{course_id} conflicts with another saved bundle. All copies skipped. {_RECOVERY}"
+
+
+def _folder_info(directory: Path) -> os.stat_result:
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ImportedCourseError(f"Expected a local folder without links. {_RECOVERY}")
+    return info
+
+
+def _file_info(path: Path) -> os.stat_result:
+    if os.name == "nt" and ":" in path.name:
+        raise ImportedCourseError("Select a standalone course file.")
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ImportedCourseError("Expected a single, regular course file without links.")
+    return info
+
+
+def load_course_import(path: Path) -> CourseBundle:
+    """Read a standalone manifest, checking the file and its immediate directory."""
+    folder = _folder_info(path.parent)
+    before = _file_info(path)
+    bundle = CourseBundle.load(path)
+    after = _file_info(path)
+    if (not os.path.samestat(folder, _folder_info(path.parent))
+            or not os.path.samestat(before, after) or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+        raise ImportedCourseError("Course file changed while opening. Try again.")
+    return bundle
+
+
+@dataclass
+class _Catalog:
+    paths: list[Path]
+    bundles: dict[str, CourseBundle]
+    conflicts: set[str]
+    warnings: list[str]
+
+    def check(self, course_id: str, destination: Path) -> bool:
+        if course_id in self.conflicts:
+            raise ImportedCourseError(_conflict(course_id))
+        saved = self.bundles.get(course_id)
+        if saved is not None and saved.bundle_sha256 == destination.stem:
+            return True
+        if destination in self.paths:
+            raise ImportedCourseError(f"The imported course has changed. {_RECOVERY}")
+        if saved is not None:
+            raise ImportedCourseError(f"{course_id} conflicts with the saved course. {_RECOVERY}")
+        return False
+
+
+def _scan(directory: Path) -> _Catalog:
+    """Count all JSON entries, but admit only unambiguous, validated revisions."""
+    catalog = _Catalog([], {}, set(), [])
+    try:
+        _folder_info(directory)
+    except FileNotFoundError:
+        return catalog
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name.lower().endswith(".json"):
+                catalog.paths.append(Path(entry.path))
+                if len(catalog.paths) > MAX_SAVED_COURSE_FILES:
+                    raise ImportedCourseError(
+                        f"Saved course catalog exceeds {MAX_SAVED_COURSE_FILES} JSON files. "
+                        "Move unused files out of courses before reopening."
+                    )
+    for path in sorted(catalog.paths):
+        try:
+            bundle = load_course_import(path)
+            if path.name != f"{bundle.bundle_sha256}.json":
+                raise ValueError("filename does not match validated bundle hash")
+        except (OSError, ValueError, TypeError) as error:
+            name = path.name if path.name.isprintable() else ascii(path.name)
+            reason = "unreadable course bundle" if isinstance(error, OSError) else str(error)
+            catalog.warnings.append(f"{name}: {reason}")
+            continue
+        course_id = f"{IMPORTED_COURSE_PREFIX}{bundle.catalog_id}"
+        if course_id in catalog.conflicts:
+            continue
+        if course_id in catalog.bundles:
+            del catalog.bundles[course_id]
+            catalog.conflicts.add(course_id)
+            catalog.warnings.append(_conflict(course_id))
+        else:
+            catalog.bundles[course_id] = bundle
+    return catalog
+
+
 def load_imported_course_catalog(
     directory: Path,
 ) -> tuple[dict[str, CourseBundle], tuple[str, ...]]:
-    """Reload bounded local course copies, rejecting bad or conflicting files."""
-
-    if not directory.exists():
-        return {}, ()
+    """Startup keeps built-in courses available even if the catalog is unreadable."""
     try:
-        with os.scandir(directory) as entries:
-            paths = []
-            for entry in entries:
-                if not entry.name.lower().endswith(".json"):
-                    continue
-                paths.append(Path(entry.path))
-                if len(paths) > MAX_SAVED_COURSE_FILES:
-                    return {}, (
-                        f"Saved course catalog exceeds {MAX_SAVED_COURSE_FILES} JSON files; "
-                        "remove unused files before reopening it.",
-                    )
-    except OSError as error:
+        catalog = _scan(directory)
+    except (OSError, ImportedCourseError) as error:
         return {}, (f"Saved course catalog could not be read: {error}",)
-    bundles: dict[str, CourseBundle] = {}
-    warnings: list[str] = []
-    for path in sorted(paths):
+    return catalog.bundles, tuple(catalog.warnings)
+
+
+def check_course_copy(directory: Path, course_id: str, bundle: CourseBundle | None) -> None:
+    """Recheck the entire ID/revision group on setup preview and approval."""
+    catalog = _scan(directory)
+    if bundle is None:
+        if course_id in catalog.conflicts:
+            raise ImportedCourseError(_conflict(course_id))
+        raise ImportedCourseError(f"The course is no longer available. {_RECOVERY}")
+    if not catalog.check(course_id, directory / f"{bundle.bundle_sha256}.json"):
+        raise ImportedCourseError(f"The imported course is missing. {_RECOVERY}")
+
+
+def keep_course_copy(directory: Path, bundle: CourseBundle) -> None:
+    """Reuse matching content unchanged, or publish one complete, new local file."""
+    course_id = f"{IMPORTED_COURSE_PREFIX}{bundle.catalog_id}"
+    target = directory / f"{bundle.bundle_sha256}.json"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    owner = _folder_info(directory)
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        check_course_copy(directory, course_id, bundle)
+        return
+    with TemporaryDirectory(dir=directory, prefix=".import-") as work:
+        stage = bundle.save(Path(work) / "course")
+        if (load_course_import(stage).bundle_sha256 != bundle.bundle_sha256
+                or not os.path.samestat(owner, _folder_info(directory))):
+            raise ImportedCourseError("Course changed while saving. Try again.")
+        # Check siblings after staging, including another hash for this revision.
+        catalog = _scan(directory)
+        if catalog.check(course_id, target):
+            return
+        if len(catalog.paths) >= MAX_SAVED_COURSE_FILES:
+            raise ImportedCourseError(
+                f"Saved course catalog is limited to {MAX_SAVED_COURSE_FILES} JSON files."
+            )
+        # Windows rename and POSIX link both fail if another writer got there first.
         try:
-            if path.is_symlink():
-                raise ValueError("symbolic links are not supported")
-            bundle = CourseBundle.load(path)
-            if path.name != f"{bundle.bundle_sha256}.json":
-                raise ValueError("filename does not match validated bundle hash")
-            course_id = f"{IMPORTED_COURSE_PREFIX}{bundle.catalog_id}"
-            existing = bundles.get(course_id)
-            if existing is not None and existing.bundle_sha256 != bundle.bundle_sha256:
-                raise ValueError("course ID/revision conflicts with another saved bundle")
-            bundles[course_id] = bundle
-        except (OSError, ValueError, TypeError) as error:
-            warnings.append(f"{path.name}: {error}")
-    return bundles, tuple(warnings)
+            if os.name == "nt":
+                os.rename(stage, target)
+            else:
+                os.link(stage, target, follow_symlinks=False)
+        except FileExistsError as exc:
+            raise ImportedCourseError(f"The imported course has changed. {_RECOVERY}") from exc
+    check_course_copy(directory, course_id, bundle)
 
 
 def course_source_metadata(
@@ -344,7 +474,8 @@ def solver_track_for_course(
 
 __all__ = [
     "CourseSpec", "COURSE_OPTIONS", "DEFAULT_COURSE_ID", "IMPORTED_COURSE_PREFIX",
-    "MAX_SAVED_COURSE_FILES", "load_imported_course_catalog",
+    "MAX_SAVED_COURSE_FILES", "load_imported_course_catalog", "load_course_import",
+    "ImportedCourseError", "keep_course_copy", "check_course_copy",
     "SYNTHETIC_DEMO_COURSE_ID", "SYNTHETIC_FSAE_COURSE_ID",
     "load_course", "imported_course_spec",
     "course_source_metadata",

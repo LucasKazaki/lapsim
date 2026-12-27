@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from math import pi
+import os
 from pathlib import Path
 import tkinter as tk
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -296,9 +297,7 @@ def test_saved_catalog_skips_tampered_and_conflicting_files(tmp_path: Path) -> N
     conflict = CourseBundle.from_dict(changed)
     conflict.save(tmp_path / f"{conflict.bundle_sha256}.json")
     catalog, warnings = load_imported_course_catalog(tmp_path)
-    assert catalog[f"imported:{bundle.catalog_id}"].bundle_sha256 in {
-        bundle.bundle_sha256, conflict.bundle_sha256,
-    }
+    assert f"imported:{bundle.catalog_id}" not in catalog
     assert any("conflicts" in warning for warning in warnings)
 
     saved = tmp_path / f"{bundle.bundle_sha256}.json"
@@ -306,6 +305,199 @@ def test_saved_catalog_skips_tampered_and_conflicting_files(tmp_path: Path) -> N
     catalog, warnings = load_imported_course_catalog(tmp_path)
     assert not catalog or catalog[f"imported:{bundle.catalog_id}"].bundle_sha256 == conflict.bundle_sha256
     assert any("bundle" in warning for warning in warnings)
+
+
+def _other_manifest(*, revision="r1", description="Other course metadata"):
+    doc = _bundle().to_dict()
+    doc.update(revision=revision, description=description)
+    return CourseBundle.from_dict(doc)
+
+
+def _portable_app(tmp_path, monkeypatch):
+    """Use real import and catalog logic, substituting only the final menu selection."""
+    from lapsim.ui import app, centerline_setup
+
+    for module in (app, centerline_setup):
+        monkeypatch.setattr(module, "default_run_directory", lambda: tmp_path / "runs")
+    desktop = LapSimDesktop.__new__(LapSimDesktop)
+    desktop.run_in_progress = False
+    desktop.imported_courses = {}
+    desktop.course_options = list(app.COURSE_OPTIONS)
+    desktop.course_spec = desktop.course_options[0]
+    desktop.course_menu = None
+    desktop._select_course = Mock()
+    return desktop
+
+
+def _stored_course(folder, bundle):
+    return bundle.save(folder / f"{bundle.bundle_sha256}.json")
+
+
+@pytest.mark.parametrize("lower", [True, False])
+def test_portable_conflict_never_chooses_by_hash(tmp_path, monkeypatch, lower):
+    from lapsim.ui import centerline_setup
+
+    folder = tmp_path / "courses"
+    app = _portable_app(tmp_path, monkeypatch)
+    source = _bundle().save(tmp_path / "original.json")
+    app._import_course_bundle(source)
+    original = _bundle()
+    course_id = f"imported:{original.catalog_id}"
+    assert centerline_setup._course(app, course_id)[1] == original.track
+    # A second or third valid file under the same ID/revision has no priority.
+    for index in range(100):
+        other = _other_manifest(description=f"Analytic revision test {index}")
+        if (other.bundle_sha256 < original.bundle_sha256) == lower:
+            break
+    assert (other.bundle_sha256 < original.bundle_sha256) == lower
+    added = _stored_course(folder, other)
+    sibling = _stored_course(folder, _other_manifest(revision="r2"))
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()}
+    catalog, warnings = load_imported_course_catalog(folder)
+    assert set(catalog) == {"imported:practice_circle@r2"}
+    assert any("conflicts" in w and original.catalog_id in w for w in warnings)
+    # Conflict first seen after launch, including between setup preview and commit.
+    with pytest.raises(ValueError, match="conflicts"):
+        centerline_setup._course(app, course_id)
+    for caller in (app, _portable_app(tmp_path, monkeypatch)):
+        with pytest.raises(ValueError, match="conflicts"):
+            caller._import_course_bundle(source)
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()} == before
+    app._import_course_bundle(sibling)
+    third = _stored_course(folder, _other_manifest(description="Third same revision"))
+    assert set(load_imported_course_catalog(folder)[0]) == {"imported:practice_circle@r2"}
+    third.rename(tmp_path / third.name)
+    added.rename(tmp_path / added.name)
+    assert centerline_setup._course(app, course_id)[1] == original.track
+
+
+@pytest.mark.parametrize("damage", ["changed", "malformed", "symlink", "hardlink", "directory"])
+def test_portable_import_protects_occupied_file(tmp_path, monkeypatch, damage):
+    from lapsim.ui import centerline_setup
+
+    app = _portable_app(tmp_path, monkeypatch)
+    bundle = _bundle()
+    source = bundle.save(tmp_path / "import.json")
+    app._import_course_bundle(source)
+    local = tmp_path / "courses" / f"{bundle.bundle_sha256}.json"
+    backup = local.rename(tmp_path / "backup.json")
+    if damage == "changed":
+        _other_manifest().save(local)
+    elif damage == "malformed":
+        local.write_bytes(b"{")
+    elif damage == "directory":
+        local.mkdir()
+    elif damage == "hardlink":
+        os.link(backup, local)
+    else:
+        try:
+            local.symlink_to(backup)
+        except OSError as exc:
+            pytest.skip(f"Symbolic links unavailable: {exc}")
+
+    def stamp():
+        return [(p.lstat().st_ino, p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in (source, local, backup)]
+
+    before = stamp()
+    with pytest.raises(ValueError, match="courses"):
+        app._import_course_bundle(source)
+    assert stamp() == before
+    app._select_course.assert_called_once()
+    with pytest.raises(ValueError, match="courses"):
+        centerline_setup._course(app, f"imported:{bundle.catalog_id}")
+    local.rename(tmp_path / "parked")
+    app._import_course_bundle(source)
+    assert CourseBundle.load(local).bundle_sha256 == bundle.bundle_sha256
+
+
+def test_portable_import_retains_equivalent_local_bytes(tmp_path, monkeypatch):
+    app = _portable_app(tmp_path, monkeypatch)
+    bundle = _bundle()
+    original = bundle.save(tmp_path / "selected.json")
+    local = _stored_course(tmp_path / "courses", bundle)
+    local.write_bytes(b"\n" + original.read_bytes())
+    before = local.read_bytes(), local.stat().st_mtime_ns
+    from lapsim.ui.course_catalog import course_source_metadata
+
+    app._import_course_bundle(original)
+    loaded = app.imported_courses[f"imported:{bundle.catalog_id}"]
+    alternate = tmp_path / "other-format.json"
+    alternate.write_bytes(original.read_bytes() + b"  ")
+    app._import_course_bundle(alternate)
+    assert (local.read_bytes(), local.stat().st_mtime_ns) == before
+    assert app.imported_courses[f"imported:{bundle.catalog_id}"] is loaded
+    assert len({CourseBundle.load(p).source_file_sha256 for p in (original, alternate, local)}) == 3
+    source = course_source_metadata(app.course_options[-1], loaded.track, bundle=loaded)
+    assert source["loaded_bundle_file_sha256"] == CourseBundle.load(original).source_file_sha256
+    assert source["bundle_sha256"] == bundle.bundle_sha256
+
+
+@pytest.mark.parametrize("link", ["source", "catalog"])
+def test_portable_import_rejects_link_before_read_or_write(tmp_path, monkeypatch, link):
+    app = _portable_app(tmp_path, monkeypatch)
+    source = _bundle().save(tmp_path / "original.json")
+    remote = tmp_path / "other"
+    remote.mkdir()
+    try:
+        if link == "source":
+            alias = tmp_path / "alias.json"
+            alias.symlink_to(source)
+            source = alias
+        else:
+            (tmp_path / "courses").symlink_to(remote, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+    with pytest.raises(ValueError):
+        app._import_course_bundle(source)
+    assert not list(remote.iterdir()) and not app.imported_courses
+    if link == "catalog":
+        bundle = _stored_course(remote, _bundle())
+        catalog, warnings = load_imported_course_catalog(tmp_path / "courses")
+        assert not catalog and warnings and bundle.is_file()
+
+
+def test_portable_new_conflict_during_staging_keeps_sibling(tmp_path, monkeypatch):
+    app = _portable_app(tmp_path, monkeypatch)
+    source = _bundle().save(tmp_path / "incoming.json")
+    alternate = _other_manifest()
+    folder = tmp_path / "courses"
+    sibling = folder / f"{alternate.bundle_sha256}.json"
+    save = CourseBundle.save
+
+    def race(bundle, path):
+        save(alternate, sibling)
+        return save(bundle, path)
+
+    monkeypatch.setattr(CourseBundle, "save", race)
+    with pytest.raises(ValueError, match="conflicts"):
+        app._import_course_bundle(source)
+    assert tuple(folder.iterdir()) == (sibling,)
+    assert CourseBundle.load(sibling).bundle_sha256 == alternate.bundle_sha256
+    assert not app.imported_courses
+    app._select_course.assert_not_called()
+
+
+def test_portable_race_never_overwrites_new_target(tmp_path, monkeypatch):
+    app = _portable_app(tmp_path, monkeypatch)
+    bundle = _bundle()
+    source = bundle.save(tmp_path / "import.json")
+    local = tmp_path / "courses" / f"{bundle.bundle_sha256}.json"
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+
+    def competing_writer(stage, target, *args, **kwargs):
+        if Path(target) == local:
+            with local.open("xb") as stream:
+                stream.write(b"another publisher")
+        return publish(stage, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, operation, competing_writer)
+    with pytest.raises((OSError, ValueError)):
+        app._import_course_bundle(source)
+    assert tuple(local.parent.iterdir()) == (local,) and local.read_bytes() == b"another publisher"
+    assert not app.imported_courses
+    app._select_course.assert_not_called()
 
 
 def _probe_ordinary_run_button_finishes_async_and_replays_imported_grid(
@@ -691,6 +883,7 @@ def test_ordinary_run_button_finishes_async_and_replays_imported_grid(
     payload = tmp_path / "async-child-result.json"
     child_code = """
 import json
+import os
 from pathlib import Path
 import runpy
 import sys

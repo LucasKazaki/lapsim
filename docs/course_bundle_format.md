@@ -80,6 +80,16 @@ at `%LOCALAPPDATA%\LapSim\courses\<bundle_sha256>.json` and reloads it into
 the course menu on the next launch. A bad saved file is skipped with a warning.
 The catalog accepts at most 64 JSON files so startup work stays bounded.
 
+Import only regular, unlinked files. If two valid local copies use the same
+course ID and revision for different content, the desktop skips the entire
+conflicting group. Other revisions remain available. Check your trusted backup
+and move conflicting or damaged files out of the `courses` folder before
+importing the original again. Keep the original filenames with their contents.
+Reimporting equivalent JSON preserves the existing local bytes and the source
+identity already loaded in that session. At the next launch the raw file hash
+reflects the local copy. A saved Centerline setup uses the validated manifest,
+so a formatting change alone does not prevent restoration.
+
 ## Add source-cell widths with v2
 
 Pass `--corridor-csv` to opt in to schema version 2. Its UTF-8 CSV has exactly

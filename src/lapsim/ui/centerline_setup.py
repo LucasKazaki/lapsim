@@ -16,11 +16,14 @@ import tkinter as tk
 from typing import TYPE_CHECKING, Any
 
 from lapsim import desktop
-from lapsim.courses.course_bundle import CourseBundle, course_geometry_sha256
+from lapsim.courses.course_bundle import course_geometry_sha256
 from lapsim.experiments import default_run_directory
 from lapsim.profiles.adapter import snapshot_vehicle_config
 
-from .course_catalog import course_source_metadata, load_course, solver_track_for_course
+from .course_catalog import (
+    IMPORTED_COURSE_PREFIX, ImportedCourseError, check_course_copy,
+    course_source_metadata, load_course, solver_track_for_course,
+)
 from .garage import CAR_INPUT_KEYS
 from .presets import VehicleSetup
 from .simulation import apply_uniform_road_grip, endurance_run_config, path_solver_settings
@@ -45,18 +48,13 @@ def _digest(value: Any) -> str:
 
 
 def _course(app: LapSimDesktop, course_id: str):
+    bundle = app.imported_courses.get(course_id)
+    if course_id.startswith(IMPORTED_COURSE_PREFIX):
+        check_course_copy(default_run_directory().parent / "courses", course_id, bundle)
     spec = next((c for c in app.course_options if c.course_id == course_id), None)
     if spec is None:
         raise ValueError("The course is no longer available.")
-    bundle = app.imported_courses.get(course_id)
-    if bundle is None:
-        track = load_course(course_id)
-    else:
-        # Follow only the catalog's own validated local copy, never a path in a setup.
-        local = default_run_directory().parent / "courses" / f"{bundle.bundle_sha256}.json"
-        if local.is_symlink() or CourseBundle.load(local).bundle_sha256 != bundle.bundle_sha256:
-            raise ValueError("The imported course has changed.")
-        track = bundle.track
+    track = bundle.track if bundle is not None else load_course(course_id)
     source = course_source_metadata(spec, track, bundle=bundle)
     if app.course_spec.course_id == course_id and (
         app.track != track or json.loads(app.course_source_json) != source
@@ -554,6 +552,9 @@ def ask_restore(app: LapSimDesktop, folder: Path) -> Choice | None:
             path = paths[menu.curselection()[0]]
             try:
                 name, setup = read(app, path)
+            except ImportedCourseError as error:
+                _show(view, f"Cannot restore this setup.\n{_unavailable(path.name)}\n{error}")
+                return
             except (OSError, ValueError) as error:
                 reason = str(error) if isinstance(error, ValueError) else "The file is missing or unreadable."
                 _show(view, f"Cannot restore this setup.\n{_unavailable(path.name)}\n{reason}\n\n"
