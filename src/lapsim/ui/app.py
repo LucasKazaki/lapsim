@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import sha256
 import json
-from math import ceil, cos, isfinite, sin
+from math import ceil, cos as cos, isfinite, sin as sin
 from pathlib import Path
 import queue
 import threading
@@ -15,12 +15,12 @@ import tkinter as tk
 from dataclasses import asdict, dataclass, field, replace
 from threading import Condition, Lock, current_thread
 from tkinter import filedialog, messagebox, simpledialog
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Rectangle as Rectangle
 
 from lapsim.courses.spatial_track import SpatialTrack
 from lapsim.events.endurance import LapProgressSnapshot
@@ -37,7 +37,7 @@ from lapsim.optimization.pose_driver import (
 from lapsim.profiles import build_vehicle, browse_records, list_profiles
 from lapsim.solvers.path_constraints import PathConstraintProgressSnapshot
 
-from . import centerline_setup
+from . import centerline_setup, desktop_views
 from .comparison import summarize_lap
 from .course_catalog import (
     COURSE_OPTIONS, DEFAULT_COURSE_ID, ImportedCourseError,
@@ -540,6 +540,40 @@ class _LapJob:
 
 class LapSimDesktop:
     """Build the Tk desktop application around the shared physics APIs."""
+
+    # These controls are installed by desktop_views as the window is built.
+    header: tk.Frame
+    footer_label: tk.Label
+    settings_canvas: tk.Canvas
+    settings_scrollbar: tk.Scrollbar
+    calculation_panel: tk.LabelFrame
+    profile_menu: tk.OptionMenu
+    save_profile_button: tk.Button
+    delete_profile_button: tk.Button
+    profile_description: tk.Label
+    profile_warning_label: tk.Label
+    course_menu: tk.OptionMenu
+    import_course_button: tk.Button
+    driving_mode_menu: tk.OptionMenu
+    run_button: tk.Button
+    calculation_progress_bar: tk.Canvas
+    status_text: tk.StringVar
+    status_label: tk.Label
+    tab_panels: dict[str, tk.Frame]
+    compare_a_menu: tk.OptionMenu
+    compare_b_menu: tk.OptionMenu
+    compare_button: tk.Button
+    plot_controls: tk.Frame
+    trace_menu: tk.OptionMenu
+    trace_axis_menu: tk.OptionMenu
+    plot_hint: tk.Label
+    course_warning_label: tk.Label
+    canvas_widget: tk.Canvas
+    driver_heading: tk.Label
+    driver_controls: tk.Frame
+    driver_speed_menu: tk.OptionMenu
+    driver_progress: tk.Scale
+    driver_notice: tk.Label
 
     _lap_job: _LapJob | None = None
     step_lap_button: tk.Button | None = None
@@ -1143,404 +1177,17 @@ class LapSimDesktop:
         return FONT_BOLD if selected else FONT
 
     def _build_window(self) -> None:
-        root = self.root
-        # Window managers size the client, excluding frame, title bar and taskbar.
-        width = max(DESKTOP_MINIMUM[0], min(1380, root.winfo_screenwidth() - 40))
-        height = max(DESKTOP_MINIMUM[1], min(900, root.winfo_screenheight() - 102))
-        root.minsize(*DESKTOP_MINIMUM)
-        position = "+12+8" if width < 1380 or height < 900 else ""
-        root.geometry(f"{width}x{height}{position}")
-        header = self.header = tk.Frame(self.root, padx=10, pady=8)
-        self._compact_options[header] = {"pady": 3}
-        header.pack(fill="x")
-        tk.Label(header, text="LapSim", font=FONT_TITLE).pack(side="left")
-        tk.Label(
-            header,
-            text="FORMULA SAE · ENDURANCE LAP",
-            font=("Segoe UI", 9),
-            padx=14,
-        ).pack(side="left", anchor="s", pady=3)
-        tk.Checkbutton(
-            header,
-            text="Dark mode",
-            variable=self.is_dark,
-            command=self._apply_theme,
-            font=FONT,
-            padx=8,
-        ).pack(side="right")
-        tk.Button(
-            header, text="Basic dynamics · bicycle", command=self._open_basic_dynamics,
-            font=FONT, padx=8, pady=4,
-        ).pack(side="right", padx=(0, 9))
-        tk.Button(
-            header, text="Four-wheel lab", command=self._open_dynamics_lab,
-            relief="raised", bd=1, font=FONT,
-        ).pack(side="right", padx=(0, 9))
-        tk.Button(
-            header, text="Simulator map", command=self._open_simulator_map,
-            relief="raised", bd=1, font=FONT,
-        ).pack(side="right", padx=(0, 9))
-
-        main = tk.Frame(self.root, padx=10, pady=4)
-        self._compact_options[main] = {"padx": 6, "pady": 2}
-        main.pack(fill="both", expand=True)
-        main.grid_columnconfigure(1, weight=1)
-        main.grid_rowconfigure(0, weight=1)
-
-        left = tk.Frame(main, width=390)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        left.grid_propagate(False)
-        left.grid_rowconfigure(0, weight=1)
-        left.grid_columnconfigure(0, weight=1)
-        left_canvas = self.settings_canvas = tk.Canvas(left, highlightthickness=0, bd=0)
-        left_canvas.grid(row=0, column=0, sticky="nsew")
-        left_scroll = tk.Scrollbar(left, orient="vertical", command=left_canvas.yview)
-        self.settings_scrollbar = left_scroll
-        left_scroll.grid(row=0, column=1, sticky="ns")
-        left_canvas.configure(yscrollcommand=left_scroll.set)
-        calculation_panel = tk.LabelFrame(
-            left, text="Calculate", font=FONT_BOLD, padx=8, pady=6,
-            bd=1, relief="solid",
-        )
-        calculation_panel.grid(row=1, column=0, columnspan=2, sticky="ew")
-        self.calculation_panel = calculation_panel
-        input_panel = tk.Frame(left_canvas)
-        panel_window = left_canvas.create_window((0, 0), window=input_panel, anchor="nw")
-        input_panel.bind(
-            "<Configure>",
-            lambda _event: left_canvas.configure(scrollregion=left_canvas.bbox("all")),
-        )
-        left_canvas.bind(
-            "<Configure>",
-            lambda event: left_canvas.itemconfigure(panel_window, width=event.width),
-        )
-        right = tk.Frame(main)
-        right.grid(row=0, column=1, sticky="nsew")
-        right.grid_rowconfigure(1, weight=1)
-        right.grid_columnconfigure(0, weight=1)
-
-        self._build_profiles(input_panel)
-        self._build_inputs(input_panel)
-        self._build_run_controls(calculation_panel)
-        self._build_outputs(input_panel)
-        # Follow the actual label width, including Windows text/display scaling
-        # and the narrower grid spans beside course-import controls.
-        for panel in (input_panel, calculation_panel):
-            for widget in self._walk_widgets(panel):
-                if isinstance(widget, tk.Label) and widget.winfo_pixels(widget.cget("wraplength")) > 0:
-                    widget.bind("<Configure>", self._wrap_label_to_width, add="+")
-        for widget in (left_canvas, input_panel, *self._walk_widgets(input_panel)):
-            widget.bind(
-                "<MouseWheel>",
-                lambda event: left_canvas.yview_scroll(
-                    -int(event.delta / 120), "units"
-                ),
-            )
-            widget.bind("<Button-4>", lambda _event: left_canvas.yview_scroll(-1, "units"))
-            widget.bind("<Button-5>", lambda _event: left_canvas.yview_scroll(1, "units"))
-        self._build_workspace_tabs(right)
-
-        self.footer_label = tk.Label(
-            self.root,
-            text=self._course_footer_text(),
-            anchor="w",
-            padx=10,
-            pady=5,
-            font=("Segoe UI", 9),
-        )
-        # Allocate the header and footer first. Only the workspace can shrink
-        # when the charts request more height than a compact screen provides.
-        self.footer_label.pack(side="bottom", fill="x", before=main)
-        self._compact_options[self.footer_label] = {"pady": 2}
-        self._prepare_layout(width, height)
+        desktop_views.build_window(self)
 
     def _build_profiles(self, parent: tk.Widget) -> None:
-        box = tk.LabelFrame(
-            parent, text="Car profile", font=FONT_BOLD, padx=8, pady=7,
-            bd=1, relief="solid",
-        )
-        box.pack(fill="x", pady=(0, 8))
-        self.profile_menu = tk.OptionMenu(box, self.profile_var, "Loading profiles")
-        self.profile_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
-        self.profile_menu.pack(fill="x")
-        self.profile_menu.bind("<Configure>", self._fit_menu_text, add="+")
-        buttons = tk.Frame(box)
-        buttons.pack(fill="x", pady=(5, 0))
-        self.save_profile_button = tk.Button(buttons, text="Save current", command=self._save_profile)
-        self.delete_profile_button = tk.Button(buttons, text="Delete saved", command=self._delete_profile)
-        for index, action in enumerate((
-            self.save_profile_button, self.delete_profile_button,
-            tk.Button(buttons, text="Model notes", command=self._open_model_notes),
-            tk.Button(buttons, text="Source data", command=self._open_source_browser),
-        )):
-            row, column = divmod(index, 2)
-            buttons.grid_columnconfigure(column, weight=1, uniform="profile")
-            action.grid(row=row, column=column, sticky="ew", padx=2, pady=1)
-        self.reload_profile_button = tk.Button(
-            buttons, text="Review saved cars…", command=self._reload_profiles
-        )
-        self.reload_profile_button.grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=1)
-        self.save_setup_button = tk.Button(buttons, text="Save setup…", command=self._save_setup)
-        self.restore_setup_button = tk.Button(buttons, text="Restore setup…", command=self._restore_setup)
-        self.save_setup_button.grid(row=3, column=0, sticky="ew", padx=2, pady=1)
-        self.restore_setup_button.grid(row=3, column=1, sticky="ew", padx=2, pady=1)
-        self.profile_description = tk.Label(
-            box, textvariable=self.input_help_var, anchor="w", justify="left",
-            wraplength=355, font=("Segoe UI", 9),
-        )
-        self.profile_description.pack(fill="x", pady=(5, 0))
-        self.profile_warning_label = tk.Label(
-            box, text="", anchor="w", justify="left", wraplength=355, font=FONT_BOLD,
-        )
+        desktop_views.build_profiles(self, parent)
 
     def _build_inputs(self, parent: tk.Widget) -> None:
-        box = tk.LabelFrame(
-            parent,
-            text="Vehicle inputs",
-            font=FONT_BOLD,
-            padx=8,
-            pady=8,
-            bd=1,
-            relief="solid",
-        )
-        box.pack(fill="x", pady=(0, 8))
-        tk.Label(box, textvariable=self.vehicle_label_var, anchor="w", font=FONT_BOLD).grid(
-            row=0, column=0, columnspan=3, sticky="ew", pady=(0, 3)
-        )
-        tk.Label(
-            box,
-            text="Car values are editable for Prius profiles. Run settings apply to all cars.",
-            anchor="w",
-            justify="left",
-            wraplength=350,
-        ).grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 7))
-
-        rows = (*CAR_FIELDS, ("Driver request", "torque_request_percent", "%"))
-        self.input_entries.clear()
-        for row, (label, key, unit) in enumerate(rows, start=2):
-            tk.Label(box, text=label, anchor="w").grid(
-                row=row, column=0, sticky="w", padx=(0, 6), pady=2
-            )
-            entry = tk.Entry(
-                box,
-                textvariable=self.inputs[key],
-                width=13,
-                justify="right",
-                relief="solid",
-                bd=1,
-                font=FONT,
-            )
-            entry.grid(row=row, column=1, sticky="ew", pady=2)
-            self.input_entries.append(entry)
-            self.entry_by_key[key] = entry
-            if key in CAR_INPUT_KEYS:
-                self.car_entries[key] = entry
-            tk.Label(box, text=unit, width=5, anchor="w").grid(
-                row=row, column=2, sticky="w", padx=(5, 0), pady=2
-            )
-        box.grid_columnconfigure(1, weight=1)
-
-        path_box = tk.LabelFrame(
-            parent, text="Driving path", font=FONT_BOLD,
-            padx=8, pady=8, bd=1, relief="solid",
-        )
-        path_box.pack(fill="x", pady=(0, 8), before=box)
-        course = tk.Frame(path_box)
-        course.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 5))
-        course.grid_columnconfigure(1, weight=1)
-        tk.Label(course, text="Course", anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 5))
-        self.course_menu = tk.OptionMenu(
-            course, self.course_var, *(option.label for option in self.course_options),
-            command=lambda label: self._select_course(str(label)),
-        )
-        self.course_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
-        self.course_menu.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 0))
-        self.import_course_button = tk.Button(
-            course, text="Import course…", command=self._choose_course_bundle,
-            relief="raised", bd=1, font=FONT,
-        )
-        self.import_course_button.grid(row=0, column=1, sticky="e", padx=(5, 0))
-        tk.Label(path_box, text="Mode", anchor="w").grid(row=1, column=0, sticky="w")
-        self.driving_mode_menu = tk.OptionMenu(
-            path_box, self.driving_mode_var,
-            "Centerline (default)", "AI racing line (experimental)",
-            command=lambda _value: self._on_driving_mode_change(),
-        )
-        self.driving_mode_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
-        self.driving_mode_menu.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(0, 5))
-        tk.Label(path_box, text="Assumed road grip", anchor="w").grid(
-            row=2, column=0, sticky="w", pady=2,
-        )
-        road_grip_entry = tk.Entry(
-            path_box, textvariable=self.inputs["road_grip_percent"],
-            width=11, justify="right", relief="solid", bd=1, font=FONT,
-        )
-        road_grip_entry.grid(row=2, column=1, sticky="ew", pady=2)
-        self.entry_by_key["road_grip_percent"] = road_grip_entry
-        tk.Label(path_box, text="%").grid(row=2, column=2, sticky="w", padx=(5, 0))
-        for row, (label, variable) in enumerate((
-            ("Assumed half-width", self.ai_half_width_var),
-            ("Vehicle width", self.ai_vehicle_width_var),
-            ("Safety margin", self.ai_margin_var),
-        ), start=3):
-            tk.Label(path_box, text=label, anchor="w").grid(row=row, column=0, sticky="w", pady=2)
-            entry = tk.Entry(
-                path_box, textvariable=variable, width=11, justify="right",
-                relief="solid", bd=1, font=FONT,
-            )
-            entry.grid(row=row, column=1, sticky="ew", pady=2)
-            self.ai_entries.append(entry)
-            tk.Label(path_box, text="m").grid(row=row, column=2, sticky="w", padx=(5, 0))
-        tk.Label(path_box, text="AI trial surface", anchor="w").grid(
-            row=6, column=0, sticky="w", pady=2,
-        )
-        self.ai_road_menu = tk.OptionMenu(
-            path_box, self.ai_road_condition_var,
-            AI_ROAD_UNIFORM, AI_ROAD_PATCH,
-            command=lambda _value: self._on_driving_mode_change(),
-        )
-        self.ai_road_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
-        self.ai_road_menu.grid(row=6, column=1, columnspan=2, sticky="ew", pady=2)
-        for selector in (self.course_menu, self.driving_mode_menu, self.ai_road_menu):
-            selector.bind("<Configure>", self._fit_menu_text, add="+")
-        for row, (label, key, unit) in enumerate((
-            ("Patch X minimum", "x_min_m", "m"),
-            ("Patch X maximum", "x_max_m", "m"),
-            ("Patch Y minimum", "y_min_m", "m"),
-            ("Patch Y maximum", "y_max_m", "m"),
-            ("Patch grip of base", "grip_percent_of_base", "%"),
-        ), start=7):
-            tk.Label(path_box, text=label, anchor="w").grid(
-                row=row, column=0, sticky="w", pady=2,
-            )
-            entry = tk.Entry(
-                path_box, textvariable=self.ai_patch_vars[key], width=11,
-                justify="right", relief="solid", bd=1, font=FONT,
-            )
-            entry.grid(row=row, column=1, sticky="ew", pady=2)
-            self.ai_patch_entries.append(entry)
-            tk.Label(path_box, text=unit).grid(
-                row=row, column=2, sticky="w", padx=(5, 0),
-            )
-        path_box.grid_columnconfigure(1, weight=1)
-        tk.Label(
-            path_box,
-            text=("AI mode uses a deterministic path optimizer and an assumed "
-                  "uniform corridor. No measured course widths are available. "
-                  "It uses Cell size (max) in Calculate for its path grid and "
-                  "up to four geometry paths, with two "
-                  "speed-seam passes per path. Its fourth path can follow "
-                  "the selected car's eligible lap times. A lower-grip "
-                  "rectangle can add one smooth detour and two more passes. "
-                  "The optional rectangular surface reduces whole-cell grip "
-                  "when a nominal wheel touches it; it is an assumed "
-                  "sensitivity, not measured tire or road data. "
-                  "Its rebuilt x/y course has different lap times from the "
-                  "default source-curvature course. Smaller cells can take "
-                  "longer. Synthetic straights/arcs retain their "
-                  "exact geometry at 0.5 m or finer cells."),
-            justify="left", anchor="w", wraplength=350, font=("Segoe UI", 9),
-        ).grid(row=12, column=0, columnspan=3, sticky="ew", pady=(6, 0))
-        self._on_driving_mode_change()
+        desktop_views.build_inputs(self, parent)
 
     def _build_run_controls(self, parent: tk.Widget) -> None:
         """Keep the run action and its progress visible while inputs scroll."""
-
-        settings = tk.LabelFrame(
-            parent, text="Calculation settings", font=FONT_BOLD,
-            padx=6, pady=4, bd=1, relief="solid",
-        )
-        settings.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
-        tk.Label(settings, text="Cell size (max)").grid(
-            row=0, column=0, sticky="w", padx=(0, 5),
-        )
-        cell_entry = tk.Entry(
-            settings, textvariable=self.inputs["solver_step_m"], width=10,
-            justify="right", relief="solid", bd=1, font=FONT,
-        )
-        cell_entry.grid(row=0, column=1, sticky="ew")
-        self.entry_by_key["solver_step_m"] = cell_entry
-        tk.Label(settings, text="m").grid(row=0, column=2, sticky="w", padx=(5, 0))
-        tk.Label(settings, textvariable=self.cell_count_text, anchor="w").grid(
-            row=1, column=0, columnspan=3, sticky="ew", pady=(3, 0),
-        )
-        settings.grid_columnconfigure(1, weight=1)
-        self.inputs["solver_step_m"].trace_add(
-            "write", lambda *_change: self._update_cell_count_hint(),
-        )
-        self._update_cell_count_hint()
-
-        self.run_button = tk.Button(
-            parent,
-            text="Run one lap",
-            command=self._start_run,
-            relief="raised",
-            bd=1,
-            padx=8,
-            pady=5,
-            font=FONT_BOLD,
-        )
-        self.run_button.grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=(0, 3))
-        self.saved_runs_button = tk.Button(
-            parent,
-            text="Saved run details",
-            command=self._open_saved_run_details,
-            state="disabled",
-            relief="raised",
-            bd=1,
-            padx=8,
-            pady=5,
-            font=FONT,
-        )
-        self.saved_runs_button.grid(row=1, column=1, sticky="ew", pady=(0, 3))
-        self.step_lap_button = tk.Button(
-            parent, text="Step lap", command=self._step_lap, bd=1, font=FONT,
-        )
-        self.step_lap_button.grid(row=2, column=0, sticky="ew", padx=(0, 4), pady=(0, 3))
-        self.resume_lap_button = tk.Button(
-            parent, text="Resume lap", command=self._resume_lap, state="disabled", bd=1, font=FONT,
-        )
-        self.resume_lap_button.grid(row=2, column=1, sticky="ew", pady=(0, 3))
-        tk.Label(parent, text="Calculation progress", anchor="w", font=FONT_BOLD).grid(
-            row=3, column=0, sticky="ew", pady=(2, 0),
-        )
-        self.stop_lap_button = tk.Button(
-            parent, text="Stop lap", command=self._stop_lap, state="disabled",
-            relief="raised", bd=1, font=FONT,
-        )
-        self.stop_lap_button.grid(row=3, column=1, sticky="ew", pady=(2, 0))
-        tk.Label(
-            parent, textvariable=self.calculation_progress_text,
-            anchor="w", justify="left", wraplength=350,
-        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(3, 2))
-        self.calculation_progress_bar = tk.Canvas(
-            parent, height=15, bd=1, relief="solid", highlightthickness=0,
-        )
-        self.calculation_progress_bar.grid(
-            row=5, column=0, columnspan=2, sticky="ew",
-        )
-        self.calculation_progress_bar.bind(
-            "<Configure>", lambda _event: self._draw_calculation_progress(),
-        )
-        self.status_text = tk.StringVar(value="Ready")
-        self.status_label = tk.Label(
-            parent,
-            textvariable=self.status_text,
-            anchor="w",
-            justify="left",
-            wraplength=350,
-        )
-        self.status_label.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        self.verify_lap_button = tk.Button(
-            parent, text="Verify saved lap…", font=FONT, command=self._verify_saved_lap,
-        )
-        self.verify_lap_button.grid(row=7, column=0, sticky="ew", padx=(0, 4), pady=(5, 0))
-        self.open_comparison_button = tk.Button(
-            parent, text="Open comparison…", font=FONT, command=self._open_comparison,
-        )
-        self.open_comparison_button.grid(row=7, column=1, sticky="ew", pady=(5, 0))
-        parent.grid_columnconfigure(0, weight=1)
-        parent.grid_columnconfigure(1, weight=1)
+        desktop_views.build_run_controls(self, parent)
 
     def _update_cell_count_hint(self) -> None:
         try:
@@ -1794,143 +1441,10 @@ class LapSimDesktop:
         details.configure(selectbackground=foreground, selectforeground=background)
 
     def _build_outputs(self, parent: tk.Widget) -> None:
-        box = tk.LabelFrame(
-            parent,
-            text="Lap outputs",
-            font=FONT_BOLD,
-            padx=7,
-            pady=7,
-            bd=1,
-            relief="solid",
-        )
-        box.pack(fill="x", pady=(0, 8))
-        outputs = (
-            ("Lap time", "lap_time", "s"),
-            ("Peak speed", "peak_speed", "km/h"),
-            ("Average speed", "average_speed", "km/h"),
-            ("Distance", "distance", "m"),
-            ("Net energy*", "energy", "kWh"),
-            ("Peak lateral", "lateral_g", "g"),
-            ("Lap entry speed", "entry_speed", "km/h"),
-            ("Lap exit speed", "exit_speed", "km/h"),
-        )
-        for index, (label, key, unit) in enumerate(outputs):
-            row, column = divmod(index, 2)
-            card = tk.Frame(box, bd=1, relief="solid", padx=5, pady=4)
-            card.grid(row=row, column=column, sticky="ew", padx=2, pady=2)
-            tk.Label(card, text=f"{label} ({unit})", anchor="w", font=("Segoe UI", 9)).pack(
-                fill="x"
-            )
-            value = tk.Label(
-                card,
-                text="—",
-                anchor="e",
-                padx=5,
-                pady=3,
-                relief="solid",
-                bd=1,
-                font=("Consolas", 13, "bold"),
-            )
-            value.pack(fill="x", pady=(2, 0))
-            self.output_values[key] = value
-        box.grid_columnconfigure(0, weight=1, uniform="output")
-        box.grid_columnconfigure(1, weight=1, uniform="output")
-        tk.Label(
-            box,
-            text=(
-                "*Equivalent battery model; not measured Prius fuel or battery use. "
-                "Default centerline is one initial-condition pass. AI comparison "
-                "closes seam speed only; neither is full-state periodic."
-            ),
-            anchor="w",
-            justify="left",
-            wraplength=315,
-            font=("Segoe UI", 9),
-        ).grid(row=4, column=0, columnspan=2, sticky="ew", padx=2, pady=(5, 0))
-
-        self.ai_output_box = tk.LabelFrame(
-            parent, text="Experimental path comparison", font=FONT_BOLD,
-            padx=7, pady=7, bd=1, relief="solid",
-        )
-        for index, (label, key, unit) in enumerate((
-            ("Geometric centerline", "baseline", "s"),
-            ("Best tested AI path", "candidate", "s"),
-            ("Candidate − centerline", "difference", "s"),
-            ("Displayed path length", "length", "m"),
-        )):
-            row, column = divmod(index, 2)
-            card = tk.Frame(self.ai_output_box, bd=1, relief="solid", padx=5, pady=4)
-            card.grid(row=row, column=column, sticky="ew", padx=2, pady=2)
-            tk.Label(card, text=f"{label} ({unit})", anchor="w", font=("Segoe UI", 9)).pack(fill="x")
-            value = tk.Label(
-                card, text="—", anchor="e", padx=5, pady=3,
-                relief="solid", bd=1, font=("Consolas", 13, "bold"),
-            )
-            value.pack(fill="x", pady=(2, 0))
-            self.ai_output_values[key] = value
-        self.ai_output_box.grid_columnconfigure(0, weight=1, uniform="ai_output")
-        self.ai_output_box.grid_columnconfigure(1, weight=1, uniform="ai_output")
-        tk.Label(
-            self.ai_output_box, textvariable=self.ai_result_text,
-            anchor="w", justify="left", wraplength=345,
-            font=("Segoe UI", 9),
-        ).grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=(5, 0))
-        self.ai_compare_button = tk.Button(
-            self.ai_output_box, text="Compare path numbers",
-            command=self._show_path_comparison, state="disabled",
-            relief="raised", bd=1,
-        )
-        self.ai_compare_button.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        self.ai_grid_check_button = tk.Button(
-            self.ai_output_box, text="Check finer grid (optional)",
-            command=self._start_ai_grid_check, state="disabled",
-            relief="raised", bd=1,
-        )
-        self.ai_grid_check_button.grid(
-            row=4, column=0, columnspan=2, sticky="ew", pady=(5, 0),
-        )
-        tk.Label(
-            self.ai_output_box, textvariable=self.ai_grid_check_text,
-            anchor="w", justify="left", wraplength=345,
-            font=("Segoe UI", 9),
-        ).grid(row=5, column=0, columnspan=2, sticky="ew", padx=2, pady=(4, 0))
+        desktop_views.build_outputs(self, parent)
 
     def _build_workspace_tabs(self, parent: tk.Widget) -> None:
-        tab_bar = tk.Frame(parent)
-        tab_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        for index, name in enumerate(("Analysis", "Driver view", "Timed sessions · WIP")):
-            button = tk.Button(
-                tab_bar,
-                text=name,
-                command=lambda selected=name: self._switch_tab(selected),
-                relief="raised",
-                bd=1,
-                font=FONT,
-                padx=12,
-                pady=5,
-            )
-            button.grid(row=0, column=index, sticky="ew", padx=(0, 5))
-            tab_bar.grid_columnconfigure(index, weight=1)
-            self.tab_buttons[name] = button
-
-        body = tk.Frame(parent)
-        body.grid(row=1, column=0, sticky="nsew")
-        body.grid_rowconfigure(0, weight=1)
-        body.grid_columnconfigure(0, weight=1)
-        self.tab_panels: dict[str, tk.Frame] = {}
-        for name in self.tab_buttons:
-            panel = tk.Frame(body)
-            panel.grid(row=0, column=0, sticky="nsew")
-            self.tab_panels[name] = panel
-
-        analysis = self.tab_panels["Analysis"]
-        analysis.grid_rowconfigure(1, weight=1)
-        analysis.grid_columnconfigure(0, weight=1)
-        self._build_comparison(analysis)
-        self._build_plot(analysis)
-        self._build_driver_view(self.tab_panels["Driver view"])
-        self._build_timed_sessions_tab(self.tab_panels["Timed sessions · WIP"])
-        self._switch_tab("Analysis")
+        desktop_views.build_workspace_tabs(self, parent)
 
     def _switch_tab(self, name: str) -> None:
         if name not in self.tab_panels:
@@ -1952,31 +1466,7 @@ class LapSimDesktop:
             self._draw_driver_view()
 
     def _build_comparison(self, parent: tk.Widget) -> None:
-        box = tk.LabelFrame(
-            parent, text="Compare car profiles", font=FONT_BOLD, padx=8, pady=7,
-            bd=1, relief="solid",
-        )
-        box.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        box.grid_columnconfigure(0, weight=1, uniform="cars")
-        box.grid_columnconfigure(1, weight=1, uniform="cars")
-        self.compare_a_menu = tk.OptionMenu(box, self.compare_a_var, "Profile A")
-        self.compare_b_menu = tk.OptionMenu(box, self.compare_b_var, "Profile B")
-        for column, menu in enumerate((self.compare_a_menu, self.compare_b_menu)):
-            menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
-            menu.grid(row=0, column=column, sticky="ew", padx=(0, 5), pady=(0, 4))
-            menu.bind("<Configure>", self._fit_menu_text, add="+")
-        self.compare_button = tk.Button(
-            box, text="Run comparison", command=self._start_comparison,
-            relief="raised", bd=1, font=FONT_BOLD,
-        )
-        self.compare_button.grid(row=0, column=2, sticky="ew", pady=(0, 4))
-        guidance = tk.Label(
-            box, text=("Comparisons use saved profile values and the standard "
-                       "centerline. Save any edits first."),
-            anchor="w", justify="left", font=("Segoe UI", 9), wraplength=720,
-        )
-        guidance.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(2, 0))
-        guidance.bind("<Configure>", self._wrap_label_to_width, add="+")
+        desktop_views.build_comparison(self, parent)
 
     def _open_model_notes(self) -> None:
         messagebox.showinfo(
@@ -2829,346 +2319,17 @@ class LapSimDesktop:
         self._apply_theme()
 
     def _build_plot(self, parent: tk.Widget) -> None:
-        plot_box = tk.LabelFrame(
-            parent,
-            text="Course and speed",
-            font=FONT_BOLD,
-            padx=6,
-            pady=5,
-            bd=1,
-            relief="solid",
-        )
-        plot_box.grid(row=1, column=0, sticky="nsew")
-        plot_box.grid_columnconfigure(0, weight=1)
-        plot_box.grid_rowconfigure(2, weight=1)
-
-        controls = self.plot_controls = tk.Frame(plot_box)
-        controls.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        controls.grid_columnconfigure(4, weight=1)
-        tk.Button(controls, text="Fit course", command=self._fit_course, padx=7).grid(
-            row=0, column=0, padx=(0, 4)
-        )
-        tk.Button(controls, text="Zoom +", command=lambda: self._zoom_axes(0.8)).grid(
-            row=0, column=1, padx=2
-        )
-        tk.Button(controls, text="Zoom −", command=lambda: self._zoom_axes(1.25)).grid(
-            row=0, column=2, padx=2
-        )
-        tk.Label(controls, text="Trace").grid(row=0, column=3, padx=(10, 3))
-        self.trace_menu = tk.OptionMenu(
-            controls, self.trace_var, *TRACE_OPTIONS,
-            command=lambda _choice: self._draw_plots(preserve_course_view=True),
-        )
-        self.trace_menu.configure(relief="raised", bd=1, anchor="w")
-        self.trace_menu.grid(row=0, column=4, sticky="ew")
-        self.trace_menu.bind("<Configure>", self._fit_menu_text, add="+")
-        self.trace_axis_menu = tk.OptionMenu(
-            controls, self.trace_axis_var, "Distance", "Time",
-            command=lambda _choice: self._draw_plots(preserve_course_view=True),
-        )
-        self.trace_axis_menu.configure(relief="raised", bd=1, width=8, anchor="w")
-        self.trace_axis_menu.grid(row=0, column=5, padx=(4, 0))
-        self.plot_hint = tk.Label(
-            controls,
-            text="Drag map to pan · wheel to zoom",
-            anchor="e",
-        )
-        self.plot_hint.grid(row=1, column=0, columnspan=6, sticky="e")
-
-        self.course_warning_label = tk.Label(
-            plot_box,
-            text=self._course_notice_text(),
-            anchor="w", justify="left", wraplength=780, font=("Segoe UI", 9),
-        )
-        self.course_warning_label.grid(row=1, column=0, sticky="ew", pady=(0, 5))
-        self.course_warning_label.bind("<Configure>", self._wrap_label_to_width, add="+")
-        self._compact_options[self.course_warning_label] = {"font": ("Segoe UI", -11)}
-
-        self.figure = Figure(figsize=(9.0, 6.5), dpi=100, constrained_layout=True)
-        self.course_ax = self.figure.add_subplot(2, 1, 1)
-        self.speed_ax = self.figure.add_subplot(2, 1, 2)
-        self.canvas = FigureCanvasTkAgg(self.figure, master=plot_box)
-        self.canvas_widget = self.canvas.get_tk_widget()
-        self.canvas_widget.grid(row=2, column=0, sticky="nsew")
-        self.canvas.mpl_connect("button_press_event", self._pan_start)
-        self.canvas.mpl_connect("motion_notify_event", self._pan_move)
-        self.canvas.mpl_connect("button_release_event", self._pan_end)
-        self.canvas.mpl_connect("scroll_event", self._wheel_zoom)
-        self._draw_plots()
+        desktop_views.build_plot(self, parent)
 
     def _build_driver_view(self, parent: tk.Frame) -> None:
-        parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(1, weight=1)
-        heading = tk.Frame(parent)
-        heading.grid(row=0, column=0, sticky="ew", pady=(2, 5))
-        tk.Label(
-            heading,
-            text="Driver-centered course view",
-            font=FONT_BOLD,
-            anchor="w",
-        ).pack(side="left")
-        self.driver_heading = tk.Label(
-            heading,
-            textvariable=self.driver_run_label,
-            anchor="e", justify="right", wraplength=380,
-        )
-        self.driver_heading.pack(side="right", fill="x", expand=True, padx=(5, 0))
-        self.driver_heading.bind("<Configure>", self._wrap_label_to_width, add="+")
-
-        self.driver_canvas = tk.Canvas(
-            parent, highlightthickness=1, bd=0, relief="solid",
-        )
-        self.driver_canvas.grid(row=1, column=0, sticky="nsew")
-        self.driver_canvas.bind("<Configure>", lambda _event: self._draw_driver_view())
-        self.driver_canvas.bind("<MouseWheel>", self._zoom_driver_view)
-
-        controls = self.driver_controls = tk.Frame(parent)
-        controls.grid(row=2, column=0, sticky="ew", pady=(7, 2))
-        controls.grid_columnconfigure(3, weight=1)
-        self.driver_play_button = tk.Button(
-            controls, text="Play", command=self._toggle_driver_playback,
-            state="disabled", width=8,
-        )
-        self.driver_play_button.grid(row=0, column=0, padx=(0, 4))
-        tk.Button(controls, text="Start", command=self._reset_driver_playback).grid(
-            row=0, column=1, padx=(0, 8)
-        )
-        tk.Label(
-            controls, textvariable=self.driver_replay_heading, wraplength=120, justify="left",
-        ).grid(row=0, column=2, padx=(0, 3))
-        self.driver_replay_menu = tk.OptionMenu(
-            controls, self.driver_replay_var, "—",
-        )
-        self.driver_replay_menu.configure(state="disabled")
-        self.driver_replay_menu.grid(row=0, column=3, sticky="ew", padx=(0, 8))
-        self.driver_replay_menu.bind("<Configure>", self._fit_menu_text, add="+")
-        tk.Label(controls, text="Playback").grid(row=0, column=4, padx=(0, 3))
-        self.driver_speed_menu = tk.OptionMenu(
-            controls, self.driver_speed_var, "0.25×", "0.5×", "1×", "2×", "4×",
-        )
-        self.driver_speed_menu.grid(row=0, column=5)
-        self.driver_progress = tk.Scale(
-            parent,
-            orient="horizontal",
-            from_=0,
-            to=1000,
-            resolution=1,
-            showvalue=False,
-            variable=self.driver_progress_var,
-            command=self._on_driver_scrub,
-            highlightthickness=0,
-        )
-        self.driver_progress.grid(row=3, column=0, sticky="ew")
-
-        measures = tk.Frame(parent)
-        measures.grid(row=4, column=0, sticky="ew", pady=(3, 5))
-        for column, (key, title, weight) in enumerate((
-            ("time", "TIME (s)", 23),
-            ("distance", "STATION (m)", 24),
-            ("speed", "SPEED (km/h)", 17),
-            ("lateral", "LATERAL (g)", 16),
-            ("heading", "MAP HEADING (°)", 20),
-        )):
-            box = tk.Frame(measures, relief="solid", bd=1, padx=7, pady=5)
-            box.grid(row=0, column=column, sticky="nsew", padx=(0, 4))
-            measures.grid_columnconfigure(column, weight=weight, uniform="hud")
-            title_label = self._driver_readout(box, title, self.driver_values[key])
-            if key == "heading":
-                self.driver_heading_title_label = title_label
-        tk.Label(
-            parent, textvariable=self.driver_decision_title,
-            font=FONT_BOLD, anchor="w",
-        ).grid(row=5, column=0, sticky="ew", pady=(3, 3))
-        decision_boxes = tk.Frame(parent)
-        decision_boxes.grid(row=6, column=0, sticky="ew")
-        for column in range(5):
-            decision_boxes.grid_columnconfigure(column, weight=1, uniform="decision")
-        for index, (key, title, _scale, _format) in enumerate(DRIVER_CELL_BOXES):
-            row, column = divmod(index, 5)
-            box = tk.Frame(decision_boxes, relief="solid", bd=1, padx=7, pady=4)
-            box.grid(row=row, column=column, sticky="nsew", padx=(0, 4), pady=(0, 4))
-            title_label = self._driver_readout(box, title, self.driver_decision_values[key])
-            self.driver_decision_title_labels.append(title_label)
-        self.driver_notice = tk.Label(
-            parent,
-            textvariable=self.driver_note_var,
-            justify="left",
-            anchor="w",
-            wraplength=820,
-            font=("Segoe UI", 9),
-        )
-        self.driver_notice.grid(row=7, column=0, sticky="ew", pady=(2, 3))
-        self.driver_notice.bind("<Configure>", self._wrap_label_to_width, add="+")
-        self._compact_options[self.driver_notice] = {"font": ("Segoe UI", -11)}
+        desktop_views.build_driver_view(self, parent)
 
     def _driver_readout(self, box: tk.Frame, title: str, value: tk.StringVar) -> tk.Label:
         """Let long units wrap within the card instead of pushing another card off-screen."""
-        self._compact_options[box] = {"padx": 2, "pady": 2}
-        caption = tk.Label(box, text=title, font=("Segoe UI", 8), anchor="w", justify="left")
-        caption.pack(fill="x")
-        readout = tk.Label(box, textvariable=value, font=("Consolas", 12), anchor="w", justify="left")
-        self._compact_options[readout] = {"font": ("Consolas", -13)}
-        readout.pack(side="bottom", fill="x")
-        for label in (caption, readout):
-            label.bind("<Configure>", self._wrap_label_to_width, add="+")
-        return caption
+        return desktop_views.driver_readout(self, box, title, value)
 
     def _build_timed_sessions_tab(self, parent: tk.Frame) -> None:
-        parent.grid_rowconfigure(0, weight=1)
-        parent.grid_columnconfigure(0, weight=1)
-        canvas = tk.Canvas(parent, highlightthickness=0, bd=0)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar = tk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        content = tk.Frame(canvas)
-        content.grid_columnconfigure(0, weight=1)
-        content_window = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind(
-            "<Configure>",
-            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda event: canvas.itemconfigure(content_window, width=event.width),
-        )
-        parent = content
-        tk.Label(
-            parent,
-            text="Timed sessions and ghost · Work in Progress",
-            font=FONT_TITLE,
-            anchor="w",
-        ).grid(row=0, column=0, sticky="ew", pady=(10, 12))
-        tk.Label(
-            parent,
-            text=(
-                "Planned teammate workflow: choose a versioned Terps vehicle and "
-                "controller, drive a timed session against a ghost, save the "
-                "complete run, and generate a comparison report. Recorded control "
-                "inputs would then replay through the engineering model with "
-                "defined numerical agreement tolerances."
-            ),
-            justify="left",
-            anchor="w",
-            wraplength=760,
-            font=FONT,
-        ).grid(row=1, column=0, sticky="ew", pady=(0, 16))
-        tk.Label(
-            parent,
-            text="Current state",
-            font=FONT_BOLD,
-            anchor="w",
-        ).grid(row=2, column=0, sticky="ew", pady=(0, 5))
-        tk.Label(
-            parent,
-            text=(
-                "The desktop app can compare car profiles and save modeled lap "
-                "records. Interactive driving, a live ghost, a versioned Terps "
-                "controller, and full-session comparison remain unavailable. "
-                "The bounded synthetic preview can save its own trace and check "
-                "recorded-control replay."
-            ),
-            justify="left",
-            anchor="w",
-            wraplength=760,
-            font=FONT,
-        ).grid(row=3, column=0, sticky="ew", pady=(0, 16))
-        tk.Button(
-            parent, text="Start timed session (not available)", state="disabled",
-            relief="raised", bd=1,
-        ).grid(row=4, column=0, sticky="w")
-        tk.Label(
-            parent,
-            text="Bounded driving preview",
-            font=FONT_BOLD,
-            anchor="w",
-        ).grid(row=5, column=0, sticky="ew", pady=(22, 5))
-        tk.Label(
-            parent,
-            text=(
-                "Drive 80 m on a synthetic rounded rectangle with a synthetic "
-                "four-wheel car. Steering and speed react to modeled pose and "
-                "local grip. This separate model has no battery, motor, thermal "
-                "system, ghost, or Formula SAE timed-lap result. The 3 m half-width "
-                "is an assumption, not measured cone clearance. It uses "
-                "Cell size (max) from Calculate; requests above 0.5 m keep the "
-                "finer synthetic source grid. An eligible selected AI path can "
-                "also be tracked for 80 m by this separate synthetic car; the "
-                "pose road condition below is selected independently."
-            ),
-            justify="left", anchor="w", wraplength=760, font=FONT,
-        ).grid(row=6, column=0, sticky="ew", pady=(0, 9))
-        scenario_controls = tk.Frame(parent)
-        scenario_controls.grid(row=7, column=0, sticky="w", pady=(0, 4))
-        tk.Label(scenario_controls, text="Road condition").pack(
-            side="left", padx=(0, 6),
-        )
-        self.pose_scenario_menu = tk.OptionMenu(
-            scenario_controls, self.pose_scenario_var,
-            POSE_SCENARIO_UNIFORM, POSE_SCENARIO_PATCH,
-        )
-        self.pose_scenario_menu.configure(relief="raised", bd=1, font=FONT)
-        self.pose_scenario_menu.pack(side="left")
-        tk.Label(scenario_controls, text="Initial lateral offset (m)").pack(
-            side="left", padx=(16, 6),
-        )
-        self.pose_offset_entry = tk.Entry(
-            scenario_controls, textvariable=self.pose_offset_var,
-            width=8, relief="sunken", bd=1, font=FONT,
-        )
-        self.pose_offset_entry.pack(side="left")
-        tk.Label(
-            parent,
-            text=("Optional assumed patch on the first synthetic bend: world "
-                  "x 36–55 m, y −3–16 m; road grip 0.3× the base. "
-                  "No measured dry or wet-road calibration. Initial offset "
-                  f"range: ±{PoseDriverSettings().usable_half_width_m:.1f} m "
-                  "from center; positive is left of travel."),
-            justify="left", anchor="w", wraplength=760,
-        ).grid(row=8, column=0, sticky="ew", pady=(0, 8))
-        pose_actions = tk.Frame(parent)
-        pose_actions.grid(row=9, column=0, sticky="w")
-        self.pose_preview_button = tk.Button(
-            pose_actions, text="Run 80 m synthetic pose preview",
-            command=self._start_pose_preview,
-            relief="raised", bd=1,
-        )
-        self.pose_preview_button.pack(side="left")
-        self.pose_save_button = tk.Button(
-            pose_actions, text="Save last synthetic trace…",
-            command=self._save_pose_record, state="disabled",
-            relief="raised", bd=1,
-        )
-        self.pose_save_button.pack(side="left", padx=(8, 0))
-        self.pose_load_button = tk.Button(
-            pose_actions, text="Load synthetic trace…",
-            command=self._load_pose_record, relief="raised", bd=1,
-        )
-        self.pose_load_button.pack(side="left", padx=(8, 0))
-        self.pose_ai_preview_button = tk.Button(
-            parent, text="Preview selected AI path (80 m)",
-            command=lambda: self._start_pose_preview(use_selected_ai_path=True),
-            state="disabled", relief="raised", bd=1,
-        )
-        self.pose_ai_preview_button.grid(row=10, column=0, sticky="w", pady=(7, 0))
-        tk.Label(
-            parent, textvariable=self.pose_ai_availability,
-            justify="left", anchor="w", wraplength=760, font=FONT,
-        ).grid(row=11, column=0, sticky="ew", pady=(4, 0))
-        tk.Label(
-            parent, textvariable=self.pose_preview_status,
-            justify="left", anchor="w", wraplength=760, font=FONT,
-        ).grid(row=12, column=0, sticky="ew", pady=(8, 0))
-        tk.Label(
-            parent, textvariable=self.pose_record_status,
-            justify="left", anchor="w", wraplength=760, font=FONT,
-        ).grid(row=13, column=0, sticky="ew", pady=(4, 0))
-        for widget in (canvas, content, *self._walk_widgets(content)):
-            widget.bind(
-                "<MouseWheel>",
-                lambda event: canvas.yview_scroll(-int(event.delta / 120), "units"),
-            )
-        self._update_pose_ai_preview_availability()
+        desktop_views.build_timed_sessions_tab(self, parent)
 
     def _on_pose_scenario_change(self) -> None:
         if self.run_in_progress:
@@ -3576,57 +2737,7 @@ class LapSimDesktop:
         self._draw_driver_view()
 
     def _render_driver_frame(self) -> None:
-        playback = self.driver_playback
-        if playback is None:
-            return
-        frame = playback.frame_at(self._driver_playback_time_s)
-        self.driver_values["time"].set(
-            f"{frame.time_s:.2f} elapsed" if self._driver_live_mode
-            else f"{frame.time_s:.2f} / {playback.duration_s:.2f}"
-        )
-        station_available = (
-            playback.projection_valid_at(self._driver_playback_time_s)
-            if isinstance(playback, (PoseDriverPlayback, PoseDriverLivePlayback))
-            else True
-        )
-        self.driver_values["distance"].set(
-            f"{frame.distance_m:.1f} / {playback.track.length_m:.1f}"
-            if station_available else "—"
-        )
-        self.driver_values["speed"].set(f"{frame.speed_mps * 3.6:.1f}")
-        self.driver_values["lateral"].set(
-            f"{frame.lateral_acceleration_mps2 / 9.80665:+.2f}"
-            if np.isfinite(frame.lateral_acceleration_mps2) else "—"
-        )
-        self.driver_values["heading"].set(
-            f"{float(np.degrees(frame.course_heading_rad)):+.1f}"
-        )
-        if isinstance(playback, (PoseDriverPlayback, PoseDriverLivePlayback)):
-            pose_values = playback.control_values_at(self._driver_playback_time_s)
-            for index, (key, _title, _scale, _format) in enumerate(DRIVER_CELL_BOXES):
-                raw = pose_values[index] if pose_values is not None else None
-                self.driver_decision_values[key].set(
-                    f"{raw:{POSE_DRIVER_BOX_FORMATS[index]}}"
-                    if raw is not None and np.isfinite(raw) else "—"
-                )
-        else:
-            decision = self._live_decision if self._driver_live_mode else frame.decision
-            for key, _title, scale, format_spec in DRIVER_CELL_BOXES:
-                raw = getattr(decision, key) if decision is not None else None
-                self.driver_decision_values[key].set(
-                    f"{raw * scale:{format_spec}}"
-                    if isinstance(raw, (int, float)) and np.isfinite(raw)
-                    else "—"
-                )
-        self._driver_updating_scale = True
-        self.driver_progress_var.set(
-            1000.0 * frame.distance_m / playback.track.length_m
-            if self._driver_live_mode else
-            1000.0 * frame.time_s / playback.duration_s
-            if playback.duration_s > 0 else 0.0
-        )
-        self._driver_updating_scale = False
-        self._draw_driver_view()
+        desktop_views.render_driver_frame(self)
 
     def _draw_driver_view(self) -> None:
         canvas = self.driver_canvas
@@ -3671,52 +2782,8 @@ class LapSimDesktop:
         )
         if locate:
             width, height = viewport_w, viewport_h
-        ahead_m = self._driver_look_ahead_m
-        behind_m = ahead_m * 0.25
-        scale = height * 0.80 / (ahead_m + behind_m)
-        origin_x = width / 2.0
-        origin_y = height * 0.78
-        samples = playback.local_path_m(
-            frame, behind_m=behind_m, ahead_m=ahead_m,
-            spacing_m=max(0.75, ahead_m / 100.0),
-        )
-        coords: list[float] = []
-        for right_m, forward_m in samples:
-            coords.extend((origin_x + right_m * scale, origin_y - forward_m * scale))
-        if len(coords) >= 4:
-            canvas.create_line(
-                *coords, fill=foreground, width=2, smooth=False,
-                tags=("driver_live_path",),
-            )
-        # The triangular marker stays fixed; the displayed course rotates.
-        canvas.create_polygon(
-            origin_x, origin_y - 13,
-            origin_x - 9, origin_y + 11,
-            origin_x + 9, origin_y + 11,
-            outline=foreground, fill=background, width=2,
-        )
-        canvas.create_text(
-            12, 12, text="FORWARD ↑", anchor="nw", fill=foreground,
-            font=FONT_BOLD,
-        )
-        compact = locate and height < 180
-        canvas.create_text(
-            12 if compact else width - 12, 36 if compact else 12,
-            text=("LIVE SYNTHETIC POSE · ASSUMED PATH"
-                  if isinstance(playback, PoseDriverLivePlayback) else
-                  ("LIVE MODEL STEP" if self._driver_stream_active
-                   else "LAST ACCEPTED STEP") + " · REFERENCE PATH"
-                  if self._driver_live_mode else
-                  "SYNTHETIC POSE MODEL · EXPERIMENT"
-                  if isinstance(playback, PoseDriverPlayback) else
-                  "MODEL REFERENCE · NOT POSE"),
-            anchor="nw" if compact else "ne", fill=foreground,
-            font=("Consolas", 9),
-        )
-        canvas.create_text(
-            12, height - 12,
-            text=f"Look-ahead {ahead_m:.0f} m · wheel to zoom",
-            anchor="sw", fill=foreground, font=("Consolas", 9),
+        desktop_views.draw_driver_path(
+            self, canvas, playback, frame, width, height, background, foreground, locate=locate,
         )
         if locate and step is not None:
             self._draw_step_map(
@@ -3735,166 +2802,23 @@ class LapSimDesktop:
         step: LapProgressSnapshot, width: int, height: int, background: str, foreground: str,
     ) -> None:
         """Fit the entire solver grid in fixed map axes, including the closing point."""
-        left, right = width - 252, width - 12
-        compact = height < 180
-        top, bottom = (6, height - 6) if compact else (38, min(height - 10, 272))
-        upper, lower = (top + 40, bottom - 50) if compact else (top + 48, bottom - 62)
-        xs, ys = playback.track_x, playback.track_y
-        xmin, xmax = float(xs.min()), float(xs.max())
-        ymin, ymax = float(ys.min()), float(ys.max())
-        scale = min(
-            (right - left - 44) / (xmax - xmin) if xmax > xmin else float("inf"),
-            (lower - upper) / (ymax - ymin) if ymax > ymin else float("inf"),
+        desktop_views.draw_step_map(
+            canvas, playback, frame, step, width, height, background, foreground,
         )
-        if not isfinite(scale) or scale <= 0:
-            return
-        mid = (left + right) / 2
-        # The local path rotates, but this projection always has +Y pointing up.
-        map_x = mid + (xs - (xmin + xmax) / 2) * scale
-        map_y = (upper + lower) / 2 - (ys - (ymin + ymax) / 2) * scale
-        x = mid + (frame.x_m - (xmin + xmax) / 2) * scale
-        y = (upper + lower) / 2 - (frame.y_m - (ymin + ymax) / 2) * scale
-
-        def tags(part: str) -> tuple[str, str]:
-            return "step_map", "step_map_" + part
-
-        def label(
-            part: str, px: float, py: float, text: str,
-            anchor: Literal["center", "w", "e"] = "center",
-        ) -> None:
-            header = part == "title"
-            canvas.create_text(
-                px, py, text=text, anchor=anchor, tags=tags(part),
-                fill=background if header else foreground,
-                font=("Segoe UI", -11 if compact else -12, "bold" if header else "normal"),
-            )
-
-        canvas.create_rectangle(
-            left, top, right, bottom, fill=background, outline=foreground, tags=tags("panel"),
-        )
-        bar = 16 if compact else 20
-        canvas.create_rectangle(
-            left, top, right, top + bar, fill=foreground, outline="", tags=tags("bar"),
-        )
-        label("title", mid, top + bar / 2, f"Fixed course · Cell {step.cell_index + 1}/{step.cell_count}")
-        key_y = top + bar + 8
-        canvas.create_rectangle(
-            left + 8, key_y - 4, left + 16, key_y + 4,
-            outline=foreground, fill=background, tags=tags("symbol"),
-        )
-        label("key", left + 21, key_y, "Start", "w")
-        label("axes", right - 8, key_y, "+X →    +Y ↑", "e")
-        canvas.create_line(
-            *np.column_stack((map_x, map_y)).ravel().tolist(),
-            fill=foreground, width=1.5, smooth=False, tags=tags("path"),
-        )
-        sx, sy = map_x[0], map_y[0]
-        canvas.create_rectangle(
-            sx - 6, sy - 6, sx + 6, sy + 6,
-            outline=foreground, fill=background, tags=tags("start"),
-        )
-        angle = frame.course_heading_rad
-        tip = (x + 15 * cos(angle), y - 15 * sin(angle))
-        # An arrow parallel to the road needs contrast against the line itself.
-        canvas.create_line(
-            x, y, *tip, fill=background, width=4, arrow="last", arrowshape=(8, 9, 4),
-            tags=tags("halo"),
-        )
-        canvas.create_line(
-            x, y, *tip, fill=foreground, width=2, arrow="last", arrowshape=(6, 7, 3),
-            tags=tags("heading"),
-        )
-        canvas.create_oval(
-            x - 3.5, y - 3.5, x + 3.5, y + 3.5,
-            fill=foreground, outline=background, tags=tags("marker"),
-        )
-        power = step.battery_power_w
-        net = f"{power / 1000:+.1f}" if power is not None and isfinite(power) else "—"
-        label("position", mid, bottom - (24 if compact else 30),
-              f"X {frame.x_m:+.1f} m    Y {frame.y_m:+.1f} m")
-        label("values", mid, bottom - (9 if compact else 12),
-              f"{step.speed_mps * 3.6:.1f} km/h · {net} kW net")
 
     def _draw_driver_static_preview(
         self, canvas: tk.Canvas, track: Any, width: int, height: int,
         foreground: str,
     ) -> None:
         """Fit the source map while no accepted solver cell is being shown."""
-
-        x_m = np.asarray(track.x_m, dtype=float)
-        y_m = np.asarray(track.y_m, dtype=float)
-        if x_m.size > 1500:
-            indices = np.linspace(0, x_m.size - 1, 1500, dtype=int)
-            x_m = x_m[indices]
-            y_m = y_m[indices]
-        x_center = 0.5 * (float(np.min(x_m)) + float(np.max(x_m)))
-        y_center = 0.5 * (float(np.min(y_m)) + float(np.max(y_m)))
-        x_span = float(np.max(x_m) - np.min(x_m))
-        y_span = float(np.max(y_m) - np.min(y_m))
-        scale = min(
-            (width - 60.0) / max(x_span, 1.0),
-            (height - 90.0) / max(y_span, 1.0),
-        )
-        coords: list[float] = []
-        for x, y in zip(x_m, y_m, strict=True):
-            coords.extend((
-                width / 2.0 + (float(x) - x_center) * scale,
-                height / 2.0 - (float(y) - y_center) * scale,
-            ))
-        if len(coords) >= 4:
-            canvas.create_line(
-                *coords, fill=foreground, width=2, smooth=False,
-                tags=("driver_preview_path",),
-            )
-        start_x, start_y = coords[:2]
-        canvas.create_oval(
-            start_x - 4, start_y - 4, start_x + 4, start_y + 4,
-            outline=foreground, width=2, tags=("driver_preview_start",),
-        )
-        canvas.create_text(
-            12, 12, text="STATIC SOURCE COURSE · NO VEHICLE POSE",
-            anchor="nw", fill=foreground, font=FONT_BOLD,
-        )
-        canvas.create_text(
-            12, height - 12,
-            text="Start marked · waiting for accepted model cells",
-            anchor="sw", fill=foreground, font=("Consolas", 9),
-        )
+        desktop_views.draw_driver_static_preview(canvas, track, width, height, foreground)
 
     def _theme_colors(self) -> tuple[str, str]:
         return ("#000000", "#ffffff") if self.is_dark.get() else ("#ffffff", "#000000")
 
     def _draw_calculation_progress(self) -> None:
         """Draw one plain bar; percentages describe only accepted cells in a pass."""
-
-        canvas = self.calculation_progress_bar
-        background, foreground = self._theme_colors()
-        canvas.configure(background=background)
-        canvas.delete("all")
-        # Before layout, options can be Tk screen distances such as "10c".
-        # Use Tk's requested pixel size until the actual geometry is available.
-        width, height = canvas.winfo_width(), canvas.winfo_height()
-        if width <= 1:
-            width = max(canvas.winfo_reqwidth(), 2)
-        if height <= 1:
-            height = max(canvas.winfo_reqheight(), 2)
-        interior_width = max(width - 2, 0)
-        if self._calculation_progress_mode in {"determinate", "complete"}:
-            fill_width = round(interior_width * self._calculation_progress_fraction)
-            if fill_width:
-                canvas.create_rectangle(
-                    1, 1, 1 + fill_width, height - 1,
-                    fill=foreground, outline="",
-                )
-        elif self._calculation_progress_mode == "indeterminate":
-            segment_width = min(interior_width, max(12, round(interior_width * 0.18)))
-            span = max(interior_width - segment_width, 0)
-            phase = (self._calculation_progress_tick * 8) % max(2 * span, 1)
-            left = 1 + (phase if phase <= span else 2 * span - phase)
-            canvas.create_rectangle(
-                left, 1, left + segment_width, height - 1,
-                fill=foreground, outline="",
-            )
+        desktop_views.draw_calculation_progress(self)
 
     def _animate_calculation_progress(self) -> None:
         self._calculation_progress_after_id = None
@@ -3991,161 +2915,10 @@ class LapSimDesktop:
         self._draw_calculation_progress()
 
     def _draw_plots(self, *, preserve_course_view: bool = False) -> None:
-        if self.figure is None or self.canvas is None:
-            return
-        background, foreground = self._theme_colors()
-        previous_xlim = self.course_ax.get_xlim() if preserve_course_view else None
-        previous_ylim = self.course_ax.get_ylim() if preserve_course_view else None
-
-        self.figure.set_facecolor(background)
-        self.course_ax.clear()
-        self.speed_ax.clear()
-        for axis in (self.course_ax, self.speed_ax):
-            axis.set_facecolor(background)
-            axis.tick_params(axis="both", colors=foreground, labelsize=9)
-            for spine in axis.spines.values():
-                spine.set_color(foreground)
-
-        x = np.asarray(self.track.x_m, dtype=float)
-        y = np.asarray(self.track.y_m, dtype=float)
-        if self._selected_path_track is None:
-            self.course_ax.plot(x, y, color=foreground, linewidth=1.4)
-        else:
-            selected_x = np.asarray(self._selected_path_track.x_m, dtype=float)
-            selected_y = np.asarray(self._selected_path_track.y_m, dtype=float)
-            self.course_ax.plot(
-                x, y, color=foreground, linewidth=1.0, linestyle="--",
-                label="Reference course",
-            )
-            self.course_ax.plot(
-                selected_x, selected_y, color=foreground, linewidth=1.7,
-                label="Selected model path",
-            )
-            self.course_ax.legend(
-                frameon=False, labelcolor=foreground, facecolor=background,
-                fontsize=8,
-            )
-        if self._displayed_ai_road is not None:
-            patch = self._displayed_ai_road.patches[0]
-            self.course_ax.add_patch(Rectangle(
-                (patch.x_min_m, patch.y_min_m),
-                patch.x_max_m - patch.x_min_m,
-                patch.y_max_m - patch.y_min_m,
-                fill=False, edgecolor=foreground, linewidth=1.1,
-                linestyle=":", label="Assumed low-grip rectangle",
-            ))
-            self.course_ax.legend(
-                frameon=False, labelcolor=foreground, facecolor=background,
-                fontsize=8,
-            )
-        self.course_ax.plot(
-            [x[0]],
-            [y[0]],
-            marker="s",
-            markersize=6,
-            markerfacecolor=background,
-            markeredgecolor=foreground,
-            linestyle="none",
-        )
-        course_title = self.course_ax.set_title(
-            (f"Top-down {self.course_spec.label} · {self.track.length_m:.0f} m"
-             if self._selected_path_track is None else
-             f"Top-down model path ({self.course_spec.label}) · "
-             f"{self._selected_path_track.length_m:.0f} m"),
-            color=foreground,
-            loc="left",
-            fontsize=11,
-        )
-        # Equal aspect can put the left spine near the middle of a narrow plot.
-        # Keep the existing title artist but center its text over the map.
-        course_title.set_x(0.5)
-        course_title.set_horizontalalignment("center")
-        self.course_ax.set_xlabel("Map X (m)", color=foreground, fontsize=9)
-        self.course_ax.set_ylabel("Map Y (m)", color=foreground, fontsize=9)
-        self.course_ax.set_aspect("equal", adjustable="box")
-        self.course_ax.grid(False)
-        if previous_xlim and previous_ylim:
-            self.course_ax.set_xlim(previous_xlim)
-            self.course_ax.set_ylim(previous_ylim)
-        else:
-            self._fit_course()
-
-        trace_label = self.trace_var.get()
-        trace_channel, scale, unit = TRACE_OPTIONS[trace_label]
-        horizontal_label = self.trace_axis_var.get()
-        horizontal_channel = (
-            "vehicle.time_s" if horizontal_label == "Time" else "vehicle.distance_m"
-        )
-        runs = (
-            self._comparison_results
-            if self._comparison_results is not None
-            else (("Current run", self._last_result),)
-            if self._last_result is not None
-            else ()
-        )
-        plotted = 0
-        for (name, result), line_style in zip(runs, ("-", "--"), strict=False):
-            if result.telemetry is None:
-                continue
-            try:
-                horizontal = np.asarray(
-                    result.telemetry[horizontal_channel], dtype=float
-                )
-                values = np.asarray(result.telemetry[trace_channel], dtype=float) * scale
-            except KeyError:
-                continue
-            if horizontal.shape != values.shape or horizontal.size == 0:
-                continue
-            self.speed_ax.plot(
-                horizontal, values, color=foreground, linestyle=line_style,
-                linewidth=1.2, label=name,
-            )
-            plotted += 1
-        if self._comparison_results is not None and plotted:
-            self.speed_ax.legend(
-                frameon=False, labelcolor=foreground, facecolor=background,
-                fontsize=8,
-            )
-        if not plotted:
-            self.speed_ax.text(
-                0.5,
-                0.5,
-                "Run a lap to display this trace" if not runs else "Trace unavailable",
-                color=foreground,
-                ha="center",
-                va="center",
-                transform=self.speed_ax.transAxes,
-            )
-        self.speed_ax.set_title(
-            f"{trace_label} by {horizontal_label.lower()}", color=foreground,
-            loc="left", fontsize=11,
-        )
-        self.speed_ax.set_xlabel(
-            "Time (s)" if horizontal_label == "Time" else "Distance (m)",
-            color=foreground, fontsize=9,
-        )
-        axis_text = f"{trace_label} ({unit})"
-        if len(axis_text) > 20:
-            axis_text = axis_text.replace(" ", "\n", 1)
-        self.speed_ax.set_ylabel(axis_text, color=foreground, fontsize=9)
-        self.speed_ax.grid(False)
-        self.canvas.draw_idle()
+        desktop_views.draw_plots(self, preserve_course_view=preserve_course_view)
 
     def _fit_course(self) -> None:
-        if self.course_ax is None:
-            return
-        x = np.asarray(self.track.x_m, dtype=float)
-        y = np.asarray(self.track.y_m, dtype=float)
-        span = max(float(np.ptp(x)), float(np.ptp(y)), 1.0)
-        margin = max(span * 0.04, 2.0)
-        # Tall, narrow courses still need room for map ticks and a pan target.
-        # Padding only X retains the height-limited scale and the full course.
-        x_margin = margin + max(0.0, (span - float(np.ptp(x))) / 2)
-        self.course_ax.set_xlim(float(np.min(x)) - x_margin, float(np.max(x)) + x_margin)
-        self.course_ax.set_ylim(float(np.min(y)) - margin, float(np.max(y)) + margin)
-        self.course_ax.set_aspect("equal", adjustable="box")
-        if self.canvas is not None:
-            self.canvas.draw_idle()
+        desktop_views.fit_course(self)
 
     def _zoom_axes(self, factor: float) -> None:
         xlim = self.course_ax.get_xlim()
@@ -6765,28 +5538,7 @@ class LapSimDesktop:
         self._schedule_after(100, self._poll_result)
 
     def _show_result(self, result: Any, *, track_length_m: float | None = None) -> None:
-        summary = summarize_lap(
-            result, self.track.length_m if track_length_m is None else track_length_m
-        )
-        values = {
-            "lap_time": f"{summary.lap_time_s:.2f}",
-            "peak_speed": f"{summary.peak_speed_kph:.1f}",
-            "average_speed": f"{summary.average_speed_kph:.1f}",
-            "distance": f"{summary.distance_m:.0f}",
-            "energy": f"{summary.pack_energy_kwh:.5f}",
-            "lateral_g": f"{summary.peak_lateral_g:.2f}",
-            "entry_speed": (
-                f"{result.starting_speed_mps * 3.6:.1f}"
-                if result.starting_speed_mps is not None else "—"
-            ),
-            "exit_speed": (
-                f"{result.ending_speed_mps * 3.6:.1f}"
-                if result.ending_speed_mps is not None else "—"
-            ),
-        }
-        for key, value in values.items():
-            self.output_values[key].configure(text=value)
-        self._draw_plots(preserve_course_view=True)
+        desktop_views.show_result(self, result, track_length_m=track_length_m)
 
     def _ai_grid_check_eligible(self) -> bool:
         if (
@@ -6986,234 +5738,16 @@ class LapSimDesktop:
         )
 
     def _show_path_comparison(self) -> None:
-        if self._path_comparison is None:
-            return
-        plan, comparison, assumptions = self._path_comparison
-        if (
-            comparison.baseline_time_s is None
-            or comparison.candidate_time_s is None
-            or comparison.baseline_run is None
-            or not comparison.baseline_run.completed
-            or comparison.candidate_run is None or not comparison.candidate_run.completed
-        ):
-            return
-        baseline = summarize_lap(
-            comparison.baseline_run, plan.baseline_track.length_m
-        )
-        candidate = summarize_lap(
-            comparison.candidate_run, comparison.candidate_track.length_m
-        )
-        course_label = self.course_spec.label
-        synthetic_course = self.course_spec.synthetic
-        window = tk.Toplevel(self.root)
-        window.title("LapSim path comparison")
-        window.geometry("800x575")
-        body = tk.Frame(window, padx=12, pady=12)
-        body.pack(fill="both", expand=True)
-        tk.Label(body, text="Experimental path comparison", font=FONT_TITLE).grid(
-            row=0, column=0, columnspan=4, sticky="w", pady=(0, 5)
-        )
-        tk.Label(
-            body, textvariable=self._window_ai_grid_context(window), font=FONT_BOLD,
-            anchor="w", justify="left", wraplength=755,
-        ).grid(row=1, column=0, columnspan=4, sticky="ew", pady=(0, 5))
-        tk.Label(
-            body,
-            text=(f"Course: {course_label}. One car, one geometric source, "
-                  f"assumed ±{assumptions[0]:g} m "
-                  f"corridor. {_ai_road_label(self._displayed_ai_road, self._displayed_road_grip_multiplier or 1.0)} "
-                  + (
-                      "Best tested AI path is a grip-aware detour. "
-                      if getattr(comparison, "candidate_strategy", None) == "grip_detour"
-                      else f"Best tested AI path uses {comparison.candidate_strength:g}× proposed offset. "
-                  )
-                  + "Candidate − centerline; negative lap-time Δ is faster."),
-            anchor="w", justify="left", wraplength=755,
-        ).grid(row=2, column=0, columnspan=4, sticky="ew", pady=(0, 10))
-        for column, heading in enumerate((
-            "Measure", "Geometric centerline", "Best tested AI path", "Δ candidate − centerline",
-        )):
-            tk.Label(
-                body, text=heading, font=FONT_BOLD, anchor="w", wraplength=180,
-            ).grid(row=3, column=column, sticky="ew", padx=3, pady=3)
-        rows = (
-            ("Lap time (s)", "lap_time_s", 3),
-            ("Path length (m)", "distance_m", 1),
-            ("Peak speed (km/h)", "peak_speed_kph", 1),
-            ("Average speed (km/h)", "average_speed_kph", 1),
-            ("Equivalent energy (kWh)", "pack_energy_kwh", 3),
-            ("Peak lateral (g)", "peak_lateral_g", 2),
-        )
-        for row, (label, field, places) in enumerate(rows, start=4):
-            base_value = getattr(baseline, field)
-            candidate_value = getattr(candidate, field)
-            cells = (
-                label, f"{base_value:.{places}f}",
-                f"{candidate_value:.{places}f}",
-                f"{candidate_value - base_value:+.{places}f}",
-            )
-            for column, value in enumerate(cells):
-                tk.Label(
-                    body, text=value, anchor="w" if column == 0 else "e",
-                    relief="solid", bd=1, padx=6, pady=5,
-                    font=FONT if column == 0 else ("Consolas", 10),
-                ).grid(row=row, column=column, sticky="ew", padx=3, pady=2)
-        for row, label, baseline_speed, candidate_speed in (
-            (10, "Rolling start speed (km/h)",
-             comparison.baseline_run.starting_speed_mps,
-             comparison.candidate_run.starting_speed_mps),
-            (11, "Finish speed (km/h)",
-             comparison.baseline_run.ending_speed_mps,
-             comparison.candidate_run.ending_speed_mps),
-            (12, "Seam speed Δ (km/h)",
-             comparison.baseline_run.seam_speed_delta_mps,
-             comparison.candidate_run.seam_speed_delta_mps),
-        ):
-            speed_format = "+.1f" if row == 12 else ".1f"
-            speed_cells = (
-                label,
-                f"{baseline_speed * 3.6:{speed_format}}"
-                if baseline_speed is not None else "—",
-                f"{candidate_speed * 3.6:{speed_format}}"
-                if candidate_speed is not None else "—",
-                f"{(candidate_speed - baseline_speed) * 3.6:+.1f}"
-                if baseline_speed is not None and candidate_speed is not None else "—",
-            )
-            for column, value in enumerate(speed_cells):
-                tk.Label(
-                    body, text=value, anchor="w" if column == 0 else "e",
-                    relief="solid", bd=1, padx=6, pady=5,
-                    font=FONT if column == 0 else ("Consolas", 10),
-                ).grid(row=row, column=column, sticky="ew", padx=3, pady=2)
-        for column in range(4):
-            body.grid_columnconfigure(column, weight=1)
-        tk.Label(
-            body,
-            text=(
-                "Widths and vehicle envelope are assumptions. This synthetic "
-                "course demonstrates the model and optimizer; it is not a "
-                "surveyed Formula SAE course or a validated Terps prediction. "
-                if synthetic_course else
-                "Widths and vehicle envelope are assumptions. The source x/y "
-                "map and recorded curvature disagree; these are model "
-                "scenarios, not validated Terps lap predictions. "
-            ) + (
-                "Rolling start speed is solved separately for each path by "
-                "speed-seam shooting; starts may differ. The effective "
-                "vehicle configuration, initial pack state, and torque "
-                "request are the same for both paths. Seam speed Δ is finish "
-                "minus start; the timed AI trials close it within 0.005 m/s."
-            ),
-            anchor="w", justify="left", wraplength=755,
-        ).grid(row=13, column=0, columnspan=4, sticky="ew", pady=(10, 0))
-        self._apply_theme()
+        desktop_views.show_path_comparison(self)
 
     def _show_comparison(
         self, outcomes: tuple[tuple[str, Any], ...], step_m: float,
         torque_fraction: float, run_ids: tuple[str, ...],
         road_grip_multiplier: float = 1.0,
     ) -> None:
-        first_name, first_result = outcomes[0]
-        second_name, second_result = outcomes[1]
-        first = summarize_lap(first_result, self.track.length_m)
-        second = summarize_lap(second_result, self.track.length_m)
-        window = tk.Toplevel(self.root)
-        window.title("LapSim car comparison")
-        window.geometry("760x585")
-        box = tk.Frame(window, padx=12, pady=12)
-        box.pack(fill="both", expand=True)
-        tk.Label(box, text="Same course, run settings and rolling start", font=FONT_TITLE).grid(
-            row=0, column=0, columnspan=4, sticky="w", pady=(0, 5)
+        desktop_views.show_comparison(
+            self, outcomes, step_m, torque_fraction, run_ids, road_grip_multiplier,
         )
-        tk.Label(
-            box,
-            text=f"Course: {self.course_spec.label} · Cell size (max): {step_m:g} m · driver request: "
-                 f"{torque_fraction * 100:g}% · assumed uniform road grip: "
-                 f"{road_grip_multiplier * 100:g}% · "
-                 "Δ = B − A; positive lap-time Δ is slower",
-            anchor="w", justify="left", wraplength=720,
-        ).grid(row=1, column=0, columnspan=4, sticky="ew", pady=(0, 12))
-        headings = (
-            "Measure",
-            f"A · {first_name.removeprefix('Built-in: ').removeprefix('Saved: ')}",
-            f"B · {second_name.removeprefix('Built-in: ').removeprefix('Saved: ')}",
-            "Δ B − A",
-        )
-        for column, heading in enumerate(headings):
-            tk.Label(
-                box, text=heading, font=FONT_BOLD, anchor="w",
-                justify="left", wraplength=180,
-            ).grid(
-                row=2, column=column, sticky="ew", padx=4, pady=4
-            )
-        rows = (
-            ("Lap time (s)", "lap_time_s", 2),
-            ("Peak speed (km/h)", "peak_speed_kph", 1),
-            ("Average speed (km/h)", "average_speed_kph", 1),
-            ("Distance (m)", "distance_m", 0),
-            ("Net energy* (kWh)", "pack_energy_kwh", 5),
-            ("Peak lateral (g)", "peak_lateral_g", 2),
-        )
-        for row_number, (label, field, places) in enumerate(rows, start=3):
-            a_value = getattr(first, field)
-            b_value = getattr(second, field)
-            for column, value in enumerate((label, f"{a_value:.{places}f}", f"{b_value:.{places}f}", f"{b_value - a_value:+.{places}f}")):
-                tk.Label(
-                    box, text=value, anchor="w" if column == 0 else "e",
-                    relief="solid", bd=1, padx=6, pady=5,
-                    font=("Consolas", 10) if column else FONT,
-                ).grid(row=row_number, column=column, sticky="ew", padx=2, pady=2)
-        for row_number, label, a_speed, b_speed in (
-            (9, "Shared start speed (km/h)", first_result.starting_speed_mps,
-             second_result.starting_speed_mps),
-            (10, "Finish speed (km/h)", first_result.ending_speed_mps,
-             second_result.ending_speed_mps),
-        ):
-            speed_cells = (
-                label,
-                f"{a_speed * 3.6:.1f}" if a_speed is not None else "—",
-                f"{b_speed * 3.6:.1f}" if b_speed is not None else "—",
-                f"{(b_speed - a_speed) * 3.6:+.1f}"
-                if a_speed is not None and b_speed is not None else "—",
-            )
-            for column, value in enumerate(speed_cells):
-                tk.Label(
-                    box, text=value, anchor="w" if column == 0 else "e",
-                    relief="solid", bd=1, padx=6, pady=5,
-                    font=("Consolas", 10) if column else FONT,
-                ).grid(row=row_number, column=column, sticky="ew", padx=2, pady=2)
-        first_seam = first_result.seam_speed_delta_mps
-        second_seam = second_result.seam_speed_delta_mps
-        seam_cells = (
-            "Seam speed Δ (km/h)",
-            f"{first_seam * 3.6:+.1f}" if first_seam is not None else "—",
-            f"{second_seam * 3.6:+.1f}" if second_seam is not None else "—",
-            f"{(second_seam - first_seam) * 3.6:+.1f}"
-            if first_seam is not None and second_seam is not None else "—",
-        )
-        for column, value in enumerate(seam_cells):
-            tk.Label(
-                box, text=value, anchor="w" if column == 0 else "e",
-                relief="solid", bd=1, padx=6, pady=5,
-                font=("Consolas", 10) if column else FONT,
-            ).grid(row=11, column=column, sticky="ew", padx=2, pady=2)
-        for column in range(4):
-            box.grid_columnconfigure(column, weight=1)
-        tk.Label(
-            box,
-            text="*Equivalent pack-model energy. Seam speed Δ = finish minus start; "
-                 "a nonzero value means a single initial-condition lap, not "
-                 "a periodic steady-state lap. These are "
-                 + ("synthetic course model comparisons." if self.course_spec.synthetic
-                    else "model comparisons on the selected source course."),
-            anchor="w", justify="left", wraplength=720,
-        ).grid(row=12, column=0, columnspan=4, sticky="ew", pady=(10, 0))
-        tk.Label(
-            box,
-            text=f"Saved records: A {run_ids[0][:16]} · B {run_ids[1][:16]}",
-            anchor="w", font=("Consolas", 9),
-        ).grid(row=13, column=0, columnspan=4, sticky="ew", pady=(5, 0))
-        self._apply_theme()
 
 
 def main() -> None:
