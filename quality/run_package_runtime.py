@@ -1091,6 +1091,131 @@ def _windows_desktops(
     return reports
 
 
+# Diagnostic only. The two ASCII fixtures are independently captured PR
+# artifacts and are not in the wheel, source archive, or recipient ZIP.
+_PEER_V2 = {
+    "Windows": ("b95b3163b4e358167ecb3c1e7301ce5be5beef55e6e9002737262a7cfc2e6ad0", "b715620d6fd36fdff8945af6aad3615232d3e66c9d17afac844dc7ab719cc01a"),
+    "Linux": ("d68c2d1ce05e9b3603722f69c6990bd55040e0410c9953ef3545d58dfdc7483d", "dbec6d7f572e09b872f8e675bbd78b968c51f4834f5b7d41e2f4c6ecf2b5c4d5"),
+}
+
+
+def _open_v2_sample(writer: str, work: Path) -> tuple[Path, Path, dict]:
+    """Restore the exact original line endings; never serialize a substitute."""
+    import base64
+    import zlib
+
+    packet = ROOT / "quality" / f"peer-{writer.lower()}.txt"
+    if packet.is_symlink() or packet.stat().st_size > 512_000:
+        raise ValueError("Unexpected diagnostic input")
+    header, *lines = packet.read_bytes().splitlines()
+    header_hash, original_hash = _PEER_V2[writer]
+    if sha256(header).hexdigest() != header_hash:
+        raise ValueError("Unexpected peer GUI marker")
+    marker = _decode_evidence(header)
+    size = marker["byte_count"]
+    if (
+        marker["origin"] != "garage-review-reopen"
+        or marker["system"] != writer
+        or marker["commit"] != "fd1835dd6b04a0668f7ae740752b7fbe5618ce18"
+        or not 0 < size <= 2_100_000
+        or marker["file_sha256"] != original_hash
+    ):
+        raise ValueError("Unrecognized peer GUI receipt")
+    compressed = base64.b64decode(b"".join(lines), validate=True)
+    stream = zlib.decompressobj()
+    original = stream.decompress(compressed, size + 1)
+    if (
+        not stream.eof or stream.unconsumed_tail or stream.unused_data
+        or len(original) != size or sha256(original).hexdigest() != original_hash
+    ):
+        raise ValueError("Peer lap differs from the original GUI bytes")
+    source, receipt = work / "record.json", work / "marker.json"
+    for path, raw in ((source, original), (receipt, header)):
+        with path.open("xb") as handle:
+            handle.write(raw)
+        if path.read_bytes() != raw:
+            raise ValueError("Short peer diagnostic write")
+    return source, receipt, marker
+
+
+def _observe_v2_laps(outside: Path, output: Path, wheel: dict) -> None:
+    """Observe each captured writer independently on this installed reader."""
+    python = outside / "wheel" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    script = ROOT / "quality/peer_observer.py"
+    argv = [str(python), "-I", "-B", str(script)]
+    checks: dict[str, bool] = {}
+    pair_args: list[str] = []
+    stamps = {}
+    receiver = os.environ["RUNNER_OS"]
+    # A numerical refusal by one writer must not hide the other observation.
+    for writer in _PEER_V2:
+        work = outside / writer
+        work.mkdir()
+        record, receipt, pin = _open_v2_sample(writer, work)
+        prefix = "lap-v2-" + writer.lower()
+        before = _report_stamp(record)
+        stamps[record] = before, pin["file_sha256"]
+        result = work / "out"
+        try:
+            run(
+                [*argv, str(record), pin["run_id"], pin["file_sha256"], writer, str(result), str(receipt)],
+                work, output / f"{prefix}.log", timeout=90, private_root=work, desktop_caches=True,
+            )
+        except RuntimeError:
+            checks[writer] = False
+        else:
+            checks[writer] = True
+        finally:
+            for name in ("cli", "observation"):
+                path = result / f"{name}.json"
+                if path.is_file() and not path.is_symlink() and path.stat().st_size <= 512_000:
+                    with (output / f"{prefix}-{name}.json").open("xb") as dest:
+                        dest.write(path.read_bytes())
+        if before != _report_stamp(record) or sha256(record.read_bytes()).hexdigest() != pin["file_sha256"]:
+            raise ValueError("Replay altered a captured input")
+        observation = output / f"{prefix}-observation.json"
+        if observation.is_file():
+            row = _decode_evidence(observation.read_bytes())
+            if (
+                row["reader_system"] != receiver or row["reader_build"] != wheel
+                or any(pin[k] != value for k, value in row["observed"].items())
+            ):
+                raise ValueError("Unexpected installed reader or peer identity")
+            pair_args.extend((str(record), str(observation)))
+        else:
+            checks[writer] = False
+        if not (output / f"{prefix}-cli.json").is_file():
+            checks[writer] = False
+
+    checks["pair"] = False
+    if len(pair_args) == 4:
+        work = outside / "compare"
+        work.mkdir()
+        paired = work / "pair.json"
+        try:
+            run(
+                [*argv, "--pair", *pair_args, str(paired)],
+                work, output / "lap-v2-pair.log", timeout=30, private_root=work, desktop_caches=True,
+            )
+        except RuntimeError:
+            checks["pair"] = False
+        else:
+            checks["pair"] = paired.is_file()
+        finally:
+            if paired.is_file() and not paired.is_symlink() and paired.stat().st_size <= 512_000:
+                with (output / "lap-v2-pair.json").open("xb") as dest:
+                    dest.write(paired.read_bytes())
+            else:
+                checks["pair"] = False
+    for path, (before, expected) in stamps.items():
+        if _report_stamp(path) != before or sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError("Paired observations altered a captured input")
+    with (output / "lap-v2-status.json").open("x", encoding="utf-8") as stream:
+        json.dump({"reader": receiver, "checks": checks}, stream, sort_keys=True, allow_nan=False)
+    if not all(checks.values()):
+        raise RuntimeError(f"Peer replay diagnostic did not pass. Inspect lap-v2 logs and reports: {checks}")
+
+
 def verify(output: Path, *, desktop: bool) -> dict:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -1359,6 +1484,14 @@ def verify(output: Path, *, desktop: bool) -> dict:
             offline=True,
         )
         assert previous == (marker.read_bytes(), marker.stat().st_mtime_ns)
+        if (
+            desktop and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+            and os.environ.get("GITHUB_REPOSITORY", "").casefold() == "lucaskazaki/lapsim"
+            and os.environ.get("GITHUB_JOB") == "installed"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        ):
+            _observe_v2_laps(outside, output, results["wheel"]["source"])
     # No second content read. Refuse observable replacements before success.
     for path, stamp in desktop_stamps.items():
         if _report_stamp(path) != stamp:
