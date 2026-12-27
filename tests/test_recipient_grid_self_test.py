@@ -115,7 +115,9 @@ def test_windows_recipient_zip_refuses_unsafe_source_before_writing(tmp_path, fa
     assert not (tmp_path / "LapSim.zip").exists() and not (tmp_path / "recipient").exists()
 
 
-@pytest.mark.parametrize("mode", ["pass", "skipped", "timeout", "both_fail"])
+@pytest.mark.parametrize(
+    "mode", ["pass", "skipped", "timeout", "both_fail", "setup_failure", "interrupt", "setup_timeout"]
+)
 def test_windows_installed_references_are_joined_and_isolated(tmp_path, monkeypatch, mode):
     """Exercise the coordinator only. Installed CI runs the real 538-test commands."""
     import subprocess
@@ -123,11 +125,13 @@ def test_windows_installed_references_are_joined_and_isolated(tmp_path, monkeypa
     from types import SimpleNamespace
 
     path = Path(__file__).resolve().parents[1] / "quality/run_package_runtime.py"
-    pair = run_path(str(path))["_windows_references"]
+    scope = run_path(str(path))["_windows_references"]
     python = {kind: tmp_path / kind / "python.exe" for kind in ("wheel", "sdist")}
     success = {"tests": 538, "failures": 0, "errors": 0, "skipped": 0}
-    ready, failed = Barrier(2, timeout=5), Event()
-    started, finished = {}, {}
+    ready, failed = Barrier(3, timeout=5), Event()
+    started, finished, reports = {}, {}, {}
+    installation = RuntimeError("CMD installation failed")
+    interrupted = KeyboardInterrupt()
     expired = subprocess.TimeoutExpired("wheel", 120)
 
     def launch(argv, *, cwd, env, stdout, stderr, timeout, check):
@@ -143,7 +147,9 @@ def test_windows_installed_references_are_joined_and_isolated(tmp_path, monkeypa
         started[kind] = (cwd, Path(env["TEMP"]), Path(env["HOME"]))
         assert all(d.is_dir() for d in started[kind])
         ready.wait()
-        if mode in {"timeout", "both_fail"}:
+        if mode in {"setup_failure", "interrupt", "setup_timeout"}:
+            assert failed.wait(5)
+        if mode in {"timeout", "both_fail", "setup_timeout"}:
             if kind == "wheel":
                 failed.set()
                 raise expired
@@ -155,13 +161,35 @@ def test_windows_installed_references_are_joined_and_isolated(tmp_path, monkeypa
 
     # Keep the observer local to the loaded verifier, not global subprocess users.
     facade = SimpleNamespace(run=launch, STDOUT=subprocess.STDOUT)
-    monkeypatch.setitem(pair.__globals__, "subprocess", facade)
+    monkeypatch.setitem(scope.__wrapped__.__globals__, "subprocess", facade)
+
+    def pair(*arguments):
+        with scope(*arguments, reports):
+            ready.wait()  # Both real coordinator threads are inside their private runs.
+            assert not reports
+            if mode in {"setup_failure", "interrupt", "setup_timeout"}:
+                failed.set()
+                raise interrupted if mode == "interrupt" else installation
+        return reports
+
     args = python["wheel"], python["sdist"], tmp_path
     if mode == "pass":
         assert pair(*args) == {"wheel": success, "sdist": success}
     elif mode == "skipped":
         with pytest.raises(AssertionError):
             pair(*args)
+    elif mode == "setup_failure":
+        with pytest.raises(RuntimeError) as caught:
+            pair(*args)
+        assert caught.value is installation
+    elif mode == "interrupt":
+        with pytest.raises(KeyboardInterrupt) as caught:
+            pair(*args)
+        assert caught.value is interrupted
+    elif mode == "setup_timeout":
+        with pytest.raises(ExceptionGroup) as caught:
+            pair(*args)
+        assert caught.value.exceptions == (installation, expired)
     elif mode == "timeout":
         with pytest.raises(subprocess.TimeoutExpired) as caught:
             pair(*args)
@@ -171,6 +199,10 @@ def test_windows_installed_references_are_joined_and_isolated(tmp_path, monkeypa
             pair(*args)
         first, second = caught.value.exceptions
         assert first is expired and isinstance(second, RuntimeError) and "sdist-reference.log" in str(second)
+    if mode != "pass":
+        assert not reports
+    if mode in {"setup_failure", "interrupt"}:
+        assert set(finished) == set(python)
     assert finished.get("sdist") and set(started) == set(python)
     assert set(started["sdist"]).isdisjoint(started["wheel"])
     assert all(not d.exists() for paths in started.values() for d in paths)
