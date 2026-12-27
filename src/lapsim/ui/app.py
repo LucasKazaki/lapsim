@@ -559,6 +559,8 @@ class LapSimDesktop:
     _handling_result = False
     _root_close: str | None = None
     _lab_close_retry: tuple[Any, ...] = ()
+    _setup_baseline: tuple[str, ...] | None = None
+    _reviewed_setup: centerline_setup.ExitReview | None = None
     _checking_drafts = False
     _held_lap: tuple[_LapJob, tuple[str, Any, BaseException | None]] | None = None
     _profile_store_blocked = False
@@ -765,6 +767,7 @@ class LapSimDesktop:
         # Finish initial layout/theme idle work before this window can close.
         self.root.update_idletasks()
         self._watch_run_inputs()
+        self._setup_baseline = centerline_setup.run_text(self)
         self.root.protocol("WM_DELETE_WINDOW", self._request_close)
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         self._schedule_after(100, self._poll_result)
@@ -840,6 +843,7 @@ class LapSimDesktop:
     def _review_exit_edits(self, labs: tuple[Any, ...]) -> bool:
         """Collect decisions first. A veto in any window must leave every draft alone."""
         car = self._garage_snapshot()
+        setup = centerline_setup.ExitReview.start(self)
         copy_name = None
         if car is not None and car[1] != self._car_baseline:
             if self._saved_exit_copy is None or self._saved_exit_copy[0] != car:
@@ -849,6 +853,11 @@ class LapSimDesktop:
                     return False
                 if choice[0] == "save":
                     copy_name = choice[1]
+        if self._reviewed_setup is not None and self._reviewed_setup.choice is not None:
+            self._reviewed_setup.verify(self)
+            setup = self._reviewed_setup
+        elif not setup.plan(self):
+            return False
         plans = []
         for lab in labs:
             plan = lab._plan_close_edits()
@@ -872,6 +881,10 @@ class LapSimDesktop:
             self._saved_exit_copy = None
         if copy_name is not None:
             self._validate_exit_copy(copy_name)
+        if setup is self._reviewed_setup:
+            setup.verify(self)
+        else:
+            setup.commit(self)
         for lab, plan in plans:
             if not lab._commit_close_edits(*plan):
                 return False
@@ -884,6 +897,7 @@ class LapSimDesktop:
             saved, = (p for p in verified if p.profile_id not in self.saved_profiles)
             self._set_profile_menus(verified)
             self._saved_exit_copy = car, saved
+        self._reviewed_setup = setup
         self._reviewed_car = car
         return self._garage_snapshot() == car
 
@@ -905,7 +919,7 @@ class LapSimDesktop:
         try:
             approved = self._review_exit_edits(labs)
             return approved
-        except (tk.TclError, OSError, ValueError, KeyError) as error:
+        except (tk.TclError, OSError, ValueError, KeyError, ArithmeticError, TypeError) as error:
             notice = f"LapSim stayed open. {error}"
             return False
         finally:
@@ -920,7 +934,7 @@ class LapSimDesktop:
                     if not lab._closed and lab._comparison is None:
                         lab._resume_controls()
             if not approved:
-                self._saved_exit_copy = None
+                self._saved_exit_copy = self._reviewed_setup = None
                 self._lab_close_retry = ()
                 self._root_close = None
                 self.status_text.set(notice)
@@ -933,7 +947,7 @@ class LapSimDesktop:
         if first or self._lab_close_retry:
             if any(lab._draft_prompting for lab in self._dynamics_labs):
                 return
-            self._checking_drafts = self._car_baseline is not None or any(
+            self._checking_drafts = self._setup_baseline is not None or self._car_baseline is not None or any(
                 not lab._closed and lab._draft_baseline is not None
                 for lab in self._dynamics_labs
             )
@@ -982,10 +996,12 @@ class LapSimDesktop:
                 # A failed lab can close on its own between desktop polls.
                 # Do not inherit a stale save decision on that path either.
                 self._verify_exit_copy()
+                if self._reviewed_setup is not None:
+                    self._reviewed_setup.verify(self)
                 if self._garage_snapshot() != self._reviewed_car:
                     raise ValueError("Garage edits changed. Close again to review them.")
-            except (OSError, ValueError, tk.TclError) as error:
-                self._saved_exit_copy = None
+            except (OSError, ValueError, tk.TclError, ArithmeticError, TypeError, KeyError) as error:
+                self._saved_exit_copy = self._reviewed_setup = None
                 self._root_close = None
                 self.status_text.set(f"LapSim stayed open. {error}")
                 return
@@ -2205,6 +2221,7 @@ class LapSimDesktop:
                 if centerline_setup.capture(self) != snapshot:
                     raise ValueError("The car or course changed. Review the setup again.")
                 path = centerline_setup.save(folder, name, snapshot)
+                self._setup_baseline = centerline_setup.run_text(self)
                 self.status_text.set(f"Setup saved · {name.strip()} · {path.stem[:12]}")
             else:
                 choice = centerline_setup.ask_restore(self, folder)
@@ -2246,6 +2263,7 @@ class LapSimDesktop:
             # Keep the source baseline. Saved overrides still need Garage edit protection.
             for key, value in inputs.items():
                 self.inputs[key].set(value)
+        self._setup_baseline = centerline_setup.run_text(self)
         self.status_text.set(SETUP_NOTICE)
 
     def _reload_profiles(self) -> None:

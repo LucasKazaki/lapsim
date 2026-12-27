@@ -1,4 +1,5 @@
 """R337. Manual Tk ticks and worker phases, with temporary files for Garage and lab drafts."""
+import json
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace as NS
@@ -7,6 +8,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 from lapsim.ui import app as ui
+from lapsim.ui import centerline_setup
 from lapsim.ui import dynamics_lab as full
 from lapsim.ui import lab_draft
 from test_r257_desktop_profile_precision import Var
@@ -1083,3 +1085,203 @@ def test_root_rechecks_missing_copy_when_failed_lab_closes_locally(monkeypatch, 
     d._confirm_profile_switch.return_value = None
     d._request_close()
     assert d._confirm_profile_switch.call_count == 2 and not d._closed
+
+
+def _setup_edits(c, monkeypatch, tmp_path):
+    """Add real synthetic Centerline inputs to the Garage and scripted Tk fixture."""
+    from lapsim.profiles import adapter
+
+    monkeypatch.setattr(adapter, "_code_identity", lambda: (None, None))
+    d = _garage(c, monkeypatch, tmp_path)
+    d.inputs["peak_power_kw"].set(ui._editable_car_text(ui.VehicleSetup())["peak_power_kw"])
+    d.course_spec = next(s for s in ui.COURSE_OPTIONS if s.course_id == ui.SYNTHETIC_DEMO_COURSE_ID)
+    d.course_options, d.imported_courses = (d.course_spec,), {}
+    d.track = ui.load_course(d.course_spec.course_id)
+    d.course_source_json = json.dumps(ui.course_source_metadata(d.course_spec, d.track))
+    d.driving_mode_var = Var(centerline_setup.MODE)
+    d.inputs.update(solver_step_m=Var("1.0"), torque_request_percent=Var("100"), road_grip_percent=Var("100"))
+    d._setup_baseline = (d.course_spec.course_id, "1.0", "100", "100")
+    prompt = Mock(return_value=("save", "Short cells"))
+    monkeypatch.setattr(centerline_setup, "ask_exit", prompt, raising=False)
+    return d, prompt
+
+
+def test_root_setup_save_after_lab_veto_preserves_original(monkeypatch, tmp_path):
+    c = _idle(monkeypatch)
+    d, prompt = _setup_edits(c, monkeypatch, tmp_path)
+    folder = tmp_path / "centerline_setups"
+    original = centerline_setup.capture(d)
+    old = centerline_setup.save(folder, "Initial", original)
+    before = old.read_bytes(), old.stat().st_mtime_ns
+    d.inputs["mass_kg"].set("1550.25")
+    d.inputs["solver_step_m"].set("0.25")
+    d.inputs["torque_request_percent"].set("75")
+    d.inputs["road_grip_percent"].set("85")
+    pending = centerline_setup.capture(d)
+    assert (original["cells"], pending["cells"]) == (392, 785)
+    lab = _labs(monkeypatch, d).open(busy=False)
+    fields = _with_edits(lab)
+    review = Mock()
+    review.attach_mock(d._confirm_profile_switch, "garage")
+    review.attach_mock(prompt, "setup")
+    review.attach_mock(lab._ask_draft, "lab")
+    d._request_close()
+    _still_open(c, lab)
+    assert [entry[0] for entry in review.mock_calls] == ["garage", "setup", "lab"]
+    prompt.assert_called_once_with(d, pending, "")
+    assert not lab_draft.list_drafts() and not d.profile_store.path.exists()
+    assert list(folder.iterdir()) == [old] and centerline_setup.capture(d) == pending
+    assert lab._draft_fields() == fields
+
+    lab._ask_draft.return_value = "save"
+    d._request_close()
+    assert d._closed and lab._closed and not c.timers
+    assert [entry[0] for entry in review.mock_calls] == ["garage", "setup", "lab"] * 2
+    assert before == (old.read_bytes(), old.stat().st_mtime_ns)
+    new, = set(folder.iterdir()) - {old}
+    assert centerline_setup.read(d, new) == ("Short cells", pending)
+    profile, = d.profile_store.list_profiles()
+    assert profile.inputs == {k: float(pending["inputs"][k]) for k in ui.CAR_INPUT_KEYS}
+    draft, = lab_draft.list_drafts()
+    assert lab_draft.load_draft(draft, fields) == (fields, None)
+
+
+@pytest.mark.parametrize("change", ["solver_step_m", "torque_request_percent", "road_grip_percent"])
+def test_root_setup_cancel_then_discard_run_only_edit(monkeypatch, tmp_path, change):
+    c = _idle(monkeypatch)
+    d, prompt = _setup_edits(c, monkeypatch, tmp_path)
+    d.inputs[change].set("0.5")
+    pending = centerline_setup.capture(d)
+    prompt.return_value = None
+    d._request_close()
+    prompt.assert_called_once_with(d, pending, "")
+    assert not d._closed and len(c.timers) == 1 and d.inputs[change].get() == "0.5"
+    prompt.return_value = ("discard", "")
+    d._request_close()
+    assert d._closed and not c.timers and prompt.call_count == 2
+    d._confirm_profile_switch.assert_not_called()
+    assert not list(tmp_path.rglob("*.json"))
+
+
+def test_root_setup_invalid_after_stop_keeps_text_and_does_not_save_lap(monkeypatch, tmp_path):
+    c = _launch(monkeypatch)
+    d, prompt = _setup_edits(c, monkeypatch, tmp_path)
+    d.inputs["torque_request_percent"].set("1e-")
+    prompt.return_value = None
+    d._stop_lap()
+    d._request_close()
+    c.worker.publish()
+    c.worker.live = False
+    c.tick()
+    prompt.assert_not_called()
+    assert d._lap_job is None and not d._closed
+    d._request_close()
+    prompt.assert_called_once()
+    app, snapshot, problem = prompt.call_args.args
+    assert app is d and snapshot is None and "driver request" in problem.lower()
+    assert d.inputs["torque_request_percent"].get() == "1e-" and not d._closed
+    prompt.return_value = ("discard", "")
+    d._request_close()
+    assert d._closed and not c.timers and prompt.call_count == 2
+    d._save_run_record.assert_not_called()
+    assert not list(tmp_path.rglob("*.json"))
+
+
+def test_root_setup_changes_inside_lab_prompt_prevent_all_writes(monkeypatch, tmp_path):
+    c = _idle(monkeypatch)
+    d, prompt = _setup_edits(c, monkeypatch, tmp_path)
+    d.inputs["mass_kg"].set("1550.25")
+    d.inputs["road_grip_percent"].set("85")
+    pending = centerline_setup.capture(d)
+    b = _labs(monkeypatch, d)
+    lab = b.open(busy=False)
+    fields = _with_edits(lab)
+
+    def changed():
+        _repeat(d, b)
+        d.inputs["road_grip_percent"].set("90")
+        return "save"
+
+    lab._ask_draft.side_effect = changed
+    d._request_close()
+    _still_open(c, lab)
+    prompt.assert_called_once_with(d, pending, "")
+    assert d.inputs["road_grip_percent"].get() == "90" and lab._draft_fields() == fields
+    assert not list(tmp_path.rglob("*.json")) and not b.workers
+
+
+def test_root_setup_review_refuses_edit_during_garage_question(monkeypatch, tmp_path):
+    c = _idle(monkeypatch)
+    d, prompt = _setup_edits(c, monkeypatch, tmp_path)
+    d.inputs["mass_kg"].set("1550.25")
+
+    def change_step(*args):
+        d.inputs["solver_step_m"].set("0.25")
+        return "save", "Edited"
+
+    d._confirm_profile_switch.side_effect = change_step
+    d._request_close()
+    d._confirm_profile_switch.assert_called_once()
+    prompt.assert_not_called()
+    assert not d._closed and len(c.timers) == 1 and not list(tmp_path.rglob("*.json"))
+    assert d.inputs["solver_step_m"].get() == "0.25" and d.inputs["mass_kg"].get() == "1550.25"
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["retry", "missing-during-retry"])
+def test_root_setup_teardown_retry_only_reuses_verified_file(monkeypatch, tmp_path, moved):
+    c = _idle(monkeypatch)
+    d, prompt = _setup_edits(c, monkeypatch, tmp_path)
+    d.inputs["solver_step_m"].set("0.25")
+    pending = centerline_setup.capture(d)
+    lab = _labs(monkeypatch, d).open(busy=False)
+    fields = _with_edits(lab, "discard")
+    with monkeypatch.context() as fault:
+        fault.setattr(lab.window.destroy, "side_effect", ui.tk.TclError("close failed"))
+        d._request_close()
+    assert d._failed_lab_closes() == (lab,) and not d._closed
+    path, = (tmp_path / "centerline_setups").iterdir()
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    assert centerline_setup.read(d, path) == ("Short cells", pending)
+    if moved:
+        fields["config.mass_kg"] = "325.125"
+        lab._ask_draft.side_effect = lambda: path.rename(tmp_path / "moved.json") and "save"
+    d._request_close()
+    c.tick()
+    prompt.assert_called_once_with(d, pending, "")
+    if moved:
+        _still_open(c, lab)
+        assert lab._draft_fields() == fields and not lab_draft.list_drafts()
+        assert (tmp_path / "moved.json").read_bytes() == before[0]
+        assert not list(path.parent.iterdir())
+    else:
+        assert lab._closed and d._closed and not c.timers
+        assert list(path.parent.iterdir()) == [path]
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["save", "restore"])
+def test_root_setup_explicit_action_updates_close_baseline(monkeypatch, tmp_path, restore):
+    c = _idle(monkeypatch)
+    d, prompt = _setup_edits(c, monkeypatch, tmp_path)
+    d.inputs["road_grip_percent"].set("85")
+    pending = centerline_setup.capture(d)
+    folder = tmp_path / "centerline_setups"
+    if restore:
+        path = centerline_setup.save(folder, "Wet", pending)
+        d.inputs["road_grip_percent"].set("100")
+        d.vehicle_label_var, d.input_help_var = Var(), Var()
+        d.car_entries = {key: Mock() for key in ui.CAR_INPUT_KEYS}
+        monkeypatch.setattr(centerline_setup, "ask_restore", lambda app, _: (path, *centerline_setup.read(app, path)))
+        d._restore_setup()
+    else:
+        monkeypatch.setattr(centerline_setup, "ask_save", lambda *_: "Wet")
+        d._save_setup()
+        path, = folder.iterdir()
+    assert centerline_setup.read(d, path) == ("Wet", pending)
+    assert centerline_setup.capture(d) == pending
+    assert d._setup_baseline == (d.course_spec.course_id, "1.0", "100", "85")
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    d._request_close()
+    prompt.assert_not_called()
+    assert d._closed and not c.timers and list(folder.iterdir()) == [path]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
