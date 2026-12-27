@@ -811,6 +811,16 @@ not rerun the lap or establish vehicle validation.
    net energies in kWh and entry and exit speeds in m/s. The signed
    differences use B minus A. Reversing the selections reverses the signs.
 
+Below **Shared start**, check the saved driver request, requested maximum
+cell length in metres and assumed uniform road grip. The percentages refer
+to the saved inputs. For example, a grip multiplier of 0.9 appears as 90%.
+Different requested lengths can produce the same number of cells.
+Changing the current desktop settings leaves this report unchanged.
+
+If these inputs differ, the window lists the differing saved values for
+A and B before running either replay. Choose a matching pair and verify
+again. Other settings can also prevent comparison.
+
 Use two completed v2 Centerline comparison laps from different profiles
 with matching course, solver grid, driver request, road conditions and
 explicit shared starting speed. Current records have 17 metrics, including

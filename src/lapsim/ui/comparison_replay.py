@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
@@ -45,6 +46,7 @@ class _Lap:
     course: str
     legacy: bool
     settings_hash: str
+    saved_inputs: dict[str, str]
     count: int
     start: float
     ceiling: float
@@ -55,6 +57,15 @@ class _Lap:
 
 def _number(value) -> bool:
     return type(value) in (int, float) and isfinite(value)
+
+
+def _percent(value: float) -> str:
+    """Move the decimal point without rounding two adjacent floats to one label."""
+    text = str(value)
+    if "e" in text:
+        mantissa, exponent = text.split("e")
+        return f"{mantissa}e{int(exponent) + 2}%"
+    return f"{Decimal(text):%}"
 
 
 def _describe(payload: dict, path: Path, stamp: tuple, data: bytes) -> _Lap:
@@ -137,7 +148,19 @@ def _describe(payload: dict, path: Path, stamp: tuple, data: bytes) -> _Lap:
     ceiling = channels["endurance.path_speed_ceiling_mps"]["values"][-1]
     if not _number(ceiling):
         raise ValueError
+    # Display only. Compatibility still requires the complete shared settings hash.
+    length = str(solver["requested_maximum_cell_length_m"]).removesuffix(".0")
+    saved_inputs = {
+        "Driver request": _percent(torque),
+        "Requested maximum cell length": f"{length} m",
+    }
+    if not legacy:
+        # RunRecord validates uniform conditions on read. Keep the saved number.
+        saved_inputs["Assumed uniform road grip"] = _percent(
+            settings["conditions"]["road_grip_multiplier"]
+        )
     return _Lap(
+        saved_inputs=saved_inputs,
         path=path, stamp=stamp, size=len(data), digest=sha256(data).hexdigest(),
         profile_id=profile, label=label if label.isprintable() else repr(label)[1:-1],
         course=course, legacy=legacy, settings_hash=_sha256_json(settings), count=count,
@@ -221,6 +244,14 @@ def verify_comparison(a: str, b: str) -> str:
     if left.legacy != right.legacy:
         raise ValueError("Incompatible laps: do not mix legacy and current grip evidence.")
     if left.settings_hash != right.settings_hash:
+        differences = [
+            f"{label}: A {value} · B {right.saved_inputs[label]}"
+            for label, value in left.saved_inputs.items() if value != right.saved_inputs[label]
+        ]
+        if differences:
+            raise ValueError(
+                "Incompatible laps: saved values differ (not replayed).\n" + "\n".join(differences)
+            )
         raise ValueError("Incompatible laps: course, grid, driver, grip or start settings differ.")
     if left.start != min(left.ceiling, right.ceiling):
         raise ValueError("Incompatible laps: start differs from the lower opening speed ceiling.")
@@ -239,6 +270,7 @@ def verify_comparison(a: str, b: str) -> str:
     return "\n".join((
         "Comparison verified", f"Course: {left.course}",
         f"Shared start: {left.start:.6f} m/s",
+        *(f"{label}: {value}" for label, value in left.saved_inputs.items()),
         f"B − A: {right.seconds - left.seconds:+.6f} s · {right.energy - left.energy:+.6f} kWh",
         ("Legacy v2 · road grip not recorded. Replay assumes 1.0." if left.legacy else ""),
         summary_a, "", summary_b, "",
