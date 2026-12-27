@@ -149,6 +149,12 @@ has saved, choose **Review saved cars…** and then **Reload list**.
 Your inputs stay in the window. If your selected car changed or disappeared,
 save the draft under a new name and reselect any affected comparison car.
 
+To repeat a Centerline scenario after a restart, use **Save setup…**.
+It keeps the car and edits, course, cell size, driver request and road grip.
+Choose **Restore setup…**, select the snapshot, check its preview and choose
+**Restore**, then **Run one lap**. Keep the original car and course available.
+[Try a 785-cell example](simulator_desktop.md#save-and-restore-a-centerline-setup).
+
 **Delete saved** confirms the selected car by name. For an edited car, first
 choose **Save copy** under a new name or **Discard**. Cancel either prompt
 to keep both the saved car and the current inputs. Deleting a profile leaves

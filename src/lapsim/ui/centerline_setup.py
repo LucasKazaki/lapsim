@@ -1,0 +1,371 @@
+"""Content-addressed local Centerline settings. No results or executable paths."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
+from math import isfinite
+import os
+from pathlib import Path
+import re
+import stat
+from tempfile import TemporaryDirectory
+import tkinter as tk
+from typing import TYPE_CHECKING, Any
+
+from lapsim import desktop
+from lapsim.courses.course_bundle import CourseBundle, course_geometry_sha256
+from lapsim.experiments import default_run_directory
+from lapsim.profiles.adapter import snapshot_vehicle_config
+
+from .course_catalog import course_source_metadata, load_course, solver_track_for_course
+from .garage import CAR_INPUT_KEYS
+from .presets import VehicleSetup
+from .simulation import apply_uniform_road_grip, endurance_run_config, path_solver_settings
+
+if TYPE_CHECKING:
+    from .app import LapSimDesktop
+
+
+RUN_KEYS = ("solver_step_m", "torque_request_percent", "road_grip_percent")
+MODE = "Centerline (default)"
+_LIMIT = 64 * 1024
+Setup = dict[str, Any]
+Choice = tuple[Path, str, Setup]
+
+
+def _encode(value: Any) -> bytes:
+    return (json.dumps(value, sort_keys=True, allow_nan=False, indent=2) + "\n").encode("utf-8")
+
+
+def _digest(value: Any) -> str:
+    return sha256(_encode(value)).hexdigest()
+
+
+def _course(app: LapSimDesktop, course_id: str):
+    spec = next((c for c in app.course_options if c.course_id == course_id), None)
+    if spec is None:
+        raise ValueError("The course is no longer available.")
+    bundle = app.imported_courses.get(course_id)
+    if bundle is None:
+        track = load_course(course_id)
+    else:
+        # Follow only the catalog's own validated local copy, never a path in a setup.
+        local = default_run_directory().parent / "courses" / f"{bundle.bundle_sha256}.json"
+        if local.is_symlink() or CourseBundle.load(local).bundle_sha256 != bundle.bundle_sha256:
+            raise ValueError("The imported course has changed.")
+        track = bundle.track
+    source = course_source_metadata(spec, track, bundle=bundle)
+    if app.course_spec.course_id == course_id and (
+        app.track != track or json.loads(app.course_source_json) != source
+    ):
+        raise ValueError("The current course source changed. Reopen the course.")
+    # The initial import and its portable copy may have different whitespace.
+    # Bind the validated bundle content, not formatting of the original file.
+    source.pop("loaded_bundle_file_sha256", None)
+    return spec, track, source
+
+
+def _number(text: str, label: str) -> float:
+    try:
+        value = float(text)
+        if value == 0 and not Decimal(text).is_zero():
+            raise ValueError("Number underflow")
+    except (ValueError, InvalidOperation) as error:
+        raise ValueError(f"Finish the {label} entry.") from error
+    if not isfinite(value):
+        raise ValueError(f"Enter a finite {label}.")
+    return value
+
+
+def _settings(inputs: dict[str, str], length: float) -> tuple[float, float, float]:
+    step = _number(inputs["solver_step_m"], "cell size")
+    percent = _number(inputs["torque_request_percent"], "driver request")
+    grip = _number(inputs["road_grip_percent"], "road grip")
+    if not 0 < step <= length:
+        raise ValueError("Cell size must be positive and within the course length.")
+    # Also bound the displayed percentage before binary64 rounding at 100.
+    if not 0 <= Decimal(inputs["torque_request_percent"]) <= 100 or (percent != 0 and percent / 100 == 0):
+        raise ValueError("Driver request must be representable from 0 to 100%.")
+    if grip / 100 <= 0:
+        raise ValueError("Road grip must be representable above 0%.")
+    return step, percent / 100, grip / 100
+
+
+def _resolve(app: LapSimDesktop, profile_id: str, course_id: str, inputs: dict[str, str]) -> Setup:
+    """Rebuild every derived setting with the same course and car adapters as Run."""
+    if not isinstance(profile_id, str) or profile_id not in app.profile_id_to_display:
+        raise ValueError("The source car is unavailable. Review saved cars.")
+    if not isinstance(course_id, str):
+        raise ValueError("Invalid course ID.")
+    saved = app.saved_profiles.get(profile_id)
+    if profile_id.startswith("user:"):
+        current = next((c for c in app.profile_store.list_profiles() if c.profile_id == profile_id), None)
+        if saved is None or current != saved or app._profile_store_blocked:
+            raise ValueError("The source car changed or was removed. Review saved cars.")
+    editable = saved is not None or profile_id == "prius_2026_le"
+    keys = (*CAR_INPUT_KEYS, *RUN_KEYS) if editable else RUN_KEYS
+    if not isinstance(inputs, dict) or inputs.keys() != set(keys) or any(
+        not isinstance(v, str) or not 1 <= len(v) <= 512 or not v.isprintable()
+        for v in inputs.values()
+    ):
+        raise ValueError("Expected complete, single-line Centerline inputs.")
+    spec, track, source = _course(app, course_id)
+    step, request, grip = _settings(inputs, track.length_m)
+    grid = solver_track_for_course(course_id, track, step)
+    car = None
+    if editable:
+        car = VehicleSetup(
+            **{key: _number(inputs[key], key) for key in CAR_INPUT_KEYS},
+            torque_request_fraction=request,
+        )
+    vehicle, manifest = app._vehicle_for_profile(profile_id, car)
+    apply_uniform_road_grip(vehicle, grip)
+    return {
+        "mode": MODE, "profile_id": profile_id, "profile_label": app.profile_id_to_display[profile_id],
+        "saved_car_sha256": _digest(asdict(saved)) if saved else None,
+        "base_profile_sha256": manifest.profile_sha256,
+        "effective_vehicle_sha256": _digest(snapshot_vehicle_config(vehicle)),
+        "course_id": course_id, "course_label": spec.label, "course_sha256": _digest(source),
+        "grid_sha256": course_geometry_sha256(grid), "cells": grid.cell_count,
+        "inputs": inputs, "torque_request_fraction": request, "road_grip_multiplier": grip,
+        "solver": path_solver_settings(vehicle), "run": asdict(endurance_run_config(vehicle)),
+    }
+
+
+def validate_current_run(app: LapSimDesktop) -> None:
+    _settings({k: app.inputs[k].get() for k in RUN_KEYS}, app.track.length_m)
+    app._read_run_settings()
+
+
+def capture(app: LapSimDesktop) -> Setup:
+    if app.driving_mode_var.get() != MODE:
+        raise ValueError("Choose Centerline before saving a setup.")
+    profile_id = app.profile_display_to_id[app.profile_var.get()]
+    editable = profile_id == "prius_2026_le" or profile_id in app.saved_profiles
+    keys = (*CAR_INPUT_KEYS, *RUN_KEYS) if editable else RUN_KEYS
+    try:
+        return _resolve(app, profile_id, app.course_spec.course_id, {k: app.inputs[k].get() for k in keys})
+    except ArithmeticError as error:
+        raise ValueError("Vehicle or run settings are outside the model range.") from error
+
+
+def _directory(folder: Path) -> None:
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Expected a local setup folder.")
+
+
+def _snapshot(path: Path) -> bytes:
+    _directory(path.parent)
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("Expected a single local setup file.")
+    raw, _ = desktop._retained_bytes(path, _LIMIT)
+    after = path.lstat()
+    if after.st_nlink != 1 or not os.path.samestat(info, after):
+        raise ValueError("The setup changed while opening.")
+    return raw
+
+
+def _document(name: str, setup: Setup) -> bytes:
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or not name.isprintable():
+        raise ValueError("Choose a setup name of 1–80 printable characters.")
+    data = _encode({"format": "lapsim.centerline.v1", "name": name.strip(), "setup": setup})
+    if len(data) > _LIMIT:
+        raise ValueError("The setup exceeds 64 KiB.")
+    return data
+
+
+def save(folder: Path, name: str, setup: Setup) -> Path:
+    """Publish one complete, immutable snapshot. Identical content cannot overwrite."""
+    raw = _document(name, setup)
+    destination = folder / (sha256(raw).hexdigest() + ".json")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _directory(folder)
+    with TemporaryDirectory(dir=folder, prefix=".setup-") as work:
+        stage = Path(work) / "settings"
+        with stage.open("xb") as stream:
+            owner = os.fstat(stream.fileno())
+            if stream.write(raw) != len(raw):
+                raise OSError("Incomplete setup write.")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _snapshot(stage) != raw or not os.path.samestat(owner, stage.lstat()):
+            raise OSError("Could not verify the staged settings.")
+        if os.name == "nt":
+            os.rename(stage, destination)
+        else:
+            os.link(stage, destination)
+    if _snapshot(destination) != raw or not os.path.samestat(owner, destination.lstat()):
+        raise OSError("Setup readback failed. Check the saved list.")
+    return destination
+
+
+def _load(path: Path) -> tuple[str, Setup]:
+    raw = _snapshot(path)
+    if path.name != sha256(raw).hexdigest() + ".json":
+        raise ValueError("Damaged or renamed setup.")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        name, setup = data["name"], data["setup"]
+        if not isinstance(setup, dict) or _document(name, setup) != raw:
+            raise ValueError("Unsupported setup format.")
+    except (KeyError, RecursionError, TypeError, ValueError) as error:
+        raise ValueError("Invalid setup file.") from error
+    return name, setup
+
+
+def read(app: LapSimDesktop, path: Path) -> tuple[str, Setup]:
+    name, raw = _load(path)
+    try:
+        rebuilt = _resolve(app, raw["profile_id"], raw["course_id"], raw["inputs"])
+        if _encode(rebuilt) != _encode(raw):
+            raise ValueError("Stored settings no longer match the car, course, grid or model.")
+    except (ArithmeticError, KeyError, TypeError) as error:
+        raise ValueError("Incomplete or out-of-range setup.") from error
+    return name, rebuilt
+
+
+def _summary(setup: Setup) -> str:
+    from .app import CAR_FIELDS
+
+    values = setup["inputs"]
+    lines = [
+        setup["profile_label"], setup["course_label"],
+        f"Centerline · {setup['cells']} cells · max {values['solver_step_m']} m",
+        f"Driver request {values['torque_request_percent']}% · uniform grip {values['road_grip_percent']}%",
+    ]
+    if "mass_kg" in values:
+        for label, key, unit in CAR_FIELDS:
+            lines.append(f"{label}: {values[key]} {unit if unit != '—' else ''}".rstrip())
+    else:
+        lines.append("Uses the built-in vehicle model without editable overrides.")
+    lines.append("One simulated lap. Settings only. No saved results will be changed.")
+    return "\n".join(lines)
+
+
+def _preview(panel: tk.Widget) -> tk.Text:
+    box = tk.Frame(panel)
+    box.pack(fill="both", expand=True, pady=6)
+    text = tk.Text(box, width=60, height=14, wrap="word", padx=6, pady=6, state="disabled")
+    bar = tk.Scrollbar(box, command=text.yview)
+    bar.pack(side="right", fill="y")
+    text.configure(yscrollcommand=bar.set)
+    text.pack(fill="both", expand=True)
+    return text
+
+
+def _show(view: tk.Text, message: str) -> None:
+    view.configure(state="normal")
+    view.delete("1.0", "end")
+    view.insert("1.0", message)
+    view.configure(state="disabled")
+
+
+def _modal(app: LapSimDesktop, title: str, action: str, build):
+    dialog = tk.Toplevel(app.root)
+    accepted = None
+    try:
+        dialog.withdraw()
+        dialog.title(title)
+        dialog.transient(app.root)
+        panel = tk.Frame(dialog, padx=12, pady=10)
+        panel.pack(fill="both", expand=True)
+        buttons = tk.Frame(panel)
+        buttons.pack(side="bottom", fill="x")
+        cancel = tk.Button(buttons, text="Cancel", command=dialog.destroy)
+        cancel.pack(side="right")
+        confirm = tk.Button(buttons, text=action, state="disabled")
+        confirm.pack(side="right", padx=6)
+        selection = build(panel, confirm)
+
+        def commit() -> None:
+            nonlocal accepted
+            accepted = selection()
+            dialog.destroy()
+
+        confirm.configure(command=commit)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.deiconify()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        cancel.focus_set()
+        dialog.wait_window()
+    finally:
+        if dialog.winfo_exists():
+            dialog.destroy()
+    return accepted
+
+
+def ask_save(app: LapSimDesktop, setup: Setup) -> str | None:
+    def build(panel, confirm):
+        tk.Label(panel, text="Setup name · each change creates a separate copy").pack(anchor="w")
+        name = tk.Entry(panel, width=46)
+        name.pack(fill="x")
+        _show(_preview(panel), _summary(setup))
+        confirm.configure(state="normal")
+        return name.get
+
+    return _modal(app, "Save Centerline setup", "Save", build)
+
+
+def ask_restore(app: LapSimDesktop, folder: Path) -> Choice | None:
+    try:
+        _directory(folder)
+    except FileNotFoundError:
+        raise ValueError("No saved Centerline setups yet.") from None
+    paths = sorted(p for p in folder.iterdir() if re.fullmatch(r"[0-9a-f]{64}\.json", p.name))
+    if not paths:
+        raise ValueError("No saved Centerline setups yet.")
+
+    def build(panel, confirm):
+        tk.Label(panel, text="Choose a saved setup to check and preview.").pack(anchor="w")
+        box = tk.Frame(panel)
+        box.pack(fill="x")
+        menu = tk.Listbox(box, height=4, width=60, exportselection=False)
+        scroll = tk.Scrollbar(box, command=menu.yview)
+        menu.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        menu.pack(fill="x", expand=True)
+        for path in paths:
+            try:
+                label, _ = _load(path)
+            except (OSError, ValueError):
+                label = "Unavailable"
+            menu.insert("end", f"{path.stem[:12]} · {label}")
+        view = _preview(panel)
+        choice: Choice | None = None
+
+        def select(_event) -> None:
+            nonlocal choice
+            choice = None
+            confirm.configure(state="disabled")
+            if not menu.curselection():
+                _show(view, "Select a setup.")
+                return
+            path = paths[menu.curselection()[0]]
+            try:
+                name, setup = read(app, path)
+            except (OSError, ValueError) as error:
+                _show(view, f"Cannot restore this setup. {error}")
+                return
+            _show(view, f"{name} · {path.stem[:12]}\n{_summary(setup)}\n"
+                  "Restore replaces the car, course and run settings. Run again for updated plots.")
+            choice = path, name, setup
+            confirm.configure(state="normal")
+
+        menu.bind("<<ListboxSelect>>", select)
+        def selected() -> Choice | None:
+            current = menu.curselection()
+            if choice and current and paths[current[0]] == choice[0]:
+                return choice
+            return None
+
+        return selected
+
+    return _modal(app, "Restore Centerline setup", "Restore", build)

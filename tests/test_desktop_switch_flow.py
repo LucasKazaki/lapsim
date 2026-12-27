@@ -3145,6 +3145,351 @@ def _review_live(root, app):
     }))
 
 
+# E09 installed acceptance contract, frozen against #226 (c4017254).
+# Save and Cancel must not change the car. Restore is preview-only until
+# confirmed against the same setup and original saved profile. Failed or
+# cancelled decisions preserve every input, displayed result and saved file.
+# Two fresh Tk applications and the retained CLI must agree on this lap.
+_SETUP_CAR = "Controlled copy"
+_SETUP_NAME = "Controlled Centerline"
+_SETUP_INPUTS = {"solver_step_m": "0.25", "torque_request_percent": "75", "road_grip_percent": "85"}
+_SETUP_MASS_KG = 1550.25
+_SETUP_CELLS = 785
+
+
+def _setup_home():
+    home = Path.cwd().resolve(strict=True)
+    assert home.name.startswith("lapsim-setup-")
+    _check_garage_environment(home)
+    return home
+
+
+def _setup_dialog(root, app, case, *, intervene=None):
+    """Use the visible controls and the dialog's nested Tk event loop."""
+    import tkinter as tk
+
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
+
+    saving = case in ("save", "save_cancel")
+    verb = "Save" if saving else "Restore"
+    button = app.save_setup_button if saving else app.restore_setup_button
+    _show_setting(app, {}, "setup", button)
+    assert button.cget("text") == verb + " setup…" and button.cget("state") == "normal"
+    course = next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID)
+    previous = app._run_input_signature(), app._car_baseline, app.saved_profiles.copy()
+    cancel = case in ("save_cancel", "cancel", "dirty_cancel", "damaged")
+    replies, errors = [], []
+
+    def dialogs():
+        return [w for w in root.winfo_children()
+                if isinstance(w, tk.Toplevel) and w.title() == verb + " Centerline setup"]
+
+    def dismiss():
+        for dialog in dialogs():
+            if not errors:
+                errors.append("Setup prompt did not close")
+            dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    def answer():
+        nonlocal pending
+        try:
+            if time.monotonic() >= limit:
+                raise TimeoutError(("Setup dialog did not map and fit", case))
+            windows = dialogs()
+            if not windows or not windows[0].winfo_viewable() or windows[0].grab_current() is not windows[0]:
+                pending = root.after(15, answer)
+                return
+            dialog, = windows
+            widgets = list(_descendants(dialog))
+            body, = (w for w in widgets if isinstance(w, tk.Text))
+            buttons = {w.cget("text"): w for w in widgets if isinstance(w, tk.Button)}
+            field, = (w for w in widgets if isinstance(w, tk.Entry if saving else tk.Listbox))
+            if (not all(w.winfo_viewable() and min(w.winfo_width(), w.winfo_height()) > 1 for w in (field, body))
+                    or any(not w.winfo_viewable() or w.winfo_width() < w.winfo_reqwidth()
+                           or w.winfo_height() < w.winfo_reqheight() for w in buttons.values())):
+                pending = root.after(15, answer)
+                return
+            for widget in (field, body, buttons[verb], buttons["Cancel"]):
+                _fitted(widget, (case, widget.winfo_class()), natural=isinstance(widget, tk.Button))
+            assert buttons["Cancel"].cget("state") == "normal"
+            if isinstance(field, tk.Entry):
+                _edit(field, _SETUP_NAME)
+            else:
+                assert field.size() == 1 and not field.curselection() and buttons[verb].cget("state") == "disabled"
+                assert ("Unavailable" if case == "damaged" else _SETUP_NAME) in field.get(0)
+                field.selection_set(0)
+                field.event_generate("<<ListboxSelect>>")
+                assert field.curselection() == (0,)
+            assert body.cget("state") == "disabled"
+            text = body.get("1.0", "end-1c")
+            if case == "damaged":
+                assert text.startswith("Cannot restore") and buttons[verb].cget("state") == "disabled"
+            else:
+                assert buttons[verb].cget("state") == "normal"
+                for part in (_SETUP_CAR, course, "785 cells", "0.25 m", "75%", "85%", "1550.25"):
+                    assert part in text, (case, part)
+            assert (app._run_input_signature(), app._car_baseline, app.saved_profiles) == previous
+            if intervene is not None:
+                intervene()
+            replies.append(sha256(text.encode()).hexdigest())
+            buttons["Cancel" if cancel else verb].invoke()
+        except (AssertionError, AttributeError, KeyError, OSError, ValueError, tk.TclError) as exc:
+            errors.append(exc)
+            dismiss()
+
+    limit = time.monotonic() + 5
+    pending = root.after(15, answer)
+    guard = root.after(5500, dismiss)
+    try:
+        button.invoke()
+    finally:
+        root.after_cancel(pending)
+        root.after_cancel(guard)
+    root.update()
+    assert not dialogs() and len(replies) == 1 and not errors, (case, errors)
+    assert app._lap_job is None and not app.run_in_progress and not app._closed
+    if case != "restore":
+        assert (app._run_input_signature(), app._car_baseline, app.saved_profiles) == previous
+    if not cancel:
+        status = app.status_text.get()
+        expected = {"save": "Setup saved", "restore": "Setup restored"}.get(case, "Setup: ")
+        assert app.status_label.cget("text") == status and status.startswith(expected), (case, status)
+        reason = {
+            "missing": "missing", "changed_source": "source car", "missing_source": "source car",
+            "dirty_car": "car edits", "unfinished": "cell size",
+        }
+        if case in reason:
+            assert reason[case] in status.casefold(), (case, status)
+        _fitted(app.status_label, "Setup feedback")
+    return replies[0]
+
+
+def _setup_lap(root, app, profile, runs):
+    """Check the controls *as restored*, without refilling any field before Run."""
+    from dataclasses import asdict
+
+    from lapsim.experiments import RunRecord
+    from lapsim.ui.course_catalog import SYNTHETIC_DEMO_COURSE_ID
+
+    assert app.course_spec.course_id == SYNTHETIC_DEMO_COURSE_ID and app.course_var.get() == app.course_spec.label
+    assert app.profile_var.get() == app.profile_id_to_display[profile.profile_id]
+    assert app._car_baseline == app._car_text() and app.driving_mode_var.get() == "Centerline (default)"
+    assert app._read_run_inputs() == (profile.setup(0.75), 0.25, 0.75) and app._read_road_grip_multiplier() == 0.85
+    assert app.cell_count_text.get() == "Centerline grid: 785 cells"
+    assert app.run_button.cget("state") == "normal"
+    _fitted(app.run_button, "Run restored setup")
+    before = _edit_snapshot(runs)
+    app.run_button.invoke()
+    job = app._lap_job
+    assert job is not None and job.kind == "single" and app.run_in_progress
+
+    def observe():
+        if app.run_in_progress:
+            root.after(20, observe)
+        else:
+            root.quit()
+
+    root.after(20, observe)
+    root.mainloop()
+    assert not job.worker.is_alive() and job.terminal[2] is None
+    assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+    result, receipt = app._last_result, app._displayed_save_receipt
+    assert result.completed and receipt is not None and app.driver_playback is not None
+    assert app._displayed_run_records == (("Lap result", receipt.run_id),)
+    assert receipt.path == runs / f"{receipt.run_id}.json" and receipt.path not in before
+    after = _edit_snapshot(runs)
+    raw, _ = after.pop(receipt.path)
+    assert after == before and len(raw) == receipt.byte_count and sha256(raw).hexdigest() == receipt.file_sha256
+    record = RunRecord.load(receipt.path).to_dict()
+    settings, summary, trace = record["settings"], record["result"], record["telemetry"]
+    assert record["run_id"] == receipt.run_id and settings["profile_id"] == profile.profile_id
+    assert settings["track"]["id"] == SYNTHETIC_DEMO_COURSE_ID and "path_planning" not in settings
+    assert settings["solver"]["requested_maximum_cell_length_m"] == 0.25
+    assert settings["driver"]["torque_request_fraction"] == 0.75
+    assert settings["conditions"]["road_grip_multiplier"] == 0.85
+    assert record["configuration"]["user_overrides"] == asdict(profile.setup(0.75))
+    assert summary["completed_laps"] == 1 and summary["status"] == "completed"
+    assert trace["sample_count"] == settings["track"]["cell_count"] == _SETUP_CELLS
+    assert len(trace["sample_time_s"]) == len(trace["sample_distance_m"]) == _SETUP_CELLS
+    assert len(trace["channels"]) == 198
+    assert all(len(ch["values"]) == _SETUP_CELLS for ch in trace["channels"].values())
+    assert summary["lap_times_s"] == [result.lap_times_s[0]] and summary["pack_energy_kwh"] == result.pack_energy_kwh
+    lap = {
+        "run_id": receipt.run_id, "file_sha256": receipt.file_sha256, "byte_count": receipt.byte_count,
+        "cells": trace["sample_count"], "channels": len(trace["channels"]),
+        "lap_s": result.lap_times_s[0], "kwh": result.pack_energy_kwh,
+        "final_soc": summary["final_state_of_charge"], "start_mps": summary["starting_speed_mps"],
+        "end_mps": summary["ending_speed_mps"], "distance_m": summary["accepted_distance_m"],
+        "peak_mps": max(trace["channels"]["vehicle.speed_mps"]["values"]),
+        "telemetry_sha256": sha256(json.dumps(trace, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+    }
+    # Frozen #226 Linux reference. Use existing replay bounds across OSes,
+    # and exact telemetry equality between the two runs on this host.
+    for field, reference, tolerance in (
+        ("lap_s", 18.49164948875218, 0.01), ("kwh", 0.04358707451351725, 1e-5),
+        ("final_soc", 0.9987071247337975, 1e-5), ("start_mps", 13.732979994945183, 0.01),
+        ("end_mps", 9.740147235244903, 0.01), ("peak_mps", 49.43872798180266 / 3.6, 0.01),
+        ("distance_m", 195.3982236861558, 1e-8),
+    ):
+        assert abs(lap[field] - reference) <= tolerance, (field, lap[field], reference)
+    return lap
+
+
+def _setup_restore(root, app, runs, profile, setup):
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, DEFAULT_COURSE_ID
+
+    store = app.profile_store.path
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, profile.profile_id, None)
+    control, retained = _current_lap(root, app, runs, profile)
+    records = _edit_snapshot(runs)
+    garage, document = _current_stamp(store), _current_stamp(setup)
+    assert garage is not None and document is not None
+    previews = {}
+
+    def intact():
+        assert _current_stamp(store) == garage and _current_stamp(setup) == document
+        assert _edit_snapshot(runs) == records
+
+    def exercise(case, path, invalid=None):
+        # Move the original aside intact. Any malformed bytes belong only
+        # to this fixture. The other cases intervene after valid selection.
+        parked = _setup_home() / (case + "-original")
+        assert path.resolve(strict=True) == path and not parked.exists()
+        injected = []
+
+        def replace_in_fixture():
+            intact()
+            path.rename(parked)
+            if invalid is not None:
+                with path.open("xb") as output:
+                    assert output.write(invalid) == len(invalid)
+            injected.append(_current_stamp(path))
+
+        if case == "damaged":
+            replace_in_fixture()
+            previews[case] = _setup_dialog(root, app, case)
+        else:
+            previews[case] = _setup_dialog(root, app, case, intervene=replace_in_fixture)
+        assert injected == [_current_stamp(path)]
+        if invalid is not None:
+            path.rename(_setup_home() / (case + "-injected"))
+        parked.rename(path)
+        intact()
+        retained()
+
+    previews["cancel"] = _setup_dialog(root, app, "cancel")
+    retained()
+    intact()
+    exercise("damaged", setup, b"[]")
+    exercise("missing", setup)
+    changed = json.loads(garage[0])
+    car, = changed["profiles"]
+    car["inputs"]["mass_kg"] += 1.0
+    exercise("changed_source", store, (json.dumps(changed, indent=2) + "\n").encode())
+    exercise("missing_source", store)
+
+    # Entering edits normally retires the plot. Neither cancelling nor a
+    # refused restore may alter unfinished strings or discard the saved lap.
+    mass = app.entry_by_key["mass_kg"]
+    _show_setting(app, {}, "mass", mass)
+    original = mass.get()
+    _edit(mass, "1551.000")
+    root.update()
+    assert app._last_result is app._displayed_save_receipt is None
+    previews["dirty_cancel"] = _setup_dialog(root, app, "dirty_cancel")
+    previews["dirty_car"] = _setup_dialog(root, app, "dirty_car")
+    assert mass.get() == "1551.000"
+    _show_setting(app, {}, "mass", mass)
+    _edit(mass, original)
+    root.update()
+    assert app._car_text() == app._car_baseline
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, "prius_2026_le", None)
+    _show_setting(app, {}, "course", app.course_menu)
+    _select(app.course_menu, next(c.label for c in COURSE_OPTIONS if c.course_id == DEFAULT_COURSE_ID))
+    step = app.entry_by_key["solver_step_m"]
+    _edit(step, "1e-")
+    root.update()
+    previews["unfinished"] = _setup_dialog(root, app, "unfinished")
+    assert step.get() == "1e-" and app.course_spec.course_id == DEFAULT_COURSE_ID
+    intact()
+    _edit(step, "5")
+    root.update()
+    previews["restore"] = _setup_dialog(root, app, "restore")
+    assert all(digest == previews["restore"] for case, digest in previews.items() if case != "damaged")
+    assert previews["damaged"] != previews["restore"]
+    intact()
+    restored = _setup_lap(root, app, profile, runs)
+    return {
+        "restored": restored, "previews": previews, "control_id": control["run_id"],
+        "prior_preserved": True, "dirty_preserved": True, "damaged_refused": True,
+        "missing_refused": True, "source_change_refused": True, "source_missing_refused": True,
+    }
+
+
+def _setup_session(root, app, saving):
+    from dataclasses import asdict, replace
+
+    from lapsim.experiments import default_run_directory
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
+    from lapsim.ui.presets import VehicleSetup
+
+    home = _setup_home()
+    runs = default_run_directory()
+    store = app.profile_store.path
+    assert store == store.resolve() == home / "local/LapSim/car_profiles.json"
+    assert runs == runs.resolve() == home / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
+    folder = store.parent / "centerline_setups"
+    assert folder.resolve() == folder and not _edit_snapshot(runs)
+    if saving:
+        assert _current_stamp(store) is None and not _edit_snapshot(folder)
+        mass = app.entry_by_key["mass_kg"]
+        _show_setting(app, {}, "mass", mass)
+        _edit(mass, str(_SETUP_MASS_KG))
+        _current_prompt(root, app, _SETUP_CAR)
+    profile, = app.profile_store.list_profiles()
+    assert profile.name == _SETUP_CAR and profile.setup() == replace(VehicleSetup(), mass_kg=_SETUP_MASS_KG)
+    garage = _current_stamp(store)
+    assert garage is not None
+    preview = None
+    if saving:
+        _show_setting(app, {}, "course", app.course_menu)
+        _select(app.course_menu, next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID))
+        for key, value in _SETUP_INPUTS.items():
+            field = app.entry_by_key[key]
+            if key != "solver_step_m":
+                _show_setting(app, {}, key, field)
+            _edit(field, value)
+        root.update()
+        _setup_dialog(root, app, "save_cancel")
+        assert not _edit_snapshot(folder) and _current_stamp(store) == garage
+        preview = _setup_dialog(root, app, "save")
+        assert not _edit_snapshot(runs) and _current_stamp(store) == garage
+    setups = _edit_snapshot(folder)
+    setup, = setups
+    assert setup.suffix == ".json" and len(setup.stem) == 64 and bytes.fromhex(setup.stem).hex() == setup.stem
+    assert sha256(setups[setup][0]).hexdigest() == setup.stem
+    document = json.loads(setups[setup][0].decode("utf-8"))
+    assert document["format"] == "lapsim.centerline.v1" and document["name"] == _SETUP_NAME
+    configuration = document["setup"]
+    assert configuration["profile_id"] == profile.profile_id and configuration["course_id"] == SYNTHETIC_DEMO_COURSE_ID
+    assert configuration["cells"] == _SETUP_CELLS
+    assert all(configuration["inputs"][k] == v for k, v in _SETUP_INPUTS.items())
+    output = {
+        "profile": asdict(profile), "inputs": _SETUP_INPUTS, "setup_id": setup.stem,
+        "setup_sha256": sha256(setups[setup][0]).hexdigest(), "profile_sha256": sha256(garage[0]).hexdigest(),
+    }
+    if saving:
+        assert preview and configuration["inputs"] == {key: item.get() for key, item in app.inputs.items()}
+        output.update(first=_setup_lap(root, app, profile, runs), save_cancelled=True, save_preview=preview)
+    else:
+        output.update(_setup_restore(root, app, runs, profile, setup))
+        assert configuration["inputs"] == {key: item.get() for key, item in app.inputs.items()}
+    assert _edit_snapshot(folder) == setups and _current_stamp(store) == garage
+    print("SETUP_SESSION=" + json.dumps(output))
+
+
 def _garage(root, mode):
     """Run each phase with a new interpreter and a real Tk root."""
     from dataclasses import replace
@@ -3211,7 +3556,9 @@ def _garage(root, mode):
     loaded = replace(stock, mass_kg=stock.mass_kg + 75)
     name = "Prius +75 kg"
 
-    if mode == "--garage-review-live":
+    if mode in ("--setup-save", "--setup-restore"):
+        _setup_session(root, app, mode == "--setup-save")
+    elif mode == "--garage-review-live":
         _review_live(root, app)
     elif mode == "--garage-review-reopen":
         from dataclasses import asdict
@@ -5019,9 +5366,50 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     }, separators=(",", ":")))
 
 
+def _setup_receipt(directory, run, script, payload, verify_lap):
+    """Prove a second save even if deterministic record identities coincide."""
+    assert directory.name.startswith("lapsim-setup-") and not list(directory.iterdir())
+    first = payload(run(script, "--setup-save"), "SETUP_SESSION=")
+    garage = directory / "local/LapSim/car_profiles.json"
+    setups = garage.parent / "centerline_setups"
+    runs = directory / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
+    assert all(p.resolve(strict=True) == p for p in (garage, setups, runs))
+    profiles, documents = _current_stamp(garage), _edit_snapshot(setups)
+    assert profiles and json.loads(profiles[0])["profiles"] == [first["profile"]]
+    assert sha256(profiles[0]).hexdigest() == first["profile_sha256"]
+    setup, = documents
+    assert setup.stem == first["setup_id"] == sha256(documents[setup][0]).hexdigest()
+    saved = _edit_snapshot(runs)
+    path, = saved
+    reference = first["first"]
+    assert path.stem == reference["run_id"] and sha256(saved[path][0]).hexdigest() == reference["file_sha256"]
+    original = directory / "first-lap.json"
+    assert not original.exists()
+    path.rename(original)
+    assert not _edit_snapshot(runs)
+    second = payload(run(script, "--setup-restore"), "SETUP_SESSION=")
+    for key in ("profile", "inputs", "setup_id", "setup_sha256", "profile_sha256"):
+        assert first[key] == second[key]
+    restored = second["restored"]
+    for key in ("cells", "channels", "lap_s", "kwh", "final_soc", "start_mps", "end_mps", "distance_m",
+                "peak_mps", "telemetry_sha256"):
+        assert restored[key] == reference[key], key
+    records = _edit_snapshot(runs)
+    target = runs / (restored["run_id"] + ".json")
+    assert set(records) == {target, runs / (second["control_id"] + ".json")} and len(records) == 2
+    assert not original.samefile(target)
+    report, _ = verify_lap({**restored, "path": str(target)}, directory / "setup-replay.json")
+    assert _edit_snapshot(runs) == records and (original.read_bytes(), original.stat().st_mtime_ns) == saved[path]
+    assert _edit_snapshot(setups) == documents and _current_stamp(garage) == profiles
+    print("CENTERLINE_SETUP=" + json.dumps({
+        **first, **second, "replayed": report["replay"]["replayed_sample_count"],
+        "metrics": len(report["replay"]["metrics"]), "telemetry_identical": True, "files_unchanged": True,
+    }, separators=(",", ":")))
+
+
 def _run(directory: Path, *, create_comparison: bool = False, protect_edits: bool = False,
          garage_switch: bool = False, garage_close: bool = False, garage_delete: bool = False,
-         garage_current: bool = False, garage_review: bool = False) -> None:
+         garage_current: bool = False, garage_review: bool = False, centerline_setup: bool = False) -> None:
     # Windows may supply an 8.3 alias for the temp parent. Give both the
     # storage settings and the child cwd the same physical path.
     directory = directory.resolve(strict=True)
@@ -5045,7 +5433,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     short = create_comparison or protect_edits or garage_switch or garage_close or garage_delete
     assert not (garage_current and short)
     assert not (garage_review and (short or garage_current))
-    deadline = time.monotonic() + (60 if short or garage_current or garage_review else 160)
+    assert not (centerline_setup and (short or garage_current or garage_review))
+    deadline = time.monotonic() + (60 if short or garage_current or garage_review or centerline_setup else 160)
     preview_phase = False
 
     def run(*args):
@@ -5068,6 +5457,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
                             "replay-retained-lap"}
         elif garage_review:
             assert role in {"garage-review-live", "garage-review-reopen", "replay-retained-lap"}
+        elif centerline_setup:
+            assert role in {"setup-save", "setup-restore", "replay-retained-lap"}
         else:
             assert role in {"stop", "child", "read-pairs", "damaged", "save-profile",
                             "compare-profile", "replay-retained-lap", "paired", "draft-reopen"}
@@ -5187,7 +5578,10 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         assert report["record_bytes"] == receipt["byte_count"] == len(before[0])
         replay = report["replay"]
         assert replay["model_agreement"] is True and replay["replay_completed"] is True
-        assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 392
+        if centerline_setup:
+            assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == _SETUP_CELLS
+        else:
+            assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 392
         assert not replay["mismatch_reasons"] and len(replay["metrics"]) == 17
         for metric in replay["metrics"]:
             assert metric["passed"] is True
@@ -5206,6 +5600,9 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         return
     if garage_review:
         _review_receipt(directory, run, script, payload, verify_lap)
+        return
+    if centerline_setup:
+        _setup_receipt(directory, run, script, payload, verify_lap)
         return
     stopped = payload(run(script, "--stop"), "STOP=")
     output = run(script, "--child")
@@ -5402,6 +5799,13 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--garage-review"]:
         with TemporaryDirectory(prefix="lapsim-review-", dir=Path.cwd()) as temp:
             _run(Path(temp), garage_review=True)
+    elif sys.argv[1:] in (["--setup-save"], ["--setup-restore"]):
+        _setup_home()
+        import tkinter as tk
+        _garage(tk.Tk(), sys.argv[1])
+    elif sys.argv[1:] == ["--centerline-setup"]:
+        with TemporaryDirectory(prefix="lapsim-setup-", dir=Path.cwd()) as temp:
+            _run(Path(temp), centerline_setup=True)
     elif sys.argv[1:] == ["--read-pairs"]:
         _read_pairs()
     elif len(sys.argv) == 7 and sys.argv[1] == "--paired":

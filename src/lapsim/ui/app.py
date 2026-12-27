@@ -38,6 +38,7 @@ from lapsim.optimization.pose_driver import (
 from lapsim.profiles import build_vehicle, browse_records, list_profiles
 from lapsim.solvers.path_constraints import PathConstraintProgressSnapshot
 
+from . import centerline_setup
 from .comparison import summarize_lap
 from .course_catalog import (
     COURSE_OPTIONS, DEFAULT_COURSE_ID, MAX_SAVED_COURSE_FILES,
@@ -78,6 +79,7 @@ CAR_FIELDS = (
     ("Drag area CdA", "drag_area_m2", "m²"),
     ("Speed limit", "top_speed_kph", "km/h"),
 )
+SETUP_NOTICE = "Setup restored · Centerline · run a lap to calculate results"
 PROFILE_COPY_NOTICE = "Copy saved · run again with the selected car"
 DELETE_COPY_NOTICE = "Saved the edited copy and deleted the original."
 DELETE_NOTICE = "Deleted the selected saved profile."
@@ -564,6 +566,8 @@ class LapSimDesktop:
     profile_switch_dialog: tk.Toplevel | None = None
     delete_dialog: tk.Toplevel | None = None
     reload_profile_button: tk.Button | None = None
+    save_setup_button: tk.Button | None = None
+    restore_setup_button: tk.Button | None = None
     _car_baseline: tuple[str, ...] | None = None
     _reviewed_car: tuple[str, tuple[str, ...]] | None = None
     _saved_exit_copy: tuple[tuple[str, tuple[str, ...]], SavedCarProfile] | None = None
@@ -1261,6 +1265,10 @@ class LapSimDesktop:
             buttons, text="Review saved cars…", command=self._reload_profiles
         )
         self.reload_profile_button.grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=1)
+        self.save_setup_button = tk.Button(buttons, text="Save setup…", command=self._save_setup)
+        self.restore_setup_button = tk.Button(buttons, text="Restore setup…", command=self._restore_setup)
+        self.save_setup_button.grid(row=3, column=0, sticky="ew", padx=2, pady=1)
+        self.restore_setup_button.grid(row=3, column=1, sticky="ew", padx=2, pady=1)
         self.profile_description = tk.Label(
             box, textvariable=self.input_help_var, anchor="w", justify="left",
             wraplength=355, font=("Segoe UI", 9),
@@ -1328,7 +1336,7 @@ class LapSimDesktop:
         tk.Label(course, text="Course", anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 5))
         self.course_menu = tk.OptionMenu(
             course, self.course_var, *(option.label for option in self.course_options),
-            command=self._select_course,
+            command=lambda label: self._select_course(str(label)),
         )
         self.course_menu.configure(relief="raised", bd=1, anchor="w", font=FONT)
         self.course_menu.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 0))
@@ -2034,7 +2042,7 @@ class LapSimDesktop:
                 )
         self._select_course(spec.label)
 
-    def _select_course(self, label: str) -> None:
+    def _select_course(self, label: str, *, preserve_ai: bool = False) -> None:
         """Switch the source course and clear results from the old course."""
 
         if self.run_in_progress:
@@ -2060,9 +2068,10 @@ class LapSimDesktop:
         self._update_cell_count_hint()
         self.course_source_json = source_json
         self.course_geometry_audit = track.geometry_audit()
-        self.ai_half_width_var.set(f"{selected.default_ai_half_width_m:g}")
-        self.ai_vehicle_width_var.set(f"{selected.default_ai_vehicle_width_m:g}")
-        self.ai_margin_var.set(f"{selected.default_ai_margin_m:g}")
+        if not preserve_ai:
+            self.ai_half_width_var.set(f"{selected.default_ai_half_width_m:g}")
+            self.ai_vehicle_width_var.set(f"{selected.default_ai_vehicle_width_m:g}")
+            self.ai_margin_var.set(f"{selected.default_ai_margin_m:g}")
         self._pause_driver_playback()
         self.driver_playback = None
         self._live_decision = None
@@ -2171,6 +2180,73 @@ class LapSimDesktop:
                 choices[min(1, len(choices) - 1)][0],
             )
             self.compare_b_var.set(second)
+
+    def _save_setup(self) -> None:
+        self._centerline_dialog(saving=True)
+
+    def _restore_setup(self) -> None:
+        self._centerline_dialog(saving=False)
+
+    def _centerline_dialog(self, *, saving: bool) -> None:
+        if self.run_in_progress or self._launch_or_close_blocked():
+            return
+        self._switching_profile = True
+        try:
+            if self.driving_mode_var.get() != centerline_setup.MODE:
+                raise ValueError("Select Centerline first. Other driving modes use different controls.")
+            folder = self.profile_store.path.parent / "centerline_setups"
+            before = self._run_input_signature()
+            if saving:
+                snapshot = centerline_setup.capture(self)
+                name = centerline_setup.ask_save(self, snapshot)
+                if name is None:
+                    return
+                self._check_setup_form(before)
+                if centerline_setup.capture(self) != snapshot:
+                    raise ValueError("The car or course changed. Review the setup again.")
+                path = centerline_setup.save(folder, name, snapshot)
+                self.status_text.set(f"Setup saved · {name.strip()} · {path.stem[:12]}")
+            else:
+                choice = centerline_setup.ask_restore(self, folder)
+                if choice is None:
+                    return
+                self._check_setup_form(before)
+                self._restore_reviewed_setup(folder, choice)
+        except FileExistsError:
+            self.status_text.set("Setup: This exact copy already exists. Check Restore setup.")
+        except FileNotFoundError:
+            self.status_text.set("Setup: A file is missing. Review the saved setup and its sources.")
+        except (ArithmeticError, KeyError, OSError, TypeError, ValueError) as error:
+            self.status_text.set(f"Setup: {error}")
+        finally:
+            self._switching_profile = False
+
+    def _check_setup_form(self, before: tuple[str, ...]) -> None:
+        # Nested Tk callbacks can run while the dialog is open.
+        if (self._closed or self.run_in_progress or self._root_close is not None
+                or self._run_input_signature() != before):
+            raise ValueError("The form changed. Review the setup again.")
+
+    def _restore_reviewed_setup(self, folder: Path, choice: centerline_setup.Choice) -> None:
+        path, name, setup = choice
+        if self._car_baseline is not None and self._car_baseline != self._car_text():
+            raise ValueError("Save or discard the current car edits before restoring.")
+        # Do not parse an invalid draft as consent to replace it.
+        centerline_setup.validate_current_run(self)
+        if path.parent != folder or centerline_setup.read(self, path) != (name, setup):
+            raise ValueError("Setup changed during review. Choose it again.")
+        profile_id = setup["profile_id"]
+        inputs = setup["inputs"]
+        details = self._profile_fields(profile_id)
+        if (profile_id != self.profile_display_to_id.get(self.profile_var.get())
+                or setup["course_id"] != self.course_spec.course_id
+                or any(self.inputs[k].get() != v for k, v in inputs.items())):
+            self._select_course(setup["course_label"], preserve_ai=True)
+            self._apply_profile(profile_id, *details)
+            # Keep the source baseline. Saved overrides still need Garage edit protection.
+            for key, value in inputs.items():
+                self.inputs[key].set(value)
+        self.status_text.set(SETUP_NOTICE)
 
     def _reload_profiles(self) -> None:
         """Review a validated snapshot. Never parse or replace unfinished inputs."""
@@ -4162,7 +4238,7 @@ class LapSimDesktop:
             self.ai_compare_button.configure(state="disabled")
         # A switch may have just confirmed a verified Garage save.
         if self.status_text.get() not in (
-            PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE, SAVE_NOTICE, RELOAD_NOTICE,
+            PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE, SAVE_NOTICE, RELOAD_NOTICE, SETUP_NOTICE,
         ):
             self.status_text.set("Inputs changed · run again")
         self._draw_plots(preserve_course_view=True)
@@ -4323,6 +4399,9 @@ class LapSimDesktop:
         profile_state = "disabled" if self._profile_store_blocked else state
         if self.reload_profile_button is not None:
             self.reload_profile_button.configure(state=state)
+        for button in (self.save_setup_button, self.restore_setup_button):
+            if button is not None:
+                button.configure(state=state)
         self.save_profile_button.configure(state=profile_state)
         self.delete_profile_button.configure(state=profile_state)
         self.course_menu.configure(state=state)
