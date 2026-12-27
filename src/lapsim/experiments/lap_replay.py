@@ -430,6 +430,21 @@ def _replay_loaded_lap(
     )
     if _digest(snapshot) != configuration.get("effective_vehicle_config_sha256"):
         raise ValueError("effective vehicle snapshot hash does not match")
+    # Capture resolves the ID and label independently. A saved car can use
+    # an explicit selection distinct from its base vehicle's manifest.
+    settings = _required_object(payload, "settings", "settings")
+    for field, fallback in (("profile_id", "profile_id"), ("profile_label", "profile_name")):
+        if field not in settings:
+            raise ValueError(f"saved settings are missing {field}")
+        expected = settings[field]
+        if expected is None:
+            manifest = _required_object(configuration, "base_profile_manifest", "base profile manifest")
+            expected = manifest.get(fallback)
+        if not isinstance(expected, str) or not expected.strip():
+            raise ValueError(f"saved {field} must resolve to a nonempty string")
+        if configuration.get(f"selected_{field}") != expected:
+            raise ValueError(f"saved selected_{field} disagrees with the recorded profile selection")
+
     vehicle = _restore_config(snapshot)
     if (
         type(vehicle) is not Vehicle
@@ -438,7 +453,6 @@ def _replay_loaded_lap(
     ):
         raise ValueError("effective vehicle snapshot cannot be restored exactly")
 
-    settings = _required_object(payload, "settings", "settings")
     if vehicle.tire.road_grip_multiplier != _saved_road_grip_multiplier(settings):
         raise ValueError("saved road-grip setting disagrees with vehicle snapshot")
     geometry = _required_object(
