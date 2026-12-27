@@ -115,6 +115,67 @@ def test_windows_recipient_zip_refuses_unsafe_source_before_writing(tmp_path, fa
     assert not (tmp_path / "LapSim.zip").exists() and not (tmp_path / "recipient").exists()
 
 
+@pytest.mark.parametrize("mode", ["pass", "skipped", "timeout", "both_fail"])
+def test_windows_installed_references_are_joined_and_isolated(tmp_path, monkeypatch, mode):
+    """Exercise the coordinator only. Installed CI runs the real 538-test commands."""
+    import subprocess
+    from threading import Barrier, Event
+    from types import SimpleNamespace
+
+    path = Path(__file__).resolve().parents[1] / "quality/run_package_runtime.py"
+    pair = run_path(str(path))["_windows_references"]
+    python = {kind: tmp_path / kind / "python.exe" for kind in ("wheel", "sdist")}
+    success = {"tests": 538, "failures": 0, "errors": 0, "skipped": 0}
+    ready, failed = Barrier(2, timeout=5), Event()
+    started, finished = {}, {}
+    expired = subprocess.TimeoutExpired("wheel", 120)
+
+    def launch(argv, *, cwd, env, stdout, stderr, timeout, check):
+        kind = Path(argv[0]).parent.name
+        assert argv[:6] == [str(python[kind]), "-X", "utf8", "-I", "-B", "-c"]
+        assert "controller/reference" in argv[6] and "discover" in argv[6]
+        assert timeout == 120 and check is False and stderr == subprocess.STDOUT
+        assert Path(stdout.name) == tmp_path / f"{kind}-reference.log"
+        target = tmp_path / f"{kind}-reference.json"
+        assert Path(argv[7]) == target
+        assert env["TEMP"] == env["TMP"] == env["TMPDIR"]
+        assert env["USERPROFILE"] == env["HOME"] == env["LOCALAPPDATA"] == env["APPDATA"]
+        started[kind] = (cwd, Path(env["TEMP"]), Path(env["HOME"]))
+        assert all(d.is_dir() for d in started[kind])
+        ready.wait()
+        if mode in {"timeout", "both_fail"}:
+            if kind == "wheel":
+                failed.set()
+                raise expired
+            assert failed.wait(5)
+        skipped = int(kind == "sdist" and mode == "skipped")
+        target.write_text(json.dumps({**success, "skipped": skipped}))
+        finished[kind] = True
+        return SimpleNamespace(returncode=int(kind == "sdist" and mode == "both_fail"))
+
+    # Keep the observer local to the loaded verifier, not global subprocess users.
+    facade = SimpleNamespace(run=launch, STDOUT=subprocess.STDOUT)
+    monkeypatch.setitem(pair.__globals__, "subprocess", facade)
+    args = python["wheel"], python["sdist"], tmp_path
+    if mode == "pass":
+        assert pair(*args) == {"wheel": success, "sdist": success}
+    elif mode == "skipped":
+        with pytest.raises(AssertionError):
+            pair(*args)
+    elif mode == "timeout":
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            pair(*args)
+        assert caught.value is expired
+    else:
+        with pytest.raises(ExceptionGroup) as caught:
+            pair(*args)
+        first, second = caught.value.exceptions
+        assert first is expired and isinstance(second, RuntimeError) and "sdist-reference.log" in str(second)
+    assert finished.get("sdist") and set(started) == set(python)
+    assert set(started["sdist"]).isdisjoint(started["wheel"])
+    assert all(not d.exists() for paths in started.values() for d in paths)
+
+
 @pytest.fixture
 def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LapSimDesktop]:
     for name in ("LOCALAPPDATA", "XDG_DATA_HOME"):

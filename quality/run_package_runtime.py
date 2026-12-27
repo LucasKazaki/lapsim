@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -616,7 +617,10 @@ def _fused_grid_identity(report: dict, *, source_root: Path | None = None) -> di
         ) from error
 
 
-def run(argv: list[str], cwd: Path, log: Path, *, timeout=300, offline=False) -> None:
+def run(
+    argv: list[str], cwd: Path, log: Path, *,
+    timeout=300, offline=False, private_root: Path | None = None,
+) -> None:
     env = dict(
         os.environ,
         OPENBLAS_NUM_THREADS="1",
@@ -625,6 +629,16 @@ def run(argv: list[str], cwd: Path, log: Path, *, timeout=300, offline=False) ->
         PYTHONUTF8="1",
         MPLBACKEND="Agg",
     )
+    if private_root is not None:
+        # The compiler and its child interpreters inherit only this suite's scratch paths.
+        temp = private_root / "tmp"
+        home = private_root / "home"
+        temp.mkdir()
+        home.mkdir()
+        env.update(
+            TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp),
+            HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
+        )
     if offline:
         env.update(
             HTTP_PROXY="http://127.0.0.1:9",
@@ -953,6 +967,61 @@ def _windows_quickstart(source: Path, output: Path, *, installed: bool) -> None:
         raise RuntimeError(f"Desktop setup command failed. See {log.name}")
 
 
+def _reference_suite(
+    kind: str, python: Path, cwd: Path, output: Path, *, private_root: Path | None = None,
+) -> dict:
+    run(
+        [
+            str(python),
+            "-I",
+            "-B",
+            "-c",
+            "import unittest,json,sys; from pathlib import Path; from lapsim.resources import repository_root; s=unittest.defaultTestLoader.discover(str(repository_root()/'controller/reference'),pattern='test_*.py'); r=unittest.TextTestRunner(verbosity=0).run(s); Path(sys.argv[1]).write_text(json.dumps({'tests':r.testsRun,'failures':len(r.failures),'errors':len(r.errors),'skipped':len(r.skipped)})); raise SystemExit(not r.wasSuccessful())",
+            str(output / (kind + "-reference.json")),
+        ],
+        cwd,
+        output / (kind + "-reference.log"),
+        timeout=120,
+        private_root=private_root,
+    )
+    reference = json.loads((output / (kind + "-reference.json")).read_text())
+    assert reference == {"tests": 538, "failures": 0, "errors": 0, "skipped": 0}
+    return reference
+
+
+def _windows_references(wheel: Path, sdist: Path, output: Path) -> dict:
+    """Overlap only the two independent console children, never desktop checks."""
+    def check(kind: str, python: Path) -> dict:
+        # Keep MinGW output under the normal system temp root, not the Unicode kit path.
+        with TemporaryDirectory(prefix=f"ref-{kind}-") as directory:
+            root = Path(directory)
+            cwd = root / "work"
+            cwd.mkdir()
+            return _reference_suite(kind, python, cwd, output, private_root=root)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {
+            "wheel": pool.submit(check, "wheel", wheel),
+            "sdist": pool.submit(check, "sdist", sdist),
+        }
+        # Each subprocess retains its own deadline. Join both before propagating
+        # any failure, destroying the installed environments or starting Tk.
+        wait(jobs.values())
+    errors = []
+    results = {}
+    for kind, job in jobs.items():
+        try:
+            results[kind] = job.result()
+        except Exception as error:
+            error.add_note(f"{kind} installed reference suite")
+            errors.append(error)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup("Installed reference suites failed", errors)
+    return results
+
+
 def verify(output: Path, *, desktop: bool) -> dict:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -998,6 +1067,30 @@ def verify(output: Path, *, desktop: bool) -> dict:
             _windows_quickstart(source, output, installed=False)
             # The user-facing installer must be the first creator of .venv.
             windows_lifecycle = exercise(source)
+
+        def check_desktop(kind: str, python: Path) -> None:
+            desktop_report = output / (kind + "-desktop.json")
+            run(
+                [
+                    str(python),
+                    "-I",
+                    "-m",
+                    "lapsim.desktop",
+                    "--self-test",
+                    str(desktop_report),
+                ],
+                outside,
+                output / (kind + "-desktop.log"),
+                timeout=300,
+            )
+            inputs, stamp = _desktop_grid_inputs(
+                desktop_report, results[kind]["source"]["source_sha256"]
+            )
+            results[kind].update(inputs)
+            desktop_stamps[desktop_report] = stamp
+
+        parallel_references = desktop and os.name == "nt"
+        interpreters: dict[str, Path] = {}
         for kind, package in packages.items():
             environment = outside / kind
             venv.EnvBuilder(with_pip=True).create(environment)
@@ -1038,42 +1131,17 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 timeout=90,
             )
             results[kind] = json.loads(report.read_text(encoding="utf-8"))
-            run(
-                [
-                    str(python),
-                    "-I",
-                    "-B",
-                    "-c",
-                    "import unittest,json,sys; from pathlib import Path; from lapsim.resources import repository_root; s=unittest.defaultTestLoader.discover(str(repository_root()/'controller/reference'),pattern='test_*.py'); r=unittest.TextTestRunner(verbosity=0).run(s); Path(sys.argv[1]).write_text(json.dumps({'tests':r.testsRun,'failures':len(r.failures),'errors':len(r.errors),'skipped':len(r.skipped)})); raise SystemExit(not r.wasSuccessful())",
-                    str(output / (kind + "-reference.json")),
-                ],
-                outside,
-                output / (kind + "-reference.log"),
-                timeout=120,
-            )
-            reference = json.loads((output / (kind + "-reference.json")).read_text())
-            assert reference == {"tests": 538, "failures": 0, "errors": 0, "skipped": 0}
-            results[kind]["reference_suite"] = reference
-            if desktop:
-                desktop_report = output / (kind + "-desktop.json")
-                run(
-                    [
-                        str(python),
-                        "-I",
-                        "-m",
-                        "lapsim.desktop",
-                        "--self-test",
-                        str(desktop_report),
-                    ],
-                    outside,
-                    output / (kind + "-desktop.log"),
-                    timeout=300,
-                )
-                inputs, stamp = _desktop_grid_inputs(
-                    desktop_report, results[kind]["source"]["source_sha256"]
-                )
-                results[kind].update(inputs)
-                desktop_stamps[desktop_report] = stamp
+            if parallel_references:
+                interpreters[kind] = python
+            else:
+                results[kind]["reference_suite"] = _reference_suite(kind, python, outside, output)
+                if desktop:
+                    check_desktop(kind, python)
+        if parallel_references:
+            references = _windows_references(interpreters["wheel"], interpreters["sdist"], output)
+            for kind, python in interpreters.items():
+                results[kind]["reference_suite"] = references[kind]
+                check_desktop(kind, python)
         assert (
             results["wheel"]["source"]["source_sha256"]
             == results["sdist"]["source"]["source_sha256"]

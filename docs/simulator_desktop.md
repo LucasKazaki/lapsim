@@ -270,6 +270,13 @@ accepts 0 through 100%. Grip must be positive and may exceed 100%.
 Cell size must be positive, within the course length and produce at most
 5,000 cells. All values must be finite and representable in the model.
 
+Use a single line of up to 512 printable characters for each percentage.
+LapSim checks the driver request before rounding, so a value just above
+100% is rejected even if it would round to 100%. A nonzero percentage
+must remain nonzero when converted to a fraction. If the driver request
+is invalid, the status line explains the problem and the entry receives
+focus. Correct it and try the action again.
+
 Each snapshot has a separate SHA-256 filename under `centerline_setups`
 beside `car_profiles.json`. Changing a value or name creates a new file.
 The list shows the first 12 hash characters to distinguish similar names.

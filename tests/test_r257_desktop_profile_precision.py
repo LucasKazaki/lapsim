@@ -226,17 +226,22 @@ def test_read_only_baseline(desktop):
 
 @pytest.mark.parametrize(("key", "value", "reason"), [
     pytest.param("torque_request_percent", "101", "Driver request", id="request"),
+    pytest.param("road_grip_percent", "1e-322", "road grip", id="grip-underflow"),
     pytest.param("road_grip_percent", "nan", "road grip", id="grip"),
     pytest.param("solver_step_m", "0", "Cell size", id="grid"),
     pytest.param("solver_step_m", "0.01", "5000-cell", id="cap"),
 ])
 def test_invalid_settings_block_both(desktop, key, value, reason):
     desktop.inputs[key].set(value)
-    for action in (desktop._start_run, desktop._start_comparison):
+    for action in (desktop._start_run, desktop._step_lap, desktop._start_comparison):
         ui.messagebox.showerror.reset_mock()
         action()
-        ui.messagebox.showerror.assert_called_once()
-        assert reason in ui.messagebox.showerror.call_args.args[1]
+        if key == "torque_request_percent":
+            _spy(ui.messagebox.showerror).assert_not_called()
+            assert reason in desktop.status_text.get()
+        else:
+            ui.messagebox.showerror.assert_called_once()
+            assert reason in ui.messagebox.showerror.call_args.args[1]
         ui.threading.Thread.assert_not_called()
 
 
@@ -1008,10 +1013,114 @@ def test_centerline_setup_exclusive_and_detects_valid_json_tampering(desktop):
     assert path.read_bytes() == edited
 
 
+@pytest.mark.parametrize(("raw", "message"), [
+    ("100.000000000000001", "Driver request must be representable from 0 to 100%."),
+    ("-1e-400", "Driver request must be representable from 0 to 100%."),
+    ("1e-323", "Driver request must be representable from 0 to 100%."),
+    ("101", "Driver request must be representable from 0 to 100%."),
+    ("1e-", "Finish the driver request entry."),
+    ("0e999999999999999999999", "Finish the driver request entry."),
+    ("NaN", "Enter a finite driver request."),
+    pytest.param("0" * 513, "Use 1 to 512 printable characters for driver request.", id="long"),
+    ("80\t", "Use 1 to 512 printable characters for driver request."),
+])
+@pytest.mark.parametrize("action", ["_start_run", "_step_lap", "_start_comparison", "_save_setup"])
+def test_driver_request_refused_before_launch_or_save(desktop, monkeypatch, raw, message, action):
+    d = desktop
+    entry = d.entry_by_key["torque_request_percent"] = Mock()
+    canvas = d.settings_canvas = Mock()
+    canvas.bbox.return_value = (0, 0, 320, 1200)
+    canvas.winfo_rooty.return_value = 100
+    canvas.winfo_height.return_value = 300
+    canvas.canvasy.side_effect = lambda y: y
+    entry.winfo_rooty.return_value = 700
+    entry.winfo_height.return_value = 20
+    prompt = Mock(return_value=None)
+    monkeypatch.setattr(ui.centerline_setup, "ask_save", prompt)
+    d.inputs["torque_request_percent"].set(raw)
+    before = _setup_view(d)
+
+    getattr(d, action)()
+
+    _spy(ui.threading.Thread).assert_not_called()
+    _spy(ui.messagebox.showerror).assert_not_called()
+    prompt.assert_not_called()
+    assert d._lap_job is None and not d.run_in_progress
+    assert d.status_text.get() == ("Setup: " if action == "_save_setup" else "") + message
+    entry.focus_set.assert_called_once_with()
+    canvas.yview_moveto.assert_called_once()
+    top = canvas.yview_moveto.call_args.args[0] * 1200
+    assert top <= 600 and top + 300 >= 620
+    assert _setup_view(d) == before and not _setup_folder(d).exists()
+    assert not d.profile_store.path.exists() and not ui.default_run_directory().exists()
+
+
+@pytest.mark.parametrize("raw", ["100.000000000000001", "-1e-400", "1e-323", "101", "1e-"])
+def test_driver_request_blocks_restore_and_exit_save(desktop, monkeypatch, raw):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    folder = _setup_folder(d)
+    path = centerline_setup.save(folder, "Control", centerline_setup.capture(d))
+    prior = _file_snapshot(path)
+    monkeypatch.setattr(centerline_setup, "ask_restore",
+                        lambda app, _: (path, *centerline_setup.read(app, path)))
+    d.inputs["torque_request_percent"].set(raw)
+    before = _setup_view(d)
+    d._restore_setup()
+    assert d.status_text.get().startswith("Setup: ")
+    assert "driver request" in d.status_text.get().lower()
+    prompt = Mock(return_value=None)
+    monkeypatch.setattr(centerline_setup, "ask_exit", prompt)
+    review = centerline_setup.ExitReview.start(d)
+    assert not review.plan(d) and review.choice is None
+    prompt.assert_called_once_with(d, None, d.status_text.get().removeprefix("Setup: "))
+    assert _setup_view(d) == before and _file_snapshot(path) == prior
+    assert list(folder.iterdir()) == [path]
+    _spy(ui.threading.Thread).assert_not_called()
+
+
+@pytest.mark.parametrize("raw", [
+    "2.49e-322", "80\n", "\t80", pytest.param("0" * 511 + "80", id="513-characters"),
+])
+@pytest.mark.parametrize("field", ["torque_request_percent", "road_grip_percent"])
+def test_percentage_invalid_in_launch_setup_and_restore_preflight(desktop, field, raw):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    d.inputs[field].set(raw)
+    before = _setup_view(d)
+    read = d._read_run_settings if field == "torque_request_percent" else d._read_road_grip_multiplier
+    with pytest.raises(ValueError):
+        read()
+    with pytest.raises(ValueError):
+        centerline_setup.capture(d)
+    with pytest.raises(ValueError):
+        centerline_setup.validate_current_run(d)
+    assert _setup_view(d) == before and not _setup_folder(d).exists()
+
+
+@pytest.mark.parametrize(("raw", "multiplier"), [
+    ("2.5e-322", 5e-324), ("3e-322", 5e-324), ("0.7", 0.7 / 100),
+    ("  8_0  ", 0.8), ("125", 1.25),
+])
+def test_representable_grip_preserves_scale(desktop, raw, multiplier):
+    desktop.inputs["road_grip_percent"].set(raw)
+    assert desktop._read_road_grip_multiplier() == multiplier
+    assert ui.centerline_setup.capture(desktop)["road_grip_multiplier"] == multiplier
+
+
 @pytest.mark.parametrize(("raw", "fraction"), [
     ("-0.0", -0.0),
     ("0", 0.0),
     ("5e-322", 5e-324),  # A positive request still representable after / 100.
+    ("2.5e-322", 5e-324),
+    ("3e-322", 5e-324),
+    ("0.7", 0.7 / 100),
+    ("  8_0  ", 0.8),
+    ("99.999999999999999", 1.0),
+    (" 1e2 ", 1.0),
+    pytest.param("0" * 510 + "80", 0.8, id="512-characters"),
     ("100", 1.0),
 ])
 def test_centerline_setup_preserves_representable_request(desktop, raw, fraction):
@@ -1021,6 +1130,7 @@ def test_centerline_setup_preserves_representable_request(desktop, raw, fraction
     d.inputs["torque_request_percent"].set(raw)
     snapshot = centerline_setup.capture(d)
     assert snapshot["torque_request_fraction"] == fraction == d._read_run_settings()[0]
+    assert snapshot["torque_request_fraction"].hex() == d._read_run_settings()[0].hex() == fraction.hex()
     path = centerline_setup.save(_setup_folder(d), "Request limit", snapshot)
     _, restored = centerline_setup.read(d, path)
     assert restored == snapshot and restored["inputs"]["torque_request_percent"] == raw
