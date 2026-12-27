@@ -5490,8 +5490,10 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
     view = _open_pair(root, app, ("", ""))
     controls = (*view.entries, *view.browse_buttons, view.verify_button, view.copy_button)
     workers = []
+    verify_ms = []
 
     def verify(second, expected_error=None):
+        started = time.monotonic()
         _edit(view.entries[1], second)
         if expected_error:
             assert "Previous" in view.report_title.get()
@@ -5527,6 +5529,7 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
         assert app._last_result is None and app.driver_playback is None
         assert not app._displayed_run_records and app._displayed_save_receipt is None
         assert snapshots() == before
+        verify_ms.append(round((time.monotonic() - started) * 1000, 3))
         return view.report.get("1.0", "end-1c")
 
     _edit(view.entries[0], run_a)
@@ -5567,7 +5570,9 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     assert _open_pair(root, app, ("", "")) is not view
+    history_started = time.monotonic()
     _lab_history(root, app, errors, journey_id, journey_sha)
+    history_ms = round((time.monotonic() - history_started) * 1000, 3)
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert app._closed and not app._owned_after_ids and not errors, errors
     assert len(set(workers)) == 4 and all(not worker.is_alive() for worker in workers)
@@ -5577,6 +5582,7 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
         replayed_samples=[392, 392], metrics=[17, 17], incompatible_refused=True,
         damaged_refused=True, previous_preserved=True, files_unchanged=True,
         workers_drained=len(workers), reopened=True, reversed_retry=True,
+        verify_ms=verify_ms, history_ms=history_ms,
     )))
 
 
@@ -5717,11 +5723,13 @@ def _verify_local_receipt_change(root, app, errors, receipt, control):
     assert all(charts) and len(app.speed_ax.lines[0].get_xydata()) == 392
     controls = (app.run_button, app.saved_runs_button, app.verify_lap_button, app.verify_moved_lap_button)
     statuses, workers, maxima = {}, [], {}
+    verify_ms = {}
     for case, sidecar, replacement in (("swap", selected, substitute), ("retry", original, None)):
         assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
         assert all(w.cget("state") == "normal" for w in controls)
         calls, reports = [], []
-        until = time.monotonic() + 20
+        started = time.monotonic()
+        until = started + 20
         with _observe_receipt_replay(app, sidecar, replacement, calls, reports):
             app._set_busy(True)
             app._start_lap_worker("verify_receipt", target=app._calculate_receipt_check, args=(sidecar,))
@@ -5733,6 +5741,7 @@ def _verify_local_receipt_change(root, app, errors, receipt, control):
                 time.sleep(0.01)
         assert not errors and app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
         assert job.worker.ident is not None and not job.worker.is_alive() and calls == [job.worker] * 392
+        verify_ms[case] = round((time.monotonic() - started) * 1000, 3)
         workers.append(job.worker)
         report, = reports
         assert report["status"] == "passed" and report["record_unchanged"] is True
@@ -5760,6 +5769,7 @@ def _verify_local_receipt_change(root, app, errors, receipt, control):
         "receipt_bytes": len(raw), "before_sha256": sha256(raw).hexdigest(),
         "after_sha256": sha256(altered).hexdigest(), "replaced_on_control": 2,
         "statuses": statuses, "workers_exited": len(workers), "max_errors": maxima["retry"],
+        "verify_ms": verify_ms,
         "samples_per_replay": 392, "lap_unchanged": True, "plots_and_inputs_preserved": True,
     }, separators=(",", ":")))
 
@@ -5774,7 +5784,8 @@ def _verify_moved_lap(root, app, errors, receipt, control):
     original = _retained_destination(control / "original receipt.json")
     _publish_lap_report(original, fields)
     reference = receipt.path.rename(control / receipt.path.name)
-    assert json.loads(original.read_bytes()) == fields
+    published = json.loads(original.read_bytes())
+    assert published == fields and published["path"] == str(receipt.path)
     # Preserve a well-formed receipt with the wrong identity, and a separate
     # same-size lap differing only in JSON whitespace. Neither may replay.
     stale = control / "stale.json"
@@ -5828,6 +5839,7 @@ def _verify_moved_lap(root, app, errors, receipt, control):
     print("MOVED_LAP=" + json.dumps({
         "run_id": receipt.run_id, "file_sha256": receipt.file_sha256, "byte_count": receipt.byte_count,
         "receipt_sha256": sha256(original.read_bytes()).hexdigest(), "cancel_preserved": True,
+        "original_directory_nbsp": "t\u00a0p" in published["path"],
         "original_absent": True, "inputs_unchanged": True, "workers_exited": len(workers), "statuses": outcomes,
     }))
     return reference
@@ -7854,6 +7866,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     # The normal and stepped runs are byte-identical. Cross-check the actual
     # moved-lap status against the independent CLI replay of those same bytes.
     moved = payload(output, "MOVED_LAP=")
+    if __name__ == "__main__":
+        assert moved["original_directory_nbsp"] is True
     assert all(moved[key] == receipt[key] for key in ("run_id", "file_sha256", "byte_count"))
     replay = report["replay"]
     warnings = replay["provenance_warnings"]
@@ -8105,7 +8119,8 @@ if __name__ == "__main__":
         with TemporaryDirectory(dir=Path.cwd()) as temp:
             _run(Path(temp), protect_edits=True)
     elif len(sys.argv) == 1:
-        with TemporaryDirectory(dir=Path.cwd()) as temp:
+        # Exercise a real nonbreaking space in the published run directory.
+        with TemporaryDirectory(prefix="t\u00a0p", dir=Path.cwd()) as temp:
             _run(Path(temp))
     else:
         raise SystemExit("Run this file without arguments")
