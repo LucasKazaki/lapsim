@@ -119,6 +119,160 @@ def test_receipt_custody_through_replay(saved_laps, tmp_path, monkeypatch, moved
         assert receipt_path.read_bytes() == original
 
 
+def _recovery_files(saved_laps, tmp_path, monkeypatch, moved, case):
+    from lapsim.experiments.run_record import RunRecord, _canonical_json, _sha256_json
+
+    payload = RunRecord.load(saved_laps["repository_baseline"]).to_dict()
+    payload.pop("run_id")
+    if case.startswith("model"):
+        config = payload["configuration"]
+        snapshot = config["effective_vehicle_config"]
+        component = snapshot if case == "model root" else snapshot["fields"]["aero"]
+        component["class"] = {
+            "model type": 17, "model empty": "", "model invalid": "Bad\nName",
+            "model root": "ExternalVehicle",
+        }.get(case, "ExternalAero")
+        if case == "model keyword":
+            component["fields"]["class"] = 1
+        if case == "model in number":
+            snapshot["fields"]["mass_kg"] = snapshot["fields"]["aero"]
+            snapshot["fields"]["aero"] = config["base_profile_manifest"]["model_config"]["fields"]["aero"]
+        if case != "model bad hash":
+            config["effective_vehicle_config_sha256"] = _sha256_json(snapshot)
+    elif case == "v1":
+        payload["schema_version"] = 1
+        payload["settings"]["track"].pop("geometry")
+    elif case == "future":
+        payload["schema_version"] = 3
+    elif case == "wrong schema type":
+        payload["schema_version"] = "3"
+    elif case == "failed":
+        payload["result"].update(status="failed", completed_laps=0, lap_times_s=[], termination_reason="stalled")
+    elif case == "conflicting":
+        payload["result"]["status"] = "failed"
+    elif case == "missing":
+        payload["result"].pop("status")
+    elif case == "geometry":
+        payload["settings"]["track"]["geometry"]["x_m"][0] += 1.0
+    elif case == "disagreement":
+        payload["result"]["pack_energy_kwh"] += 0.125
+    else:
+        assert case == "runtime"
+    record = RunRecord(_sha256_json(payload), _canonical_json(payload))
+    monkeypatch.setattr(app, "default_run_directory", lambda: tmp_path)
+    saved = record.save_with_receipt(tmp_path / f"{record.run_id}.json")
+    sidecar = tmp_path / "receipt.json"
+    desktop._publish_lap_report(sidecar, app._receipt_fields(saved))
+    lap = saved.path.rename(tmp_path / "relocated.json") if moved else saved.path
+    return sidecar, lap, saved
+
+
+_BAD_RECORD = "Cannot validate the lap data. Get a fresh copy and its receipt."
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["local", "moved"])
+@pytest.mark.parametrize(("case", "advice"), [
+    ("model", "This lap uses an unsupported model. Try the version that saved it."),
+    ("model root", "This lap uses an unsupported model. Try the version that saved it."),
+    ("model keyword", _BAD_RECORD),
+    ("model type", _BAD_RECORD),
+    ("model empty", _BAD_RECORD),
+    ("model invalid", _BAD_RECORD),
+    ("model bad hash", _BAD_RECORD),
+    ("model in number", _BAD_RECORD),
+    ("v1", "This v1 lap cannot replay. Choose a completed v2 lap."),
+    ("future", "This file reports a newer format. Check the saving version and the original files."),
+    ("wrong schema type", _BAD_RECORD),
+    ("failed", "This lap did not finish. Choose a completed lap."),
+    ("conflicting", _BAD_RECORD),
+    ("missing", _BAD_RECORD),
+    ("geometry", _BAD_RECORD),
+    ("disagreement", "Replay results differ. Check the model and settings before using this lap."),
+    ("runtime", "Replay could not finish. Retry or check the local installation."),
+])
+def test_receipt_recovery_advice(saved_laps, tmp_path, monkeypatch, moved, case, advice):
+    from lapsim.experiments import lap_replay
+
+    receipt_path, lap, saved = _recovery_files(saved_laps, tmp_path, monkeypatch, moved, case)
+    if case == "runtime":
+        def unrelated_error(record):
+            raise RuntimeError("unsupported model class in snapshot: 'ExternalAero'")
+
+        monkeypatch.setattr(lap_replay, "_replay_loaded_lap", unrelated_error)
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in (receipt_path, lap)]
+    if moved:
+        status = app._verify_receipt(receipt_path, moved_lap=lap)
+    else:
+        status = app._verify_local_receipt(receipt_path)
+    assert status == "Replay failed · " + advice
+    assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in (receipt_path, lap)] == before
+    if case in ("model", "model root", "model keyword", "v1", "failed", "future"):
+        # The public retained-lap JSON keeps the original stage and error shape.
+        report = desktop._retained_lap_report(lap, saved.run_id, saved.file_sha256)
+        expected = desktop._empty_lap_report(saved.run_id, saved.file_sha256)
+        expected.update(record_bytes=saved.byte_count, file_sha256=saved.file_sha256,
+                        failure="decode" if case == "future" else "replay", error_type="ValueError")
+        if case != "future":
+            expected["run_id"] = saved.run_id
+        assert report == expected
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["local", "moved"])
+@pytest.mark.parametrize("case", ["v1", "geometry"])
+@pytest.mark.parametrize("target", ["receipt", "lap"])
+@pytest.mark.parametrize("action", ["replace", "remove"])
+def test_receipt_rechecks_both_files_on_refusal(
+    saved_laps, tmp_path, monkeypatch, moved, case, target, action,
+):
+    from lapsim.experiments import lap_replay
+    from lapsim.experiments.run_record import RunRecord
+
+    sidecar, lap, _ = _recovery_files(saved_laps, tmp_path, monkeypatch, moved, case)
+    selected = sidecar if target == "receipt" else lap
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(selected.read_bytes())
+
+    owner, method = ((lap_replay, "_replay_loaded_lap") if case == "v1" else (RunRecord, "_from_bytes"))
+    original = getattr(owner, method)
+
+    def change_on_refusal(data):
+        try:
+            return original(data)
+        except ValueError:
+            if action == "replace":
+                replacement.replace(selected)
+            else:
+                selected.unlink()
+            raise
+
+    monkeypatch.setattr(owner, method, change_on_refusal)
+    if moved:
+        status = app._verify_receipt(sidecar, moved_lap=lap)
+    else:
+        status = app._verify_local_receipt(sidecar)
+    if target == "receipt":
+        retry = "Choose both files again." if moved else "Choose the original receipt again."
+        assert status == f"Replay failed · receipt missing or changed. {retry}"
+    else:
+        assert status == "Replay failed · original lap missing or changed. Check the receipt and saved lap."
+
+
+def test_receipt_distinguishes_solver_nonconvergence(comparison_files, tmp_path, monkeypatch):
+    from lapsim.experiments.run_record import RunRecord, _canonical_json, _sha256_json
+
+    payload = json.loads(comparison_files[0])
+    payload.pop("run_id")
+    payload["settings"]["solver"]["path_constraint_settings"]["maximum_passes"] = 1
+    record = RunRecord(_sha256_json(payload), _canonical_json(payload))
+    monkeypatch.setattr(app, "default_run_directory", lambda: tmp_path)
+    saved = record.save_with_receipt(tmp_path / f"{record.run_id}.json")
+    sidecar = tmp_path / "receipt.json"
+    desktop._publish_lap_report(sidecar, app._receipt_fields(saved))
+    assert app._verify_local_receipt(sidecar) == (
+        "Replay failed · The replay did not finish. Check the model and settings, then retry."
+    )
+
+
 def test_local_lap_failure_precedes_late_receipt_change(receipt, monkeypatch):
     path, fields = receipt
     path.write_text(json.dumps(fields), encoding="utf-8")

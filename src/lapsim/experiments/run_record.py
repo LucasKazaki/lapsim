@@ -17,7 +17,7 @@ from numbers import Real
 import os
 from pathlib import Path
 import platform
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 from uuid import uuid4
 
 from lapsim.courses.spatial_track import SpatialTrack
@@ -34,6 +34,14 @@ _MAX_RUN_RECORD_BYTES = 128 * 1024 * 1024
 _MAX_SCHEDULE_CELLS = 100_000
 _UNIFORM_GRIP_SOURCE = "assumed_uniform_surface_sensitivity"
 _CELLWISE_GRIP_SOURCE = "assumed_cellwise_surface_sensitivity"
+
+
+class _LapRefusal(ValueError):
+    """A specific replay refusal, independent of the exception's diagnostic text."""
+
+    def __init__(self, reason: Literal["new_format", "legacy", "model", "unfinished"], message: str):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _canonical_json(value: Any) -> str:
@@ -381,11 +389,12 @@ class RunRecord:
             parse_constant=_reject_json_constant,
             object_pairs_hook=_reject_duplicate_keys,
         )
-        if (
-            not isinstance(payload, dict)
-            or type(payload.get("schema_version")) is not int
-            or payload["schema_version"] not in _SUPPORTED_RUN_RECORD_SCHEMAS
-        ):
+        if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int:
+            raise ValueError("unsupported run-record schema")
+        if payload["schema_version"] not in _SUPPORTED_RUN_RECORD_SCHEMAS:
+            if payload["schema_version"] > RUN_RECORD_SCHEMA_VERSION:
+                # This is only a format declaration. No record ID has been validated.
+                raise _LapRefusal("new_format", "unsupported run-record schema")
             raise ValueError("unsupported run-record schema")
         run_id = payload.pop("run_id", None)
         if not isinstance(run_id, str) or run_id != _sha256_json(payload):
