@@ -2139,7 +2139,7 @@ def _descendants(widget):
 
 def _switch_profile(root, app, target, action, *, name=None, refusal=None, blocked=False, change=None,
                     lab=None, lab_action=None, unchanged=None, delete_request=None,
-                    setup_action=None, setup_disabled=False):
+                    setup_action=None, setup_disabled=False, recovery=False):
     """Answer the unsaved-edits prompt from the profile menu, Delete or WM close."""
     import tkinter as tk
 
@@ -2197,7 +2197,10 @@ def _switch_profile(root, app, target, action, *, name=None, refusal=None, block
                             return
                     if replies or blocked:
                         notice = app.profile_switch_notice.get()
-                        assert (refusal or "unavailable") in notice.casefold(), notice
+                        if recovery:
+                            assert blocked and notice == "Garage save: Copy unconfirmed. Choose Review saved cars."
+                        else:
+                            assert (refusal or "unavailable") in notice.casefold(), notice
                         labels = [w for w in _descendants(dialog)
                                   if isinstance(w, tk.Label) and w.cget("text") == notice]
                         assert len(labels) == 1
@@ -2254,6 +2257,14 @@ def _switch_profile(root, app, target, action, *, name=None, refusal=None, block
         return
     if target is None:
         assert app.profile_switch_dialog is None
+        if recovery and action == "save":
+            assert setup_disabled and setup_action == "discard" and lab is None
+            root.update()
+            assert not app._closed and app._root_close is None and app._run_input_signature() == inputs
+            assert app.status_text.get() == "Garage save: Copy unconfirmed. Choose Review saved cars."
+            assert app.status_label.cget("text") == app.status_text.get()
+            _fitted(app.status_label, "Unconfirmed exit copy")
+            return
         if "cancel" not in (action, setup_action, lab_action):
             assert app._closed and not app._owned_after_ids and not app._dynamics_labs
             return
@@ -2913,7 +2924,7 @@ def _current_stamp(path):
     return path.read_bytes(), path.stat().st_mtime_ns
 
 
-def _current_prompt(root, app, name, *, cancel=False, error=None, change=None):
+def _current_prompt(root, app, name, *, cancel=False, error=None, change=None, unconfirmed=False):
     """Answer the actual askstring while it owns the grab. An invalid car must not ask."""
     import tkinter as tk
 
@@ -2974,7 +2985,16 @@ def _current_prompt(root, app, name, *, cancel=False, error=None, change=None):
     assert not app._closed and not app.run_in_progress and app._lap_job is None
     status = app.status_text.get()
     assert app.status_label.cget("text") == status
-    if error is not None or cancel:
+    if unconfirmed:
+        assert error is None and not cancel
+        assert app._run_input_signature() == signature and app.saved_profiles == profiles
+        _fitted(app.status_label, "Unconfirmed Garage copy")
+        assert status == "Garage save: Copy unconfirmed. Choose Review saved cars.", status
+        if name is None:
+            assert status == previous and _current_stamp(path) == expected
+        else:
+            assert status != previous and _current_stamp(path) != expected
+    elif error is not None or cancel:
         assert app._run_input_signature() == signature and app.saved_profiles == profiles
         assert _current_stamp(path) == expected
         if cancel:
@@ -3487,7 +3507,9 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
     stamp = _current_stamp(path)
     inputs, baseline = app._run_input_signature(), app._car_baseline
     previous, profiles = app.status_text.get(), app.saved_profiles.copy()
-    action = "Cancel" if case == "cancel" else "Reload list"
+    recovering = case in ("recover", "recover_cancel")
+    accept = "Select saved copy" if recovering else "Reload list"
+    action = "Cancel" if case in ("cancel", "recover_cancel") else accept
     replies, errors = [], []
 
     def dialogs():
@@ -3512,17 +3534,19 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
                 if dialog.winfo_viewable() and dialog.grab_current() is dialog:
                     body, = (w for w in _descendants(dialog) if isinstance(w, tk.Text))
                     buttons = {w.cget("text"): w for w in _descendants(dialog) if isinstance(w, tk.Button)}
-                    assert {"Reload list", "Cancel"} <= buttons.keys()
+                    assert {accept, "Cancel"} <= buttons.keys()
                     if (body.winfo_viewable() and min(body.winfo_width(), body.winfo_height()) > 1
                             and all(w.winfo_viewable() and w.winfo_width() >= w.winfo_reqwidth()
                                     and w.winfo_height() >= w.winfo_reqheight() for w in buttons.values())):
                         _fitted(body, "Garage changes", natural=False)
                         assert body.cget("state") == "disabled"
-                        for label in ("Reload list", "Cancel"):
+                        for label in (accept, "Cancel"):
                             _fitted(buttons[label], label)
                             assert buttons[label].cget("state") == "normal"
                         text = body.get("1.0", "end-1c")
                         assert heading and all(f"{heading}: {n!r}" in text for n in names), text
+                        if recovering:
+                            assert text.startswith(f"Recover saved copy: {names[0]!r}"), text
                         if case in ("changed", "removed"):
                             slot = "B" if case == "changed" else "A"
                             assert f"Choose comparison car {slot} again" in text and "unsaved Prius draft" in text
@@ -3559,11 +3583,11 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
     assert _current_stamp(path) == stamp
     status = app.status_text.get()
     assert app.status_label.cget("text") == status and button.cget("state") == "normal"
-    if case not in ("changed", "removed"):
+    if case not in ("changed", "removed", "recover"):
         assert app._run_input_signature() == inputs and app._car_baseline == baseline
-    if case in ("damaged", "cancel", "stale"):
+    if case in ("damaged", "cancel", "stale", "recover_cancel"):
         assert app.saved_profiles == profiles
-        if case == "cancel":
+        if case in ("cancel", "recover_cancel"):
             assert status == previous
         else:
             assert status.startswith("Garage reload:") and status != previous, status
@@ -3571,10 +3595,182 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
                 assert "changed" in status.casefold(), status
     else:
         assert status.startswith("Garage reloaded"), status
+        if recovering:
+            assert status == "Garage reloaded. Saved copy selected.", status
         assert app.saved_profiles == {p.profile_id: p for p in app.profile_store.list_profiles()}
     if case != "cancel":
         _fitted(app.status_label, "Garage reload feedback")
     return status, replies[0] if replies else None
+
+
+def _review_setup(root, app, *, saving):
+    """A built-in source remains available when the external writer removes the saved car."""
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
+
+    folder = app.profile_store.path.parent / "centerline_setups"
+    assert folder.resolve() == folder == _review_home() / "local/LapSim/centerline_setups"
+    before, store = _edit_snapshot(folder), _current_stamp(app.profile_store.path)
+    if saving:
+        assert not before and app.profile_var.get() == app.profile_id_to_display["prius_2026_le"]
+        _show_setting(app, {}, "course", app.course_menu)
+        _select(app.course_menu, next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID))
+        for key, raw in (("torque_request_percent", "80"), ("road_grip_percent", "100")):
+            _show_setting(app, {}, key, app.entry_by_key[key])
+            _edit(app.entry_by_key[key], raw)
+        _edit(app.entry_by_key["solver_step_m"], "1")
+        root.update()
+    name = "Before readback"
+    _setup_dialog(root, app, "save" if saving else "cancel",
+                  dependency=(name, (app.profile_id_to_display["prius_2026_le"], "392 cells", "max 1 m")))
+    after = _edit_snapshot(folder)
+    assert (saving or after == before) and _current_stamp(app.profile_store.path) == store
+    (path, (raw, _)), = after.items()
+    assert path.name == sha256(raw).hexdigest() + ".json"
+    doc = json.loads(raw)
+    assert doc["format"] == "lapsim.centerline.v1" and doc["name"] == name
+    assert doc["setup"]["profile_id"] == "prius_2026_le" and doc["setup"]["cells"] == 392
+    return after
+
+
+def _recover_saved_copy(root, app, other, protected, records, runs, setups, *, closing=None):
+    """Lose exactly the first target read after a real, successful Garage publication."""
+    from unittest.mock import patch
+
+    from lapsim.ui.garage import CAR_INPUT_KEYS, ProfileStore
+
+    path = other.path
+    assert path == app.profile_store.path == _review_home() / "local/LapSim/car_profiles.json"
+    before = _current_stamp(path)
+    assert before is not None
+    original = other.list_profiles()
+    if closing is None:
+        name, source = "Recovered draft", "prius_2026_le"
+    else:
+        name, source = "Exit checkpoint", closing.profile_id
+        assert original[-1] == closing and app.profile_var.get() == app.profile_id_to_display[source]
+        mass = app.entry_by_key["mass_kg"]
+        _show_setting(app, {}, "mass", mass)
+        _edit(mass, "1601.250")
+        root.update()
+        assert mass.get() == "1601.250" and app._car_text() != app._car_baseline
+    values = {k: app.entry_by_key[k].get() for k in CAR_INPUT_KEYS}
+    assert [app.inputs[k].get() for k in ("solver_step_m", "torque_request_percent")] == ["1e-", "8e-"]
+    signature, baseline = app._run_input_signature(), app._car_baseline
+    lock = path.with_name(path.name + ".lock")
+    lock_owner = lock.lstat()
+    assert lock.is_file() and not lock.is_symlink() and lock_owner.st_nlink == 1
+    read, replace = Path.read_bytes, Path.replace
+    publications, faults = [], []
+
+    def publish(stage, target):
+        if target != path:
+            return replace(stage, target)
+        assert stage.parent == path.parent and stage.match(".car_profiles_*.tmp")
+        owner, raw = stage.lstat(), read(stage)
+        result = replace(stage, target)
+        assert not stage.exists() and os.path.samestat(owner, path.lstat())
+        publications.append(raw)
+        return result
+
+    def readback(file):
+        if file == path and publications and not faults:
+            assert sys._getframe(1).f_code is ProfileStore._write.__code__
+            faults.append("post-replace")
+            raise OSError("Hosted check: interrupted first Garage readback")
+        return read(file)
+
+    def unchanged():
+        assert _edit_snapshot(runs) == records
+        assert _edit_snapshot(path.parent / "centerline_setups") == setups
+        assert os.path.samestat(lock_owner, lock.lstat())
+        assert not app.run_in_progress and app._lap_job is None and app.result_queue.empty()
+
+    def pending():
+        if closing is None:
+            protected(_garage_values())
+        assert app._car_baseline == baseline
+        review = app._pending_profile_copy
+        assert app._run_input_signature() == signature and review is not None
+        assert review.store is app.profile_store and review.path == path and review.candidate == copy
+        assert review.source_id == source and review.fields == app._car_text()
+        assert review.previous == app.saved_profiles == {p.profile_id: p for p in original}
+        assert _current_stamp(path) == committed
+        unchanged()
+
+    busy = None
+    with patch.object(Path, "replace", publish), patch.object(Path, "read_bytes", readback):
+        if closing is None:
+            with other._writer_guard():
+                busy = _current_prompt(root, app, name, error="Garage is busy")
+            assert not publications and not faults and app._pending_profile_copy is None
+            assert _current_stamp(path) == before and other.list_profiles() == original
+            protected(_garage_values())
+            unchanged()
+            warning = _current_prompt(root, app, name, unconfirmed=True)
+        else:
+            def preflight():
+                assert not publications and not faults and app._pending_profile_copy is None
+                assert _current_stamp(path) == before and other.list_profiles() == original
+                unchanged()
+
+            _switch_profile(root, app, None, "save", name=name, setup_action="discard",
+                            setup_disabled=True, recovery=True, unchanged=preflight)
+            warning = app.status_text.get()
+        committed = _current_stamp(path)
+        assert committed is not None and publications == [committed[0]] and faults == ["post-replace"]
+        saved = other.list_profiles()
+        copy = saved[-1]
+        assert saved[:-1] == original and copy.name == name and copy.profile_id not in app.saved_profiles
+        assert copy.inputs == {k: float(v) for k, v in values.items()}
+        pending()
+        if closing is None:
+            assert _current_prompt(root, app, None, unconfirmed=True) == warning
+        else:
+            _switch_profile(root, app, None, "cancel", blocked=True, recovery=True, unchanged=pending)
+            pending()
+            _switch_profile(root, app, None, "discard", blocked=True, recovery=True, unchanged=pending,
+                            setup_action="cancel", setup_disabled=True)
+        pending()
+        notice, cancel = _review_reload(root, app, "recover_cancel", "Added", [name])
+        assert notice == (warning if closing is None else "Close cancelled. Your edits are still open.")
+        pending()
+        status, select = _review_reload(root, app, "recover", "Added", [name])
+        assert app._pending_profile_copy is None and app.profile_var.get() == app.profile_id_to_display[copy.profile_id]
+        assert app._car_text() == app._car_baseline == tuple(values.values())
+        assert app._run_input_signature()[2:] == signature[2:] and app._run_input_signature()[0] == signature[0]
+        assert _current_stamp(path) == committed and other.list_profiles() == saved
+        assert publications == [committed[0]] and faults == ["post-replace"]
+        unchanged()
+    assert Path.read_bytes is read and Path.replace is replace
+    proof = {
+        "warning": warning, "decisions": [cancel, select], "status": status,
+        "before_sha256": sha256(before[0]).hexdigest(), "published_sha256": sha256(committed[0]).hexdigest(),
+        "profile_id": copy.profile_id, "raw": {k: app.entry_by_key[k].get() for k in CAR_INPUT_KEYS},
+        "replacements": len(publications),
+        "injected_readbacks": len(faults), "retry_blocked": True, "cancel_preserved": True,
+        "lock_retained": True, "no_stage": True, "selected_clean": True,
+    }
+    if closing is None:
+        assert busy is not None
+        return {**proof, "busy": busy}
+
+    # Only remove our new, separately named copy after the real review.
+    # The original three IDs and exact file bytes must survive the round trip.
+    from dataclasses import asdict
+
+    assert len(original) == 3 and len(setups) == 1 and copy.profile_id != source
+    assert all(json.loads(raw)["setup"]["profile_id"] != copy.profile_id for raw, _ in setups.values())
+    assert other.list_profiles() == (*original, copy) and _current_stamp(path) == committed
+    _delete_choice(root, app, copy, None, "delete")
+    assert other.list_profiles() == original and path.read_bytes() == before[0]
+    assert app.saved_profiles == {p.profile_id: p for p in original}
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, source, None)
+    assert app._run_input_signature()[2:5] == signature[2:5]
+    assert [app.inputs[k].get() for k in ("solver_step_m", "torque_request_percent")] == ["1e-", "8e-"]
+    unchanged()
+    return {**proof, "source_id": source, "temporary": asdict(copy), "setup_veto": True,
+            "cleanup": "Delete saved", "restored_sha256": sha256(path.read_bytes()).hexdigest()}
 
 
 def _review_live(root, app):
@@ -3590,6 +3786,7 @@ def _review_live(root, app):
     source, = other.list_profiles()
     stock = VehicleSetup()
     assert source.setup() == replace(stock, mass_kg=stock.mass_kg + 75)
+    setups = _review_setup(root, app, saving=True)
     _show_setting(app, {}, "profile", app.profile_menu)
     _switch_profile(root, app, source.profile_id, None)
     factory = app.profile_id_to_display["prius_2026_le"]
@@ -3672,7 +3869,7 @@ def _review_live(root, app):
     _show_setting(app, {}, "radius", entries["tire_radius_m"])
     _edit(entries["tire_radius_m"], _garage_values()["tire_radius_m"])
     root.update()
-    _current_prompt(root, app, "Recovered draft")
+    recovery = _recover_saved_copy(root, app, other, protected, records, runs, setups)
     first, second, third, recovered = other.list_profiles()
     assert (first, second, third) == (changed, external, later)
     assert recovered.inputs == {k: float(v) for k, v in _garage_values().items()}
@@ -3697,6 +3894,11 @@ def _review_live(root, app):
     _switch_profile(root, app, recovered.profile_id, "discard")
     assert app._car_text() == app._car_baseline and _edit_snapshot(runs) == records
     assert other.list_profiles() == (external, later, recovered)
+    recovery["close"] = _recover_saved_copy(root, app, other, protected, records, runs, setups, closing=recovered)
+    assert app._car_text() == app._car_baseline and other.list_profiles() == (external, later, recovered)
+    assert _edit_snapshot(path.parent / "centerline_setups") == setups
+    (setup, (_, stamp)), = setups.items()
+    print("RECOVERY_LIVE=" + json.dumps({**recovery, "setup_id": setup.stem, "setup_stamp": stamp}))
     print("REVIEW_LIVE=" + json.dumps({
         "source": asdict(source), "changed": asdict(changed), "external": asdict(external),
         "later": asdict(later), "recovered": asdict(recovered), "lap": lap, "raw": raw,
@@ -4594,6 +4796,8 @@ def _garage(root, mode):
             _show_setting(app, {}, "profile", app.profile_menu)
             _switch_profile(root, app, profile.profile_id, None)
             assert {k: float(app.entry_by_key[k].get()) for k in CAR_INPUT_KEYS} == profile.inputs
+        assert app._pending_profile_copy is None
+        _review_setup(root, app, saving=False)
         print("REVIEW_OPEN=" + json.dumps([asdict(p) for p in restored]))
     elif mode.startswith("--garage-current-"):
         _current_saves(root, app, mode)
@@ -6579,7 +6783,9 @@ def _current_receipt(directory, run, script, payload, verify_lap):
 def _review_receipt(directory, run, script, payload, verify_lap):
     """Reload from a clean launch, then replay the lap without its former Garage source."""
     assert directory.name.startswith("lapsim-review-") and not list(directory.iterdir())
-    data = payload(run(script, "--garage-review-live"), "REVIEW_LIVE=")
+    output = run(script, "--garage-review-live")
+    data = payload(output, "REVIEW_LIVE=")
+    recovery = payload(output, "RECOVERY_LIVE=")
     path = directory / "local/LapSim/car_profiles.json"
     store = _current_stamp(path)
     assert store is not None and store[1] == data.pop("stamp")
@@ -6592,12 +6798,26 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     assert runs.resolve(strict=True) == runs and Path(lap["path"]) == runs / (lap["run_id"] + ".json")
     before = _edit_snapshot(runs)
     assert set(before) == {Path(lap["path"])}
+    folder = path.parent / "centerline_setups"
+    setups = _edit_snapshot(folder)
+    (setup, (raw, stamp)), = setups.items()
+    assert setup.name == sha256(raw).hexdigest() + ".json"
+    assert setup.stem == recovery["setup_id"] and stamp == recovery.pop("setup_stamp")
+    document = json.loads(raw)
+    assert data["recovered"]["profile_id"] == recovery["profile_id"]
     assert payload(run(script, "--garage-review-reopen"), "REVIEW_OPEN=") == profiles
+    assert _edit_snapshot(folder) == setups
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
     report, _ = verify_lap(lap, directory / "review-replay.json")
     lap["replayed"], lap["metrics"] = report["replay"]["replayed_sample_count"], len(report["replay"]["metrics"])
     del lap["path"]
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
+    assert _edit_snapshot(folder) == setups
+    print("GARAGE_RECOVERY=" + json.dumps({
+        **recovery, "setup_unchanged": True, "setup_previewed": True, "setup_name": document["name"],
+        "setup_cells": document["setup"]["cells"], "setup_profile": document["setup"]["profile_id"],
+        "run_id": lap["run_id"], "file_sha256": lap["file_sha256"], "fresh_reopen": True,
+    }, separators=(",", ":")))
     print("GARAGE_RELOAD=" + json.dumps({
         **data, "reloaded_fields": 7, "unchanged": True, "reopened": True,
     }, separators=(",", ":")))

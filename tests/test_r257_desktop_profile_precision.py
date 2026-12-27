@@ -716,6 +716,258 @@ def _file_snapshot(path):
     return path.read_bytes(), path.stat().st_mtime_ns
 
 
+def _interrupted_copy(d, monkeypatch, phase, action=None):
+    """Inject one I/O fault around the real, single-editor Garage replacement."""
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    store = d.profile_store
+    replace_file, read, load, guard = Path.replace, Path.read_bytes, store.list_profiles, store._writer_guard
+    events = []
+
+    def replace_once(path, target):
+        if target == store.path:
+            if phase == "before":
+                events.append(phase)
+                raise OSError("interrupted before commit")
+            result = replace_file(path, target)
+            events.append("replaced")
+            return result
+        return replace_file(path, target)
+
+    def interrupt(point):
+        if point == phase and events == ["replaced"]:
+            events.append(point)
+            raise OSError("lost save acknowledgment")
+
+    def read_bytes(path):
+        if path == store.path:
+            interrupt("readback")
+        return read(path)
+
+    @contextmanager
+    def guarded():
+        with guard():
+            yield
+        interrupt("unlock")
+
+    def reload():
+        interrupt("reload")
+        return load()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", replace_once)
+        fault.setattr(Path, "read_bytes", read_bytes)
+        fault.setattr(store, "_writer_guard", guarded)
+        fault.setattr(store, "list_profiles", reload)
+        (action or d._save_profile)()
+    assert events == ([phase] if phase == "before" else ["replaced", phase])
+    assert not list(store.path.parent.glob(".car_profiles_*.tmp"))
+
+
+@pytest.mark.parametrize("phase", ["readback", "unlock", "reload"])
+def test_save_current_recovers_only_the_verified_copy(reload_car, monkeypatch, phase):
+    from lapsim.ui import centerline_setup
+
+    d = reload_car
+    d.inputs["mass_kg"].set("1550.2500")
+    original = centerline_setup.capture(d)
+    accepted = centerline_setup.publish(d, _setup_folder(d), "Original setup", original)
+    kept = _file_snapshot(accepted)
+    d.inputs["solver_step_m"].set("1e-")
+    before = _garage_snapshot(d)
+    inputs = {key: var.get() for key, var in d.inputs.items()}
+    baseline = d._setup_baseline
+    prior = d.profile_store.list_profiles()
+    _interrupted_copy(d, monkeypatch, phase)
+    assert before == _garage_snapshot(d)
+    disk = _file_snapshot(d.profile_store.path)
+    *others, saved = d.profile_store.list_profiles()
+    assert tuple(others) == prior and saved.name == "Revised" and saved.inputs == fields(d)
+    notice = d.status_text.get()
+    assert notice == "Garage save: Copy unconfirmed. Choose Review saved cars."
+    d._save_profile()
+    _spy(ui.simpledialog.askstring).assert_called_once()
+    d._confirm_profile_reload.return_value = False
+    d._reload_profiles()
+    assert d.status_text.get() == notice and _garage_snapshot(d) == before
+    d._confirm_profile_reload.return_value = True
+    d._reload_profiles()
+    summary, = d._confirm_profile_reload.call_args.args
+    assert summary.startswith("Recover saved copy: 'Revised'")
+    assert d.status_text.get() == "Garage reloaded. Saved copy selected."
+    assert d.profile_var.get() == d.profile_id_to_display[saved.profile_id]
+    assert d._car_baseline == d._car_text() and d._setup_baseline == baseline
+    assert {key: var.get() for key, var in d.inputs.items()} == inputs
+    assert (d.compare_a_var.get(), d.compare_b_var.get()) == before[0][1:3]
+    assert _file_snapshot(d.profile_store.path) == disk and _file_snapshot(accepted) == kept
+    assert centerline_setup.read(d, accepted) == ("Original setup", original)
+    d._confirm_profile_switch = Mock()
+    with monkeypatch.context() as dialog:
+        prompt = Mock(return_value=None)
+        dialog.setattr(centerline_setup, "ask_exit", prompt)
+        d._request_close()
+    d._confirm_profile_switch.assert_not_called()
+    prompt.assert_called_once()
+    assert prompt.call_args.args[1] is None and "Cell size" in prompt.call_args.args[2]
+    assert not d._closed and _file_snapshot(d.profile_store.path) == disk
+
+
+def test_switch_unconfirmed_copy_never_replays_the_switch(reload_car, monkeypatch):
+    d = reload_car
+    d.inputs["solver_step_m"].set("1e-")
+    prior, raw = _garage_snapshot(d), d._car_text()
+    d._confirm_profile_switch = lambda *args: d._finish_profile_switch(*args, "Changed")
+    _interrupted_copy(d, monkeypatch, "readback", lambda: d._request_profile_switch(PRIUS))
+    assert _garage_snapshot(d) == prior
+    assert d.status_text.get() == ui.UNCONFIRMED_NOTICE
+    path = d.profile_store.path
+    disk = _file_snapshot(path)
+    saved = d.profile_store.list_profiles()[-1]
+    assert saved.name == "Changed" and saved.inputs == fields(d)
+    assert d._pending_profile_copy.candidate == saved
+    d._confirm_profile_switch = lambda *args: d._finish_profile_switch(*args, "Retry")
+    d._request_profile_switch(PRIUS)
+    assert _garage_snapshot(d) == prior and _file_snapshot(path) == disk
+    d._reload_profiles()
+    assert d.profile_var.get() == d.profile_id_to_display[saved.profile_id]
+    assert d._car_text() == d._car_baseline == raw and d._pending_profile_copy is None
+    assert d.inputs["solver_step_m"].get() == "1e-" and _file_snapshot(path) == disk
+    d._request_profile_switch(PRIUS)
+    assert d.profile_var.get() == d.profile_id_to_display[PRIUS] and _file_snapshot(path) == disk
+
+
+def test_switch_unconfirmed_copy_allows_explicit_discard_even_if_damaged(reload_car, monkeypatch):
+    d = reload_car
+    d._confirm_profile_switch = lambda *args: d._finish_profile_switch(*args, "Changed")
+    _interrupted_copy(d, monkeypatch, "unlock", lambda: d._request_profile_switch(PRIUS))
+    assert d._pending_profile_copy is not None
+    d.profile_store.path.write_bytes(b"{")
+    d._confirm_profile_switch = Mock(return_value=None)
+    before = _garage_snapshot(d)
+    d._request_profile_switch(PRIUS)
+    assert _garage_snapshot(d) == before
+    d._confirm_profile_switch = lambda *args: d._finish_profile_switch(*args)
+    d._request_profile_switch(PRIUS)
+    assert d.profile_var.get() == d.profile_id_to_display[PRIUS]
+    assert d.profile_store.path.read_bytes() == b"{"
+
+
+@pytest.mark.parametrize("changed", ["original", "recovered"])
+def test_close_rechecks_both_profiles_before_reusing_acknowledged_setup(reload_car, monkeypatch, changed):
+    from tkinter import TclError
+    from lapsim.ui import centerline_setup
+
+    monkeypatch.setattr(ui.tk, "TclError", TclError, raising=False)
+    d = reload_car
+    source = d.profile_display_to_id[d.profile_var.get()]
+    d.inputs["solver_step_m"].set("0.25")
+    d._confirm_profile_switch = Mock(return_value=("save", "Recovery"))
+    prompt = Mock(return_value=("save", "Before interruption"))
+    monkeypatch.setattr(centerline_setup, "ask_exit", prompt)
+    _interrupted_copy(d, monkeypatch, "readback", d._request_close)
+    path, = _setup_folder(d).iterdir()
+    before = _file_snapshot(path)
+    d._reload_profiles()
+    selected = d.profile_display_to_id[d.profile_var.get()]
+    assert selected != source and centerline_setup.read(d, path)[1]["profile_id"] == source
+    store = d.profile_store.path
+    document = json.loads(store.read_bytes())
+    replaced = source if changed == "original" else selected
+    row, = (p for p in document["profiles"] if p["profile_id"] == replaced)
+    row["inputs"]["mass_kg"] += 1
+    store.write_text(json.dumps(document), encoding="utf-8")
+    written = _file_snapshot(store)
+    prompt.return_value = None
+    d._request_close()
+    d.root.destroy.assert_not_called()
+    assert prompt.call_count == 2 and _file_snapshot(path) == before
+    assert _file_snapshot(store) == written and not d._closed
+
+
+def test_save_current_before_replace_allows_ordinary_retry(reload_car, monkeypatch):
+    d = reload_car
+    before = _garage_snapshot(d), _file_snapshot(d.profile_store.path)
+    _interrupted_copy(d, monkeypatch, "before")
+    assert before == (_garage_snapshot(d), _file_snapshot(d.profile_store.path))
+    assert "before commit" in d.status_text.get()
+    d._save_profile()
+    assert d.status_text.get() == ui.SAVE_NOTICE
+    assert len(d.profile_store.list_profiles()) == 3 and d._car_baseline == d._car_text()
+
+
+@pytest.mark.parametrize("change", ["id", "name", "value", "sibling", "draft", "missing", "damaged"])
+def test_save_current_does_not_adopt_an_unverified_match(reload_car, monkeypatch, change):
+    d = reload_car
+    path = d.profile_store.path
+    old = path.read_bytes()
+    _interrupted_copy(d, monkeypatch, "readback")
+    data = json.loads(path.read_bytes())
+    rows = data["profiles"]
+    if change == "draft":
+        # Even a numerically equivalent reformat is a new draft.
+        d.inputs["mass_kg"].set(d.inputs["mass_kg"].get() + "0")
+    elif change == "missing":
+        path.write_bytes(old)
+    elif change == "damaged":
+        path.write_bytes(b"{")
+    else:
+        if change == "id":
+            rows[-1]["profile_id"] = "user:other"
+        elif change == "name":
+            rows[-1]["name"] = "Substitution"
+        else:
+            rows[1 if change == "sibling" else -1]["inputs"]["mass_kg"] = 1550.125
+        path.write_text(json.dumps(data), encoding="utf-8")
+    draft, disk = _selection(d), _file_snapshot(path)
+    d._reload_profiles()
+    assert _selection(d) == draft and _file_snapshot(path) == disk
+    assert d._car_baseline != d._car_text()
+    if change in ("missing", "damaged"):
+        d._confirm_profile_reload.assert_not_called()
+        if change == "damaged":
+            assert d.status_text.get().startswith("Garage reload:")
+            path.write_bytes(old)  # The user restored their pre-save backup.
+            d._reload_profiles()
+        assert "missing" in d.status_text.get().lower()
+        d._save_profile()
+        assert d.status_text.get() == ui.SAVE_NOTICE
+    else:
+        summary, = d._confirm_profile_reload.call_args.args
+        assert "Recover saved copy" not in summary
+        assert "unconfirmed" in summary.lower()
+        assert d.status_text.get().startswith("Garage reloaded")
+
+
+@pytest.mark.parametrize("change", ["disk", "draft", "source", "store", "run"])
+def test_save_current_rechecks_recovery_after_consent(reload_car, monkeypatch, change):
+    d = reload_car
+    _interrupted_copy(d, monkeypatch, "reload")
+    path = d.profile_store.path
+    observed = []
+
+    def approve(summary):
+        assert summary.startswith("Recover saved copy:")
+        if change == "disk":
+            ProfileStore(path).save("Later", DEFAULT)
+        elif change == "draft":
+            d.inputs["mass_kg"].set("1e-")
+        elif change == "source":
+            d.profile_var.set(d.profile_id_to_display[PRIUS])
+        elif change == "store":
+            d.profile_store = ProfileStore(path)
+        else:
+            d.inputs["road_grip_percent"].set("8e-")
+        observed.append((_setup_view(d), _file_snapshot(path)))
+        return True
+
+    d._confirm_profile_reload.side_effect = approve
+    d._reload_profiles()
+    assert observed == [(_setup_view(d), _file_snapshot(path))]
+    assert d.status_text.get().startswith("Garage reload:") and "changed" in d.status_text.get()
+    assert not d._switching_profile
+
+
 def test_reload_unchanged_or_added_car_preserves_edits_and_receipt(reload_car):
     d = reload_car
     d.inputs["mass_kg"].set("1e-")

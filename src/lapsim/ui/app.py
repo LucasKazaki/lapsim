@@ -48,7 +48,7 @@ from .course_catalog import (
 )
 from .driver_view import DriverCellDecision, DriverFrame, DriverPlayback
 from .pose_driver_playback import PoseDriverLivePlayback, PoseDriverPlayback
-from .garage import CAR_INPUT_KEYS, ProfileStore, SavedCarProfile, save_profile_copy
+from .garage import CAR_INPUT_KEYS, ProfileStore, SavedCarProfile, UnconfirmedCopy, save_profile_copy
 from .presets import VehicleSetup, make_prius_benchmark
 from .simulation import (
     SpeedPeriodicPhaseSnapshot,
@@ -83,6 +83,9 @@ PROFILE_COPY_NOTICE = "Copy saved · run again with the selected car"
 DELETE_COPY_NOTICE = "Saved the edited copy and deleted the original."
 DELETE_NOTICE = "Deleted the selected saved profile."
 SAVE_NOTICE = "Saved a new car profile."
+UNCONFIRMED_NOTICE = "Garage save: Copy unconfirmed. Choose Review saved cars."
+RECOVERED_NOTICE = "Garage reloaded. Saved copy selected."
+RECOVERY_HEADING = "Recover saved copy:"
 CHOOSE_CAR = "Choose car again"
 RELOAD_NOTICE = "Garage reloaded. Inputs kept. Check selections and run again."
 AI_SELECTION_MARGIN_S = 0.05
@@ -415,6 +418,16 @@ def _editable_car_text(setup: VehicleSetup) -> dict[str, str]:
     return {key: repr(getattr(setup, key)) for key in CAR_INPUT_KEYS}
 
 
+@dataclass(frozen=True)
+class _PendingProfileCopy:
+    store: ProfileStore
+    path: Path
+    previous: dict[str, SavedCarProfile]
+    source_id: str
+    fields: tuple[str, ...]
+    candidate: SavedCarProfile
+
+
 def _profile_review_text(
     old: dict[str, SavedCarProfile], new: dict[str, SavedCarProfile], impacts: tuple[bool, ...],
 ) -> str:
@@ -594,9 +607,11 @@ class LapSimDesktop:
     _lab_close_retry: tuple[Any, ...] = ()
     _setup_baseline: tuple[str, ...] | None = None
     _reviewed_setup: centerline_setup.ExitReview | None = None
+    _interrupted_setup: centerline_setup.ExitReview | None = None
     _checking_drafts = False
     _held_lap: tuple[_LapJob, tuple[str, Any, BaseException | None]] | None = None
     _profile_store_blocked = False
+    _pending_profile_copy: _PendingProfileCopy | None = None
     _switching_profile = False
     profile_switch_dialog: tk.Toplevel | None = None
     delete_dialog: tk.Toplevel | None = None
@@ -873,6 +888,24 @@ class LapSimDesktop:
             if self._saved_exit_copy[1] not in self.profile_store.list_profiles():
                 raise ValueError("Saved copy changed. Close again to review your Garage edits.")
 
+    def _checked_interrupted_setup(self) -> centerline_setup.ExitReview | None:
+        """Reuse a completed setup save only for this exact, still readable form."""
+        saved = self._interrupted_setup
+        if saved is None or saved.choice is None:
+            return None
+        try:
+            saved.verify(self)
+            if any(self.inputs[k].get() != v for k, v in saved.choice[2]["inputs"].items()):
+                return None
+            # After recovery the selected copy can differ from the setup source.
+            # The original source was checked by verify. Check the copy as well.
+            current = self.saved_profiles.get(self.profile_display_to_id[self.profile_var.get()])
+            if current is not None and current not in self.profile_store.list_profiles():
+                return None
+        except (OSError, ValueError, KeyError, ArithmeticError, TypeError):
+            return None
+        return saved
+
     def _review_exit_edits(self, labs: tuple[Any, ...]) -> bool:
         """Collect decisions first. A veto in any window must leave every draft alone."""
         car = self._garage_snapshot()
@@ -885,7 +918,18 @@ class LapSimDesktop:
                 if choice is None or self._garage_snapshot() != car:
                     return False
                 if choice[0] == "save":
+                    if self._pending_profile_copy is not None:
+                        return False
                     copy_name = choice[1]
+        if self._reviewed_setup is None and self._interrupted_setup is not None:
+            self._reviewed_setup = self._checked_interrupted_setup()
+            if self._reviewed_setup is not None and car is not None:
+                selected = self.saved_profiles.get(self.profile_display_to_id[car[0]])
+                if selected is not None and self._pending_profile_copy is None:
+                    # Retain the existing final source checks across later lab dialogs.
+                    self._saved_exit_copy = car, selected
+            else:
+                self._interrupted_setup = None
         if self._reviewed_setup is not None and self._reviewed_setup.choice is not None:
             self._reviewed_setup.verify(self)
             setup = self._reviewed_setup
@@ -924,9 +968,13 @@ class LapSimDesktop:
         if self._garage_snapshot() != car:
             return False
         if car is not None and copy_name is not None:
-            verified = save_profile_copy(
-                self.profile_store, self.saved_profiles, copy_name, self._read_vehicle_setup()
-            )
+            try:
+                verified = self._save_garage_copy(copy_name, self._read_vehicle_setup())
+            except UnconfirmedCopy:
+                # Only a verified setup file can survive the interrupted close.
+                # Never carry over Discard or the request to close the window.
+                self._interrupted_setup = setup if setup.choice is not None else None
+                raise
             saved, = (p for p in verified if p.profile_id not in self.saved_profiles)
             self._set_profile_menus(verified)
             self._saved_exit_copy = car, saved
@@ -952,6 +1000,9 @@ class LapSimDesktop:
         try:
             approved = self._review_exit_edits(labs)
             return approved
+        except UnconfirmedCopy:
+            notice = UNCONFIRMED_NOTICE
+            return False
         except (tk.TclError, OSError, ValueError, KeyError, ArithmeticError, TypeError) as error:
             notice = f"LapSim stayed open. {error}"
             return False
@@ -1695,6 +1746,7 @@ class LapSimDesktop:
                     raise ValueError("The car or course changed. Review the setup again.")
                 path = centerline_setup.publish(self, folder, name, snapshot)
                 self._setup_baseline = centerline_setup.run_text(self)
+                self._interrupted_setup = None
                 self.status_text.set(f"Setup saved · {name.strip()} · {path.stem[:12]}")
             else:
                 choice = centerline_setup.ask_restore(self, folder)
@@ -1758,23 +1810,56 @@ class LapSimDesktop:
                 return tuple((var.get(), self.profile_display_to_id.get(var.get())) for var in selectors)
 
             selected = selection()
-            profiles = self.profile_store.list_profiles()
+            store, path = self.profile_store, self.profile_store.path
+            profiles = store.list_profiles()
             incoming = {p.profile_id: p for p in profiles}
+            pending = self._pending_profile_copy
             if not blocked and previous == incoming:
-                self.status_text.set("Saved cars are up to date.")
+                if pending is None:
+                    self.status_text.set("Saved cars are up to date.")
+                else:
+                    self._pending_profile_copy = None
+                    self.status_text.set("Copy missing. Inputs kept. Use Save current to retry.")
                 return
 
             # A saved name may now belong to a completely different profile.
             affected = {key for key, car in previous.items() if incoming.get(key) != car}
             impacts = tuple(key in affected for _, key in selected)
             summary = _profile_review_text(previous, incoming, impacts)
+            recover = None
+            signature = None
+            if pending is not None:
+                copy = pending.candidate
+                if (
+                    not blocked and store is pending.store and path == pending.path
+                    and previous == pending.previous and selected[0][1] == pending.source_id
+                    and fields == pending.fields and copy.profile_id not in previous
+                    and incoming == {**previous, copy.profile_id: copy}
+                ):
+                    recover = copy
+                    signature = self._run_input_signature()
+                    summary = (
+                        f"{RECOVERY_HEADING} {copy.name!r}\n"
+                        "The saved ID and all seven inputs match your last save. "
+                        "Select it to keep these entries without writing another copy. "
+                        "Changing cars clears the plots. Saved laps stay on disk.\n\n" + summary
+                    )
+                else:
+                    summary = (
+                        "The unconfirmed copy or your inputs changed. Reloading the list "
+                        "will keep your edits without marking them saved.\n\n" + summary
+                    )
             if not self._confirm_profile_reload(summary):
                 return
+            acknowledged = self._checked_interrupted_setup() if recover is not None else None
             if (
                 self._closed or self.run_in_progress or self._root_close is not None
                 or self._profile_store_blocked != blocked or previous != self.saved_profiles
                 or selection() != selected or self._car_text() != fields
-                or self.profile_store.list_profiles() != profiles
+                or self.profile_store is not store or store.path != path
+                or self._pending_profile_copy is not pending
+                or (signature is not None and self._run_input_signature() != signature)
+                or store.list_profiles() != profiles
             ):
                 raise ValueError("Cars or edits changed during review. Review saved cars again.")
 
@@ -1783,7 +1868,23 @@ class LapSimDesktop:
                 if changed:
                     var.set(CHOOSE_CAR)
             self._set_profile_menus(profiles)
+            self._interrupted_setup = None
+            self._pending_profile_copy = None
             self._saved_exit_copy = self._reviewed_car = None
+            if recover is not None:
+                label, help_text, _ = self._profile_fields(recover.profile_id)
+                # Keep exact text, including whitespace and trailing zeros.
+                self._apply_profile(
+                    recover.profile_id, label, help_text, dict(zip(CAR_INPUT_KEYS, fields, strict=True))
+                )
+                if acknowledged is not None:
+                    # Only the reviewed selection changes. Keep the original file,
+                    # source identity, name and exact inputs for the next close.
+                    self._interrupted_setup = replace(
+                        acknowledged, form=centerline_setup.ExitReview.start(self).form,
+                    )
+                self.status_text.set(RECOVERED_NOTICE)
+                return
             if impacts[0]:
                 # An empty baseline cannot equal seven strings. Even untouched old
                 # values need a save/discard decision once their source has gone.
@@ -1822,7 +1923,8 @@ class LapSimDesktop:
             actions.pack(side="bottom", fill="x")
             cancel = tk.Button(actions, text="Cancel", command=dialog.destroy)
             cancel.pack(side="right")
-            tk.Button(actions, text="Reload list", command=accept).pack(side="right", padx=8)
+            action = "Select saved copy" if summary.startswith(RECOVERY_HEADING) else "Reload list"
+            tk.Button(actions, text=action, command=accept).pack(side="right", padx=8)
             panel = tk.Frame(dialog, padx=12, pady=10)
             panel.pack(fill="both", expand=True)
             view = tk.Text(panel, width=58, height=14, wrap="word", font=FONT, padx=6, pady=6)
@@ -1887,9 +1989,11 @@ class LapSimDesktop:
         if name is not None:
             if self._profile_store_blocked:
                 raise ValueError("Saved profiles unavailable. Repair the file and choose Review saved cars.")
-            verified = save_profile_copy(
-                self.profile_store, self.saved_profiles, name, self._read_vehicle_setup()
-            )
+            try:
+                verified = self._save_garage_copy(name, self._read_vehicle_setup())
+            except UnconfirmedCopy:
+                self.status_text.set(UNCONFIRMED_NOTICE)
+                return
             self._set_profile_menus(verified)
             check_source()
         self._apply_profile(target, *prepared)
@@ -1972,10 +2076,11 @@ class LapSimDesktop:
             button = tk.Button(actions, text=label, width=12, command=lambda a=action: choose(a))
             self.profile_switch_buttons[action] = button
             button.pack(side="left", padx=3)
-        if self._profile_store_blocked:
+        if self._profile_store_blocked or (not deleting and self._pending_profile_copy is not None):
             entry.configure(state="disabled")
             self.profile_switch_buttons["save"].configure(state="disabled")
-            notice.set("Saved profiles unavailable. To keep these edits, choose Cancel.")
+            notice.set("Saved profiles unavailable. To keep these edits, choose Cancel."
+                       if self._profile_store_blocked else UNCONFIRMED_NOTICE)
         dialog.protocol("WM_DELETE_WINDOW", lambda: choose("cancel"))
         dialog.bind("<Escape>", lambda _event: choose("cancel"))
         dialog.deiconify()
@@ -2028,15 +2133,35 @@ class LapSimDesktop:
             self.inputs[key].set(value)
             self.car_entries[key].configure(state="normal" if editable else "disabled")
         self._saved_exit_copy = self._reviewed_car = None
+        self._interrupted_setup = None
         self._car_baseline = self._car_text() if editable else None
         self.status_text.set("Ready")
+
+    def _save_garage_copy(self, name: str, setup: VehicleSetup) -> tuple[SavedCarProfile, ...]:
+        """All three Save copy routes share one operation-bound recovery."""
+        if self._pending_profile_copy is not None:
+            raise ValueError(UNCONFIRMED_NOTICE)
+        store, path = self.profile_store, self.profile_store.path
+        expected = deepcopy(self.saved_profiles)
+        profile_id = self.profile_display_to_id[self.profile_var.get()]
+        raw = self._car_text()
+        try:
+            return save_profile_copy(store, expected, name, setup)
+        except UnconfirmedCopy as error:
+            self._pending_profile_copy = _PendingProfileCopy(
+                store, path, expected, profile_id, raw, error.candidate,
+            )
+            raise
 
     def _save_profile(self) -> None:
         if self._profile_store_blocked or self.run_in_progress or self._launch_or_close_blocked():
             return
+        if self._pending_profile_copy is not None:
+            self.status_text.set(UNCONFIRMED_NOTICE)
+            return
         current = self.profile_var.get()
         profile_id = self.profile_display_to_id.get(current)
-        if profile_id != "prius_2026_le" and profile_id not in self.saved_profiles:
+        if profile_id is None or (profile_id != "prius_2026_le" and profile_id not in self.saved_profiles):
             messagebox.showinfo(
                 "Save car profile",
                 "This source-backed profile is read-only. Prius benchmark edits can be saved "
@@ -2046,6 +2171,7 @@ class LapSimDesktop:
             return
         raw = self._car_text()
         expected = deepcopy(self.saved_profiles)
+        store, path = self.profile_store, self.profile_store.path
         self._switching_profile = True
         try:
             # The seven vehicle inputs are independent of the unfinished lap settings.
@@ -2058,9 +2184,14 @@ class LapSimDesktop:
                 or self._profile_store_blocked or self.profile_var.get() != current
                 or self.profile_display_to_id.get(current) != profile_id
                 or self.saved_profiles != expected or self._car_text() != raw
+                or self.profile_store is not store or store.path != path
             ):
                 raise ValueError("Garage selection or edits changed. Review the car and save again.")
-            verified = save_profile_copy(self.profile_store, expected, name, setup)
+            try:
+                verified = self._save_garage_copy(name, setup)
+            except UnconfirmedCopy:
+                self.status_text.set(UNCONFIRMED_NOTICE)
+                return
             saved, = (p for p in verified if p.profile_id not in expected)
             self._set_profile_menus(verified)
             self._select_profile(saved.profile_id)
@@ -3059,6 +3190,7 @@ class LapSimDesktop:
         # A switch may have just confirmed a verified Garage save.
         if self.status_text.get() not in (
             PROFILE_COPY_NOTICE, DELETE_COPY_NOTICE, DELETE_NOTICE, SAVE_NOTICE, RELOAD_NOTICE, SETUP_NOTICE,
+            RECOVERED_NOTICE, UNCONFIRMED_NOTICE,
         ):
             self.status_text.set("Inputs changed · run again")
         self._draw_plots(preserve_course_view=True)

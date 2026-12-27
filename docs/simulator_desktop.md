@@ -116,6 +116,24 @@ wait for the other save to finish. The empty `.lock` file beside the saved
 profiles is normal. Leave it in place. Older versions and external file
 editors do not use this lock.
 
+If **Save current** or **Save copy** reports **Copy unconfirmed**, keep
+the window open and choose **Review saved cars…** before trying another
+name. **Select saved copy** appears only when the saved ID, name, seven
+values, other cars and your draft still match the attempted save. It selects the
+copy without writing again and keeps unfinished Centerline entries.
+**Cancel** lets you review again. If the list or draft changed, **Reload
+list** keeps the edits unsaved. Check the stored cars before making another
+copy. If the copy is missing, review the list and retry **Save current**.
+This recovery is available only in the window that attempted the save.
+
+An interrupted copy stops the requested car switch or close. After recovery,
+switch or close again if you still want to. Until you review the copy,
+**Save copy** is disabled on switch and close. **Cancel** keeps your edits
+and **Discard** gives them up. Discard does not remove an already written
+file. A verified setup saved before the interruption retains its original
+source car. LapSim checks it again on close and asks again if it has
+changed. Existing Four-wheel drafts stay saved.
+
 If another window changed the Garage, choose **Review saved cars…**.
 Inspect the names added or removed and the old and new values for changed
 cars. **Cancel** keeps the current list. **Reload list** checks for further

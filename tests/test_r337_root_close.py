@@ -11,7 +11,7 @@ from lapsim.ui import app as ui
 from lapsim.ui import centerline_setup
 from lapsim.ui import dynamics_lab as full
 from lapsim.ui import lab_draft
-from test_r257_desktop_profile_precision import Var
+from test_r257_desktop_profile_precision import Var, _file_snapshot, _interrupted_copy
 from test_r293_lap_worker_start import _desktop
 from test_r318_lap_close import _launch
 
@@ -1104,6 +1104,76 @@ def _setup_edits(c, monkeypatch, tmp_path):
     prompt = Mock(return_value=("save", "Short cells"))
     monkeypatch.setattr(centerline_setup, "ask_exit", prompt, raising=False)
     return d, prompt
+
+
+@pytest.mark.parametrize("case", ["verified", "moved", "edited", "discarded", "damaged"])
+def test_close_unconfirmed_copy_needs_review_and_fresh_close(monkeypatch, tmp_path, case):
+    c = _idle(monkeypatch)
+    d, setup_prompt = _setup_edits(c, monkeypatch, tmp_path)
+    d.vehicle_label_var, d.input_help_var = Var(), Var()
+    d.car_entries = {key: Mock() for key in ui.CAR_INPUT_KEYS}
+    d.status_text = Var()
+    d.inputs["mass_kg"].set("1550.2500")
+    d.inputs["solver_step_m"].set("0.25")
+    raw, snapshot = d._car_text(), centerline_setup.capture(d)
+    lab = _labs(monkeypatch, d).open(busy=False)
+    fields = _with_edits(lab, "save")
+    if case == "discarded":
+        setup_prompt.return_value = ("discard", "")
+    _interrupted_copy(d, monkeypatch, "readback", d._request_close)
+    _still_open(c, lab)
+    assert d.status_text.get() == ui.UNCONFIRMED_NOTICE
+    assert d._car_text() == raw != d._car_baseline
+    copy, = d.profile_store.list_profiles()
+    assert copy == d._pending_profile_copy.candidate
+    path = d.profile_store.path
+    disk = _file_snapshot(path)
+    draft, = lab_draft.list_drafts()
+    before = _file_snapshot(draft)
+    assert lab_draft.load_draft(draft, fields) == (fields, None)
+    setup_files = list((tmp_path / "centerline_setups").glob("*.json"))
+    saved, receipt = tmp_path / "absent", None
+    if case == "discarded":
+        assert not setup_files
+    else:
+        saved, = setup_files
+        assert centerline_setup.read(d, saved) == ("Short cells", snapshot)
+        receipt = _file_snapshot(saved)
+        if case == "moved":
+            saved = saved.rename(tmp_path / "parked.json")
+
+    d._confirm_profile_switch.return_value = ("save", "Second")
+    d._request_close()  # Even a scripted retry cannot save again or resume shutdown.
+    _still_open(c, lab)
+    assert setup_prompt.call_count == 1 and _file_snapshot(path) == disk
+    d._confirm_profile_switch.return_value = None
+    d._request_close()
+    _still_open(c, lab)
+    d._confirm_profile_switch.return_value = ("discard", "")
+    if case == "damaged":
+        path.write_bytes(b"{")
+        d._request_close()
+        assert d._closed and lab._closed and path.read_bytes() == b"{"
+        return
+    d._confirm_profile_reload = Mock(return_value=True)
+    d._reload_profiles()
+    assert d.profile_var.get() == d.profile_id_to_display[copy.profile_id]
+    assert d._car_baseline == d._car_text() == raw and not d._closed
+    if case == "edited":
+        d.inputs["solver_step_m"].set("1e-")
+    d._confirm_profile_switch.reset_mock()
+    setup_prompt.return_value = None
+    d._request_close()
+    d._confirm_profile_switch.assert_not_called()
+    if case == "verified":
+        assert d._closed and lab._closed and setup_prompt.call_count == 1
+    else:
+        _still_open(c, lab)
+        assert setup_prompt.call_count == 2
+    assert _file_snapshot(path) == disk and _file_snapshot(draft) == before
+    assert lab_draft.list_drafts() == [draft] and lab._ask_draft.call_count == 1
+    if case != "discarded":
+        assert _file_snapshot(saved) == receipt
 
 
 def test_root_setup_save_after_lab_veto_preserves_original(monkeypatch, tmp_path):
