@@ -10,6 +10,7 @@ import pytest
 
 from lapsim import desktop
 from lapsim.ui import app
+from test_lap_replay import saved_laps as saved_laps
 
 
 @pytest.fixture
@@ -63,6 +64,78 @@ def test_changed_run_refuses_before_solver(receipt, monkeypatch, fault):
     monkeypatch.setattr(lap_replay, "_replay_loaded_lap", replay)
     assert app._verify_local_receipt(path).startswith("Replay failed")
     replay.assert_not_called()
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["local", "moved"])
+@pytest.mark.parametrize("change", ["unchanged", "replace", "delete", "oversize"])
+def test_receipt_custody_through_replay(saved_laps, tmp_path, monkeypatch, moved, change):
+    from lapsim.experiments import lap_replay
+    from lapsim.experiments.run_record import RunRecord
+
+    monkeypatch.setattr(app, "default_run_directory", lambda: tmp_path)
+    record = RunRecord.load(saved_laps["repository_baseline"])
+    saved = record.save_with_receipt(tmp_path / f"{record.run_id}.json")
+    receipt_path = tmp_path / "receipt.json"
+    desktop._publish_lap_report(receipt_path, app._receipt_fields(saved))
+    original = receipt_path.read_bytes()
+    lap = saved.path.rename(tmp_path / "renamed.json") if moved else saved.path
+    before = lap.read_bytes(), lap.stat().st_mtime_ns
+    replay = lap_replay._replay_loaded_lap
+    completed = []
+
+    def during(loaded):
+        result = replay(loaded)
+        assert result.model_agreement and result.replay_completed
+        completed.append(result.run_id)
+        if change == "replace":
+            # Identical bytes must not hide a new directory entry.
+            other = tmp_path / "other.json"
+            other.write_bytes(original)
+            other.replace(receipt_path)
+        elif change == "delete":
+            receipt_path.unlink()
+        elif change == "oversize":
+            receipt_path.write_bytes(b"x" * (256 * 1024 + 1))
+        return result
+
+    monkeypatch.setattr(lap_replay, "_replay_loaded_lap", during)
+    if moved:
+        status = app._verify_receipt(receipt_path, moved_lap=lap)
+    else:
+        status = app._verify_local_receipt(receipt_path)
+    assert completed == [saved.run_id]
+    assert (lap.read_bytes(), lap.stat().st_mtime_ns) == before
+    if change == "unchanged":
+        assert status.startswith("Replay passed · 32 samples · 17 metrics · ")
+        assert status.endswith(saved.run_id[:12])
+    else:
+        retry = "Choose both files again." if moved else "Choose the original receipt again."
+        assert status == f"Replay failed · receipt missing or changed. {retry}"
+    if change == "delete":
+        assert not receipt_path.exists()
+    elif change == "oversize":
+        assert receipt_path.stat().st_size == 256 * 1024 + 1
+    else:
+        assert receipt_path.read_bytes() == original
+
+
+def test_local_lap_failure_precedes_late_receipt_change(receipt, monkeypatch):
+    path, fields = receipt
+    path.write_text(json.dumps(fields), encoding="utf-8")
+    Path(fields["path"]).unlink()
+    original = desktop._retained_lap_report
+
+    def failed_read(*args, **kwargs):
+        report = original(*args, **kwargs)
+        assert report["failure"] == "read"
+        path.unlink()
+        return report
+
+    monkeypatch.setattr(desktop, "_retained_lap_report", failed_read)
+    assert app._verify_local_receipt(path) == (
+        "Replay failed · original lap missing or changed. Check the receipt and saved lap."
+    )
+    assert not path.exists()
 
 
 def _window():
