@@ -3603,6 +3603,82 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
     return status, replies[0] if replies else None
 
 
+def _setup_grid_observations():
+    """Fingerprint both built-in synthetic grids without starting another lap."""
+    from itertools import pairwise
+
+    from lapsim.courses.course_bundle import course_geometry_sha256
+    from lapsim.ui import centerline_setup as setup
+    from lapsim.ui.course_catalog import (
+        COURSE_OPTIONS,
+        SYNTHETIC_DEMO_COURSE_ID,
+        SYNTHETIC_FSAE_COURSE_ID,
+        course_source_metadata,
+        load_course,
+        solver_track_for_course,
+    )
+
+    # One representative inside each distinct subdivision interval up to the
+    # 5,000-cell cap. Near-identical lengths have different binary breakpoints.
+    demo = (
+        1.0, 0.49802047260183796, 0.4960409453036582, 0.4960409453036511,
+        0.3730204726518273, 0.25, 0.24901023632591543, 0.2480204726518291,
+        0.24802047265182556, 0.20734356965924758, 0.16666666666666902, 0.16600682421727694,
+        0.16534698176788606, 0.1653469817678837, 0.14517349088394302, 0.12500000000000175,
+        0.12450511816295771, 0.12401023632591456, 0.12401023632591278, 0.11200511816295736,
+        0.10000000000000141, 0.09960409453036617, 0.09920818906073164, 0.09920818906073021,
+        0.0912707611970326, 0.08333333333333451, 0.08300341210863847, 0.08267349088394303,
+        0.08267349088394185, 0.07705103115625736, 0.07142857142857244, 0.0711457818074044,
+        0.07086299218623689, 0.07086299218623587, 0.06668149609311856, 0.06250000000000087,
+        0.06225255908147886, 0.06200511816295728, 0.06200511816295639, 0.058780336859256536,
+        0.05555555555555634, 0.05533560807242565, 0.05511566058929535, 0.05511566058929457,
+        0.05255783029464779, 0.050000000000000704, 0.049802047265183086, 0.04960409453036582,
+        0.04960409453036511, 0.04752931999245575, 0.045454545454546094, 0.04527458842289372,
+        0.04509463139124166, 0.045094631391241015, 0.04338064902895427, 0.041666666666667254,
+        0.041501706054319236,
+    )
+    practice = (
+        20.766869257417, 0.49543692601170347, 0.49087385212340345, 0.3704369260616999,
+        0.24999999999998576, 0.24771846303083753, 0.24543692606170173, 0.2060517963641833,
+    )
+    for marker, course_id, steps, expected in (
+        ("SETUP_GRID_DEMO", SYNTHETIC_DEMO_COURSE_ID, demo, 57),
+        ("SETUP_GRID_PRACTICE", SYNTHETIC_FSAE_COURSE_ID, practice, 8),
+    ):
+        spec = next(c for c in COURSE_OPTIONS if c.course_id == course_id)
+        track = load_course(course_id)
+        source = course_source_metadata(spec, track)
+        grids = []
+        patterns = set()
+        for step in steps:
+            grid = solver_track_for_course(course_id, track, step)
+            # Recover the actual split vector from retained source stations,
+            # independently of the solver's ceil and threshold decisions.
+            index = {station: i for i, station in enumerate(grid.distance_m)}
+            stops = [index[station] for station in track.distance_m]
+            splits = tuple(b - a for a, b in pairwise(stops))
+            assert min(splits) > 0 and sum(splits) == grid.cell_count <= 5000
+            patterns.add(splits)
+            invariant = _draft_hash({
+                "closed": grid.closed, "distance_m": grid.distance_m,
+                "curvature_per_m": grid.curvature_per_m, "splits": splits,
+            })
+            # Compare 0.1-micrometre bins across hosts for diagnostics only.
+            # Keep the exact full-precision geometry digest separate.
+            xy_bins = _draft_hash({
+                "x_m": [round(x * 10_000_000) for x in grid.x_m],
+                "y_m": [round(y * 10_000_000) for y in grid.y_m],
+            })
+            grids.append([step, grid.cell_count, course_geometry_sha256(grid), invariant, xy_bins])
+        counts = [row[1] for row in grids]
+        assert counts == sorted(set(counts)) and len(counts) == len(patterns) == expected
+        print(marker + "=" + json.dumps({
+            "course_id": course_id, "revision": source["revision"],
+            "course_sha256": setup._digest(source), "source_geometry_sha256": source["source_geometry_sha256"],
+            "grids": grids,
+        }, separators=(",", ":")))
+
+
 def _review_setup(root, app, *, saving):
     """A built-in source remains available when the external writer removes the saved car."""
     from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
@@ -6780,6 +6856,19 @@ def _current_receipt(directory, run, script, payload, verify_lap):
     }, separators=(",", ":")))
 
 
+def _setup_observations(output, payload, raw):
+    # Only the two known disposable #240 Before readback files can be logged.
+    digest = sha256(raw).hexdigest()
+    if digest not in (
+        "25312db1f65954a2410785d77d025ae839b5f0d99663ecabc97454508e5f06d6",
+        "8f186b4f3005dfc2fd26bc5c531f2dcd620595e6fa6f0b156d9f0c0654eb7a8e",
+    ):
+        raise AssertionError("Unrecognized synthetic setup " + digest)
+    for prefix in ("SETUP_GRID_DEMO=", "SETUP_GRID_PRACTICE="):
+        print(prefix + json.dumps(payload(output, prefix), separators=(",", ":")))
+    print("SETUP_V1=" + json.dumps({"setup_id": digest, "utf8": raw.decode("utf-8")}, separators=(",", ":")))
+
+
 def _review_receipt(directory, run, script, payload, verify_lap):
     """Reload from a clean launch, then replay the lap without its former Garage source."""
     assert directory.name.startswith("lapsim-review-") and not list(directory.iterdir())
@@ -6813,6 +6902,7 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     del lap["path"]
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
     assert _edit_snapshot(folder) == setups
+    _setup_observations(output, payload, raw)
     print("GARAGE_RECOVERY=" + json.dumps({
         **recovery, "setup_unchanged": True, "setup_previewed": True, "setup_name": document["name"],
         "setup_cells": document["setup"]["cells"], "setup_profile": document["setup"]["profile_id"],
@@ -7322,6 +7412,8 @@ if __name__ == "__main__":
         _review_home()
         import tkinter as tk
         _garage(tk.Tk(), sys.argv[1])
+        if sys.argv[1] == "--garage-review-live":
+            _setup_grid_observations()
     elif sys.argv[1:] == ["--garage-review"]:
         with TemporaryDirectory(prefix="lapsim-review-", dir=Path.cwd()) as temp:
             _run(Path(temp), garage_review=True)
