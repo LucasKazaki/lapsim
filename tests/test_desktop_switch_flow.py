@@ -3827,6 +3827,180 @@ def _peer_stop(root, app):
     return cell
 
 
+def _transfer_comparison(saved, local):
+    """Compare two original GUI saves; this is separate from the 17 replay metrics."""
+    from math import isfinite
+
+    source, target = saved["telemetry"], local["telemetry"]
+    a, b = source["channels"], target["channels"]
+    assert a.keys() == b.keys() and len(a) == 198
+    assert source["sample_count"] == target["sample_count"] == 392
+    differences = {}
+
+    def compare(name, unit, x, y):
+        assert len(x) == len(y) == 392
+        assert all(isfinite(v) for v in (*x, *y))
+        if x != y:
+            errors = [abs(i - j) for i, j in zip(x, y, strict=True)]
+            differences[name] = {"unit": unit, "samples": sum(e != 0 for e in errors), "max_abs": max(errors)}
+
+    for name, trace in a.items():
+        assert {k: v for k, v in trace.items() if k != "values"} == {
+            k: v for k, v in b[name].items() if k != "values"
+        }
+        compare(name, trace["unit"], trace["values"], b[name]["values"])
+    for name, unit in (("sample_time_s", "s"), ("sample_distance_m", "m")):
+        compare(name, unit, source[name], target[name])
+    return {"channels": len(a), "axes": 2, "samples": 392, "differences": differences}
+
+
+def _receive_public_pair(root, app, folder, receipt, local, local_replay):
+    """Drive the installed dialog with two local files. Never open the embedded sender path."""
+    from lapsim.desktop import _publish_lap_report, _retained_bytes
+    from lapsim.experiments import replay_lap_record
+    from lapsim.ui.app import _original_lap_name, _receipt_fields, _verify_local_receipt
+
+    assert sys.flags.isolated and __debug__ and folder.resolve(strict=True) == folder
+    origin, lap, sidecar = folder / "sender.json", folder / "lap.json", folder / "receipt.json"
+    marker = json.loads(_retained_bytes(origin, 4096)[0])
+    raw, stamp = _retained_bytes(lap, 3 * 1024 * 1024)
+    pin, sidecar_stamp = _retained_bytes(sidecar, 4096)
+    assert len(raw) == marker["byte_count"] and sha256(raw).hexdigest() == marker["file_sha256"]
+    assert len(pin) == marker["receipt_bytes"] and sha256(pin).hexdigest() == marker["receipt_sha256"]
+    saved, fields = json.loads(raw), json.loads(pin)
+    assert set(fields) == {"path", "run_id", "file_sha256", "byte_count"}
+    assert _original_lap_name(fields["path"], marker["run_id"])
+    assert all(fields[key] == marker[key] for key in ("run_id", "file_sha256", "byte_count"))
+    assert saved["run_id"] == marker["run_id"] != receipt.run_id == local["run_id"]
+    assert marker["telemetry_sha256"] == _draft_hash(saved["telemetry"])
+    assert saved["settings"]["track"]["geometry_sha256"] == marker["geometry_sha256"]
+    assert saved["configuration"]["effective_vehicle_config_sha256"] == marker["effective_vehicle_config_sha256"]
+    assert marker["platform"] == saved["runtime"]["platform"]["system"]
+    system = os.environ["RUNNER_OS"]
+    assert {system, marker["platform"]} == {"Windows", "Linux"}
+    assert local["runtime"]["platform"]["system"] == system
+    commit = local["configuration"]["base_profile_manifest"]["code_commit"]
+    assert commit == os.environ["GITHUB_SHA"] != marker["commit"]
+    assert saved["configuration"]["base_profile_manifest"]["code_commit"] == marker["commit"]
+    warnings = ["Current source commit differs from the saved run."]
+    for key in ("python", "platform", "dependencies"):
+        if saved["runtime"][key] != local["runtime"][key]:
+            warnings.append(f"Current {key} differs from the saved run.")
+    assert "Current platform differs from the saved run." in warnings
+
+    app.tab_buttons["Analysis"].invoke()
+    root.update()
+    result, playback = app._last_result, app.driver_playback
+    inputs = app._run_input_signature()
+
+    def plot():
+        assert app.canvas_widget.winfo_viewable() and app._displayed_save_receipt is receipt
+        assert any(len(line.get_xdata()) == 392 for line in app.speed_ax.lines)
+        return [line.get_xydata().tobytes() for ax in (app.course_ax, app.speed_ax) for line in ax.lines]
+
+    shown = plot()
+    records = _edit_snapshot(receipt.path.parent)
+    home = _review_home()
+    try:
+        _verify_local_receipt(sidecar)
+    except ValueError as error:
+        assert str(error) == "Not a receipt for this run directory"
+    else:
+        raise AssertionError("The local-only route accepted a foreign receipt")
+    own = home / "local receipt.json"
+    _publish_lap_report(own, _receipt_fields(receipt))
+    local_pin = _retained_bytes(own, 4096)
+    local_status = _verify_local_receipt(own)
+    assert local_status == f"Replay passed · 392 samples · 17 metrics · source and runtime match · {receipt.run_id[:12]}"
+    # A distinct, syntactically valid negative. Only rewrite the ID in this
+    # disposable copy's metadata; the embedded directory is never opened.
+    stale = home / "stale receipt.json"
+    other_id = receipt.run_id
+    prefix = fields["path"].removesuffix(marker["run_id"] + ".json")
+    _publish_lap_report(stale, {**fields, "run_id": other_id, "path": prefix + other_id + ".json"})
+    stale_pin = _retained_bytes(stale, 4096)
+    changed = home / "same-size change.json"
+    assert raw.endswith(b"\n")
+    with changed.open("xb") as stream:
+        assert stream.write(raw[:-1] + b" ") == len(raw)
+    negative = _current_stamp(changed)
+    assert len(raw) != receipt.byte_count
+    buttons = app.verify_moved_lap_button, app.verify_lap_button, app.run_button, app.saved_runs_button
+    outcomes, failures, calls, workers = {}, {}, {}, []
+    passed_report = None
+    refusal = "Replay failed · original lap missing or changed. Check the receipt and saved lap."
+    passed = "Replay passed · 392 samples · 17 metrics · source or runtime differs or could not be verified · "
+    expected = {"other": "byte_count", "tamper": "file_sha256", "stale": "run_id"}
+    for case, path in (("cancel", lap), ("other", receipt.path), ("tamper", changed), ("stale", lap), ("valid", lap)):
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert all(b.cget("state") == "normal" for b in buttons)
+        _fitted(app.verify_moved_lap_button, "Verify moved lap…")
+        before = app.status_text.get()
+        observed, reports = [], []
+        selected = stale if case == "stale" else sidecar
+        with _observe_receipt_replay(app, selected, None, observed, reports):
+            _choose_moved_lap(root, app, case, selected, path)
+            if case != "cancel":
+                job = app._lap_job
+                assert job is not None and app.run_in_progress and job.kind == "verify_receipt"
+                assert all(b.cget("state") == "disabled" for b in buttons)
+                workers.append(job.worker)
+                until = time.monotonic() + 20
+                while app.run_in_progress and time.monotonic() < until:
+                    root.update()
+                    time.sleep(0.01)
+                assert job.worker.ident is not None and not job.worker.is_alive()
+                status = outcomes[case] = app.status_text.get()
+                assert job.terminal == ("verify_receipt", status, None) and app.status_label.cget("text") == status
+                report, = reports
+                if case == "valid":
+                    passed_report = report
+                    assert status == passed + marker["run_id"][:12]
+                    assert observed == [job.worker] * 392
+                    assert report["status"] == "passed" and report["record_unchanged"] is True
+                    assert report["run_id"] == marker["run_id"] and report["file_sha256"] == marker["file_sha256"]
+                    assert report["record_bytes"] == len(raw) and report["source_runtime_match"] is False
+                else:
+                    assert not observed and status == refusal and report["status"] == "failed"
+                    assert report["failure"] == expected[case] and report["replay"] is None
+                    failures[case] = report["failure"]
+            else:
+                assert app.status_text.get() == before and not observed and not reports
+        calls[case] = len(observed)
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert all(b.cget("state") == "normal" for b in buttons)
+        assert app._last_result is result and app.driver_playback is playback
+        assert app._displayed_run_records == (("Lap result", receipt.run_id),)
+        assert app._run_input_signature() == inputs and plot() == shown
+        assert _edit_snapshot(receipt.path.parent) == records and _current_stamp(changed) == negative
+        assert _retained_bytes(lap, len(raw)) == (raw, stamp)
+        assert _retained_bytes(sidecar, len(pin)) == (pin, sidecar_stamp)
+    assert len(set(workers)) == 4 and failures == expected
+    independent = replay_lap_record(lap).to_dict()
+    assert passed_report is not None and independent == passed_report["replay"]
+    assert independent["provenance_warnings"] == tuple(warnings)
+    assert independent["model_agreement"] and independent["replay_completed"] and not independent["mismatch_reasons"]
+    assert independent["recorded_sample_count"] == independent["replayed_sample_count"] == 392
+    metrics = independent["metrics"]
+    assert len(metrics) == len({m["name"] for m in metrics}) == 17
+    assert all(m["passed"] and 0 <= m["maximum_absolute_error"] <= m["tolerance"] for m in metrics)
+    assert [(m["name"], m["tolerance"]) for m in metrics] == [
+        (m["name"], m["tolerance"]) for m in local_replay["metrics"]
+    ]
+    assert _retained_bytes(lap, len(raw)) == (raw, stamp)
+    assert _retained_bytes(sidecar, len(pin)) == (pin, sidecar_stamp)
+    assert _retained_bytes(stale, 4096) == stale_pin and _retained_bytes(own, 4096) == local_pin
+    return {
+        "local_mode": {"foreign_refused": True, "local_status": local_status},
+        "sender": marker, "receiver": system, "commit": commit, "local_run_id": receipt.run_id,
+        "local_file_sha256": receipt.file_sha256, "statuses": outcomes, "failures": failures, "calls": calls,
+        "workers_exited": len(workers), "cancel_preserved": True, "record_unchanged": True,
+        "receipt_unchanged": True, "plots_preserved": True, "inputs_preserved": True,
+        "source_runtime_match": False, "provenance_warnings": warnings, "metrics": metrics,
+        "public_replay_identical": True, "original_traces": _transfer_comparison(saved, local),
+    }
+
+
 def _peer_setup(root, app):
     """A fresh desktop compares its own control with the other host's unedited setup."""
     from lapsim.desktop import _retained_lap_report
@@ -3983,6 +4157,14 @@ def _peer_setup(root, app):
     metrics = replay["metrics"]
     assert len({m["name"] for m in metrics}) == len(metrics) == 17
     assert all(m["passed"] and 0 <= m["maximum_absolute_error"] <= m["tolerance"] for m in metrics)
+    transfer = home.parent / "public synthetic transfer"
+    if transfer.exists():
+        assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        assert os.environ.get("GITHUB_JOB") == "installed" and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        assert home.parent.name.startswith("lapsim package λ ")
+        proof = _receive_public_pair(root, app, transfer, receipt, record, replay)
+        print("PAIR_OBSERVED=" + json.dumps(proof, separators=(",", ":")))
+        controls()
     assert _edit_snapshot(runs) == saved and _edit_snapshot(folder) == staged
     assert _current_stamp(store) == garage and peer.read_bytes() == _PEER_SETUPS[other]
     return {
@@ -7529,6 +7711,11 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
     assert _edit_snapshot(folder) == setups
     _setup_observations(output, payload, raw)
+    if (directory.parent / "public synthetic transfer").exists():
+        proof = payload(output_open, "PAIR_OBSERVED=")
+        assert proof["local_run_id"] == peer["lap"]["run_id"]
+        assert proof["local_file_sha256"] == peer["lap"]["file_sha256"]
+        print("MOVED_PEER=" + json.dumps(dict(proof, clean_exit=True, prior_unchanged=True), separators=(",", ":")))
     print("SETUP_PEER=" + json.dumps(peer, separators=(",", ":")))
     print("GARAGE_RECOVERY=" + json.dumps({
         **recovery, "setup_unchanged": True, "setup_previewed": True, "setup_name": document["name"],

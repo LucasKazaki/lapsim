@@ -1091,6 +1091,71 @@ def _windows_desktops(
     return reports
 
 
+# Temporary hosted-PR diagnostic. These public synthetic ASCII packets stay
+# under quality/, outside the wheel, source distribution and recipient ZIP.
+_TRANSFER_SHA256 = {
+    "Windows": "07acb3cede1e41b69aa974e330cc74805807f5f110665719505e3eb82dd358a9",
+    "Linux": "9beb6e6a9ea890399b8d115e63671fb5c71863ae3addf703eb4f0fee8ac4ee55",
+}
+
+
+def _stage_public_pair(outside: Path) -> dict[Path, tuple]:
+    """Extract the opposite system's original bytes, never a path from the receipt."""
+    import base64
+    import zlib
+
+    if not (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        and os.environ.get("GITHUB_JOB") == "installed"
+        and os.environ.get("GITHUB_REPOSITORY", "").casefold() == "lucaskazaki/lapsim"
+    ):
+        return {}
+    receiver = os.environ["RUNNER_OS"]
+    if receiver != ("Windows" if os.name == "nt" else "Linux"):
+        raise ValueError("Unexpected installed platform")
+    writer = "Linux" if receiver == "Windows" else "Windows"
+    packet = ROOT / "quality" / f"public-synthetic-{writer.lower()}.txt"
+    if not packet.is_file() or packet.is_symlink() or packet.stat().st_size > 640_000:
+        raise ValueError("Invalid public synthetic fixture")
+    # Only the ASCII envelope uses checkout line endings. Both JSON byte
+    # streams, including the Windows lap's CRLFs, are preserved verbatim.
+    lines = packet.read_bytes().splitlines()
+    if sha256(b"\n".join(lines) + b"\n").hexdigest() != _TRANSFER_SHA256[writer]:
+        raise ValueError("Unrecognized public synthetic fixture")
+    header, encoded, *blocks = lines
+    marker = _decode_evidence(header)
+    size = marker["byte_count"]
+    if (
+        marker["commit"] != "069c47bc2013cd11da456fab48c9d8eb69917b49"
+        or marker["platform"] != writer or marker["local_verified"] is not True
+        or not 0 < size <= 3 * 1024 * 1024 or not 0 < marker["receipt_bytes"] <= 4096
+    ):
+        raise ValueError("Unexpected public sender")
+    sidecar = base64.b64decode(encoded, validate=True)
+    stream = zlib.decompressobj()
+    body = stream.decompress(base64.b64decode(b"".join(blocks), validate=True), size + 1)
+    if (
+        not stream.eof or stream.unused_data or stream.unconsumed_tail
+        or len(body) != size or sha256(body).hexdigest() != marker["file_sha256"]
+        or len(sidecar) != marker["receipt_bytes"] or sha256(sidecar).hexdigest() != marker["receipt_sha256"]
+    ):
+        raise ValueError("Transfer differs from original sender bytes")
+    folder = outside / "public synthetic transfer"
+    folder.mkdir()
+    stamps = {}
+    for name, content in (("lap.json", body), ("receipt.json", sidecar), ("sender.json", header)):
+        path = folder / name
+        with path.open("xb") as handle:
+            if handle.write(content) != len(content):
+                raise OSError("Short public transfer write")
+        stamps[path] = _report_stamp(path)
+        if path.read_bytes() != content:
+            raise ValueError("Public transfer readback differs")
+    return stamps
+
+
 def verify(output: Path, *, desktop: bool) -> dict:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -1335,6 +1400,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 output / "desktop-garage-current.log",
                 timeout=80,
             )
+            transfer_stamps = _stage_public_pair(outside)
             run(
                 [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
                  "--garage-review"],
@@ -1342,6 +1408,12 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 output / "desktop-garage-reload.log",
                 timeout=80,
             )
+            if transfer_stamps:
+                if any(_report_stamp(p) != stamp for p, stamp in transfer_stamps.items()):
+                    raise RuntimeError("Public transfer changed during verification")
+                lines = (output / "desktop-garage-reload.log").read_bytes().splitlines()
+                if sum(line.startswith(b"MOVED_PEER=") for line in lines) != 1:
+                    raise RuntimeError("Missing installed transfer observation")
             run(
                 [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
                  "--centerline-setup"],
