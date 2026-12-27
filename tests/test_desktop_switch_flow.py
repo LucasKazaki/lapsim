@@ -3829,9 +3829,7 @@ def _peer_stop(root, app):
 
 def _provenance_copy(receipt, case, directory):
     """Change only source/runtime metadata on a disposable synthetic lap."""
-    from lapsim.desktop import _publish_lap_report
     from lapsim.experiments import RunRecord
-    from lapsim.ui.app import _receipt_fields
 
     data = RunRecord.load(receipt.path).to_dict()
     original_id = data.pop("run_id")
@@ -3853,6 +3851,13 @@ def _provenance_copy(receipt, case, directory):
     if case != "unknown":
         python = runtime["python"]
         python["version"] = "3.11.1" if python["version"] != "3.11.1" else "3.11.2"
+    return _save_synthetic_copy(data, directory, receipt)
+
+
+def _save_synthetic_copy(data, directory, receipt):
+    from lapsim.desktop import _publish_lap_report
+    from lapsim.experiments import RunRecord
+    from lapsim.ui.app import _receipt_fields
 
     body = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     record = RunRecord(sha256(body.encode()).hexdigest(), body)
@@ -3864,7 +3869,53 @@ def _provenance_copy(receipt, case, directory):
     return copy, sidecar, moved
 
 
-def _verify_provenance(root, app, receipt, metrics, telemetry_sha256):
+def _moved_verifier(root, app, receipt):
+    """Observe each genuine worker and preserve the original mapped result."""
+    app.tab_buttons["Analysis"].invoke()
+    root.update()
+    result, playback = app._last_result, app.driver_playback
+    inputs = app._run_input_signature()
+    buttons = app.verify_moved_lap_button, app.verify_lap_button, app.run_button, app.saved_runs_button
+
+    def plot():
+        assert app.canvas_widget.winfo_viewable() and app._displayed_save_receipt is receipt
+        assert any(len(line.get_xdata()) == 392 for line in app.speed_ax.lines)
+        return [line.get_xydata().tobytes() for axis in (app.course_ax, app.speed_ax) for line in axis.lines]
+
+    shown = plot()
+
+    def verify(case, sidecar, moved, count):
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert all(button.cget("state") == "normal" for button in buttons)
+        _fitted(app.verify_moved_lap_button, case)
+        calls, reports = [], []
+        start = time.monotonic()
+        with _observe_receipt_replay(app, sidecar, None, calls, reports):
+            _choose_moved_lap(root, app, case, sidecar, moved)
+            job = app._lap_job
+            assert app.run_in_progress and job is not None and job.kind == "verify_receipt"
+            assert all(button.cget("state") == "disabled" for button in buttons)
+            until = time.monotonic() + 20
+            while app.run_in_progress and time.monotonic() < until:
+                root.update()
+                time.sleep(0.01)
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert job.worker.ident is not None and not job.worker.is_alive() and calls == [job.worker] * count
+        report, = reports
+        status = app.status_text.get()
+        assert job.terminal == ("verify_receipt", status, None) and app.status_label.cget("text") == status
+        _fitted(app.status_label, case)
+        assert all(button.cget("state") == "normal" for button in buttons)
+        assert app._last_result is result and app.driver_playback is playback
+        assert app._displayed_run_records == (("Lap result", receipt.run_id),)
+        assert app._run_input_signature() == inputs and plot() == shown
+        elapsed = round((time.monotonic() - start) * 1000, 3)
+        return job.worker, report, status, len(calls), elapsed
+
+    return verify
+
+
+def _verify_provenance(receipt, metrics, telemetry_sha256, verify):
     """Observe the actual moved-lap worker and its rendered result, without a native picker."""
     cases = {
         "known": ("Different — commit, Python, platform", (
@@ -3883,18 +3934,6 @@ def _verify_provenance(root, app, receipt, metrics, telemetry_sha256):
             "The platform information is incomplete or unavailable.",
         )),
     }
-    app.tab_buttons["Analysis"].invoke()
-    root.update()
-    result, playback = app._last_result, app.driver_playback
-    inputs = app._run_input_signature()
-    buttons = app.verify_moved_lap_button, app.verify_lap_button, app.run_button, app.saved_runs_button
-
-    def plot():
-        assert app.canvas_widget.winfo_viewable() and app._displayed_save_receipt is receipt
-        assert any(len(line.get_xdata()) == 392 for line in app.speed_ax.lines)
-        return [line.get_xydata().tobytes() for axis in (app.course_ax, app.speed_ax) for line in axis.lines]
-
-    shown = plot()
     workers, observed = set(), {}
     for case, (label, warnings) in cases.items():
         directory = _review_home() / case
@@ -3903,24 +3942,8 @@ def _verify_provenance(root, app, receipt, metrics, telemetry_sha256):
         before = _edit_snapshot(directory)
         assert set(before) == {sidecar, moved}
         assert _draft_hash(json.loads(before[moved][0])["telemetry"]) == telemetry_sha256
-        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
-        assert all(button.cget("state") == "normal" for button in buttons)
-        _fitted(app.verify_moved_lap_button, case)
-        calls, reports = [], []
-        start = time.monotonic()
-        with _observe_receipt_replay(app, sidecar, None, calls, reports):
-            _choose_moved_lap(root, app, case, sidecar, moved)
-            job = app._lap_job
-            assert app.run_in_progress and job is not None and job.kind == "verify_receipt"
-            assert all(button.cget("state") == "disabled" for button in buttons)
-            until = time.monotonic() + 20
-            while app.run_in_progress and time.monotonic() < until:
-                root.update()
-                time.sleep(0.01)
-        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
-        assert job.worker.ident is not None and not job.worker.is_alive() and calls == [job.worker] * 392
-        workers.add(job.worker)
-        report, = reports
+        worker, report, status, calls, elapsed = verify(case, sidecar, moved, 392)
+        workers.add(worker)
         assert report["status"] == "passed" and report["record_unchanged"] is True
         assert report["run_id"] == copy.run_id and report["file_sha256"] == copy.file_sha256
         assert report["record_bytes"] == copy.byte_count and report["source_runtime_match"] is False
@@ -3928,26 +3951,143 @@ def _verify_provenance(root, app, receipt, metrics, telemetry_sha256):
         assert replay["run_id"] == copy.run_id and replay["replay_completed"] and replay["model_agreement"]
         assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 392
         assert replay["metrics"] == metrics and tuple(replay["provenance_warnings"]) == warnings
-        status = app.status_text.get()
         assert status == f"Replay passed · 392 samples · 17 metrics · {label} · {copy.run_id[:12]}", status
-        assert job.terminal == ("verify_receipt", status, None) and app.status_label.cget("text") == status
-        _fitted(app.status_label, case)
-        assert all(button.cget("state") == "normal" for button in buttons)
-        assert app._last_result is result and app.driver_playback is playback
-        assert app._displayed_run_records == (("Lap result", receipt.run_id),)
-        assert app._run_input_signature() == inputs and plot() == shown
         assert _edit_snapshot(directory) == before
         observed[case] = {
             "run_id": copy.run_id, "file_sha256": copy.file_sha256,
             "receipt_sha256": sha256(before[sidecar][0]).hexdigest(),
-            "calls": len(calls), "status": status, "source_runtime_match": report["source_runtime_match"],
+            "calls": calls, "status": status, "source_runtime_match": report["source_runtime_match"],
             "provenance_warnings": replay["provenance_warnings"],
             "max_errors": {m["name"]: m["maximum_absolute_error"] for m in replay["metrics"]},
-            "elapsed_ms": round((time.monotonic() - start) * 1000, 3),
+            "elapsed_ms": elapsed,
         }
     assert len(workers) == len(cases)
     return {
         "control_run_id": receipt.run_id, "telemetry_sha256": telemetry_sha256, "cases": observed,
+        "workers_exited": len(workers), "plots_preserved": True, "inputs_preserved": True, "files_unchanged": True,
+    }
+
+
+def _recovery_files(receipt, folder):
+    """Create new synthetic files and receipts without touching the displayed save."""
+    from lapsim.desktop import _publish_lap_report
+    from lapsim.experiments import RunRecord
+    from lapsim.ui.app import _receipt_fields
+
+    original = RunRecord.load(receipt.path)
+    assert original.run_id == receipt.run_id
+    cases = {}
+    for case in ("model", "v1", "damaged", "disagreement"):
+        data = original.to_dict()
+        del data["run_id"]
+        track = data["settings"]["track"]
+        if case == "model":
+            config = data["configuration"]
+            vehicle = config["effective_vehicle_config"]
+            vehicle["fields"]["aero"]["class"] = "ExternalAero"
+            config["effective_vehicle_config_sha256"] = _draft_hash(vehicle)
+        elif case == "v1":
+            data["schema_version"] = 1
+            del track["geometry"]
+        elif case == "damaged":
+            pin = track["geometry_sha256"]
+            track["geometry_sha256"] = ("1" if pin[0] == "0" else "0") + pin[1:]
+        else:
+            data["result"]["pack_energy_kwh"] += 0.125
+        directory = folder / case
+        directory.mkdir()
+        copy, sidecar, moved = _save_synthetic_copy(data, directory, receipt)
+        cases[case] = (copy, sidecar, moved)
+
+    # Three attempts with one original receipt. Even with the original
+    # present the chosen missing or changed bytes must never fall back to it.
+    sidecar = folder / "original.json"
+    _publish_lap_report(sidecar, _receipt_fields(receipt))
+    raw = receipt.path.read_bytes()
+    assert len(raw) == receipt.byte_count and sha256(raw).hexdigest() == receipt.file_sha256
+    assert raw.endswith(b"\n")
+    for case, content in (("missing", None), ("altered", raw[:-1] + b" "), ("retry", raw)):
+        path = folder / f"{case}.json"
+        if content is not None:
+            with path.open("xb") as stream:
+                assert stream.write(content) == len(raw)
+        cases[case] = (receipt, sidecar, path)
+    return cases
+
+
+def _verify_recovery(receipt, metrics, telemetry_sha256, verify):
+    """Keep failed preflight, completed disagreement and exact retry distinct."""
+    identity = "original lap missing or changed. Check the receipt and saved lap."
+    expected = {
+        "model": ("replay", "This lap uses an unsupported model. Try the version that saved it."),
+        "v1": ("replay", "This v1 lap cannot replay. Choose a completed v2 lap."),
+        "damaged": ("decode", "Cannot validate the lap data. Get a fresh copy and its receipt."),
+        "disagreement": ("disagreement", "Replay results differ. Check the model and settings before using this lap."),
+        "missing": ("read", identity),
+        "altered": ("file_sha256", identity),
+        "retry": (None, ""),
+    }
+    folder = _review_home() / "recovery"
+    folder.mkdir()
+    cases = _recovery_files(receipt, folder)
+    assert list(cases) == list(expected)
+    retained = _edit_snapshot(receipt.path.parent)
+    originals = {p: _current_stamp(p) for _, sidecar, lap in cases.values() for p in (sidecar, lap)}
+    workers, outcomes = set(), {}
+    for case, (copy, sidecar, lap) in cases.items():
+        failure, hint = expected[case]
+        sidecar_stamp, file_stamp = originals[sidecar], originals[lap]
+        assert sidecar_stamp is not None
+        if case == "missing":
+            assert file_stamp is None
+        else:
+            assert file_stamp is not None and len(file_stamp[0]) == copy.byte_count
+            assert (sha256(file_stamp[0]).hexdigest() == copy.file_sha256) is (case != "altered")
+            assert _draft_hash(json.loads(file_stamp[0])["telemetry"]) == telemetry_sha256
+
+        count = 392 if case in ("disagreement", "retry") else 0
+        worker, report, status, calls, elapsed = verify(case, sidecar, lap, count)
+        workers.add(worker)
+        assert report["expected_run_id"] == copy.run_id and report["expected_file_sha256"] == copy.file_sha256
+        assert report.get("failure") == failure and report["status"] == ("failed" if failure else "passed")
+        if failure:
+            assert status == "Replay failed · " + hint, (case, status)
+        else:
+            assert status == f"Replay passed · 392 samples · 17 metrics · source and runtime match · {receipt.run_id[:12]}"
+        if file_stamp is not None:
+            assert report["record_bytes"] == copy.byte_count and report["file_sha256"] == sha256(file_stamp[0]).hexdigest()
+        if case in ("model", "v1", "disagreement", "retry"):
+            assert report["run_id"] == copy.run_id
+        replay = report["replay"]
+        if count:
+            assert report["record_unchanged"] is True and report["source_runtime_match"] is True
+            assert replay["run_id"] == copy.run_id and replay["replay_completed"] and not replay["provenance_warnings"]
+            assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == count
+            agrees = case == "retry"
+            assert replay["model_agreement"] is agrees and bool(replay["mismatch_reasons"]) == (not agrees)
+            failures = [m["name"] for m in replay["metrics"] if not m["passed"]]
+            assert failures == ([] if agrees else ["pack_energy_kwh"])
+            for actual, control in zip(replay["metrics"], metrics, strict=True):
+                if not agrees and control["name"] == "pack_energy_kwh":
+                    assert actual["name"] == control["name"] and actual["tolerance"] == control["tolerance"]
+                    assert actual["passed"] is False and actual["maximum_absolute_error"] > control["tolerance"]
+                else:
+                    assert actual == control
+        else:
+            assert replay is None
+        assert _current_stamp(sidecar) == sidecar_stamp and _current_stamp(lap) == file_stamp
+        assert _edit_snapshot(receipt.path.parent) == retained
+        outcomes[case] = {
+            "run_id": copy.run_id, "file_sha256": copy.file_sha256, "receipt_sha256": sha256(sidecar_stamp[0]).hexdigest(),
+            "observed_sha256": report.get("file_sha256"), "calls": calls, "status": status,
+            "failure": report.get("failure"), "bytes": copy.byte_count,
+            "max_errors": {m["name"]: m["maximum_absolute_error"] for m in replay["metrics"]} if replay else {},
+            "elapsed_ms": elapsed,
+        }
+    assert len(workers) == len(cases)
+    assert all(_current_stamp(path) == stamp for path, stamp in originals.items())
+    return {
+        "control_run_id": receipt.run_id, "telemetry_sha256": telemetry_sha256, "cases": outcomes,
         "workers_exited": len(workers), "plots_preserved": True, "inputs_preserved": True, "files_unchanged": True,
     }
 
@@ -4110,10 +4250,15 @@ def _peer_setup(root, app):
     assert all(m["passed"] and 0 <= m["maximum_absolute_error"] <= m["tolerance"] for m in metrics)
     assert _edit_snapshot(runs) == saved and _edit_snapshot(folder) == staged
     assert _current_stamp(store) == garage and peer.read_bytes() == _PEER_SETUPS[other]
-    verification = _verify_provenance(root, app, receipt, metrics, lap["telemetry_sha256"])
+    verify = _moved_verifier(root, app, receipt)
+    verification = _verify_provenance(receipt, metrics, lap["telemetry_sha256"], verify)
     controls()
     assert _edit_snapshot(runs) == saved and _edit_snapshot(folder) == staged
     print("PROVENANCE=" + json.dumps(verification, separators=(",", ":")))
+    recovery = _verify_recovery(receipt, metrics, lap["telemetry_sha256"], verify)
+    controls()
+    assert _edit_snapshot(runs) == saved and _edit_snapshot(folder) == staged
+    print("REPLAY_RECOVERY=" + json.dumps(recovery, separators=(",", ":")))
     return {
         "saved_id": local.stem, "received": {"setup_id": other, "utf8": peer.read_bytes().decode("utf-8")},
         "mixed_id": mixed.stem, "preview_sha256": preview, "inputs": expected, "control": control, "lap": lap,
@@ -7665,6 +7810,13 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     assert set(proof["cases"]) == {"known", "unknown", "mixed"}
     assert all(case["max_errors"] == peer["replay"]["max_errors"] for case in proof["cases"].values())
     print("PROVENANCE=" + json.dumps({**proof, "clean_exit": True}, separators=(",", ":")))
+    attempt = payload(output_open, "REPLAY_RECOVERY=")
+    assert attempt["control_run_id"] == peer["lap"]["run_id"] and attempt["workers_exited"] == 7
+    assert attempt["telemetry_sha256"] == peer["lap"]["telemetry_sha256"]
+    retry = attempt["cases"]["retry"]
+    assert retry["run_id"] == peer["lap"]["run_id"] and retry["file_sha256"] == peer["lap"]["file_sha256"]
+    assert retry["max_errors"] == peer["replay"]["max_errors"]
+    print("REPLAY_RECOVERY=" + json.dumps({**attempt, "clean_exit": True}, separators=(",", ":")))
     print("GARAGE_RECOVERY=" + json.dumps({
         **recovery, "setup_unchanged": True, "setup_previewed": True, "setup_name": document["name"],
         "setup_cells": document["setup"]["cells"], "setup_profile": document["setup"]["profile_id"],

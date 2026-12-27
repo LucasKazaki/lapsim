@@ -544,6 +544,17 @@ source commit, worktree state, Python, platform and dependencies.
 These comparisons describe the recorded environments. They cannot confirm who
 created the files.
 
+If **Replay failed** appears, keep both originals. A missing or changed file
+calls for the original receipt and its matching lap. If the lap data cannot
+be validated, get a fresh pair from the source. A newer format declaration
+alone does not validate the record. If the lap is v1, choose a completed v2
+lap. If LapSim does not recognize a model, try the version that saved it.
+
+A saved lap that did not finish needs a completed run. If the replay itself
+could not finish, check the model and settings before retrying. If the results
+differ, at least one checked output exceeded its tolerance. Investigate that
+difference before using the lap.
+
 For two laps from **Run comparison**, choose **Open comparison…**.
 A newly opened window fills in the current pair. Use **Copy IDs** to keep
 the two IDs in order. After restarting, browse for both local saved JSON

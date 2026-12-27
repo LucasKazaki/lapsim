@@ -1104,15 +1104,18 @@ def _empty_lap_report(run_id: str, file_hash: str) -> dict:
 
 def _retained_lap_report(
     source: Path, run_id: str, file_hash: str, *, expected_bytes: int | None = None,
+    for_receipt: bool = False,
 ) -> dict:
     from hashlib import sha256
 
     report = _empty_lap_report(run_id, file_hash)
     stage = "read"
+    snapshot = None
     try:
         from .experiments.run_record import RunRecord, _MAX_RUN_RECORD_BYTES
 
-        data, stamp = _retained_bytes(source, _MAX_RUN_RECORD_BYTES)
+        snapshot = _retained_bytes(source, _MAX_RUN_RECORD_BYTES)
+        data, stamp = snapshot
         report["record_bytes"] = len(data)
         if expected_bytes is not None and len(data) != expected_bytes:
             report["failure"] = "byte_count"
@@ -1161,12 +1164,36 @@ def _retained_lap_report(
             or not all(metric.passed is True for metric in result.metrics)
         ):
             report["failure"] = "disagreement"
+            if for_receipt and any(
+                metric.passed is False and metric.maximum_absolute_error is not None
+                and metric.maximum_absolute_error > metric.tolerance for metric in result.metrics
+            ):
+                report["receipt_issue"] = "metrics"
         else:
             report["status"] = "passed"
     except Exception as error:
         # No tracebacks or source payloads in the operator's JSON.
         report["failure"] = stage
         report["error_type"] = type(error).__name__
+        if snapshot is not None and stage in ("decode", "replay"):
+            from .experiments.run_record import _LapRefusal, _MAX_RUN_RECORD_BYTES
+
+            if isinstance(error, _LapRefusal):
+                report["error_type"] = "ValueError"  # Retain the public CLI contract.
+            if for_receipt:
+                # Even a rejected lap must survive the check before we can
+                # explain that rejection to someone holding the original receipt.
+                try:
+                    unchanged = _retained_bytes(source, _MAX_RUN_RECORD_BYTES) == snapshot
+                except (OSError, ValueError):
+                    unchanged = False
+                report["record_unchanged"] = unchanged
+                if not unchanged:
+                    report["failure"] = "input_changed"
+                elif isinstance(error, _LapRefusal):
+                    report["receipt_issue"] = error.reason
+                elif isinstance(error, (ValueError, TypeError, KeyError, IndexError)):
+                    report["receipt_issue"] = "invalid"
     return report
 
 

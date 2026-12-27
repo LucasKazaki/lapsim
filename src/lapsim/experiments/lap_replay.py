@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 import json
+from keyword import iskeyword
 from math import isfinite
 from pathlib import Path
 import re
@@ -31,7 +32,7 @@ from vehicle_model import (
 )
 
 from .run_record import (
-    RUN_RECORD_SCHEMA_VERSION, RunRecord, _RUNTIME_DEPENDENCIES, _runtime_identity,
+    RUN_RECORD_SCHEMA_VERSION, RunRecord, _LapRefusal, _RUNTIME_DEPENDENCIES, _runtime_identity,
     _saved_cell_road_grip_multiplier, _saved_road_grip_multiplier,
     _validate_cell_grip_trace,
 )
@@ -142,7 +143,7 @@ def _verify_saved_world_road_schedule(
         raise ValueError("saved world patch does not reproduce cell grip schedule")
 
 
-def _restore_config(value: Any) -> Any:
+def _restore_config(value: Any, *, component_factory: Any = None) -> Any:
     """Decode only known model dataclasses; never import a class from JSON."""
 
     if isinstance(value, list):
@@ -153,12 +154,23 @@ def _restore_config(value: Any) -> Any:
                 raise ValueError("malformed model constructor snapshot")
             name = value["class"]
             if not isinstance(name, str) or name not in _MODEL_CLASSES:
+                # Only a declared model slot supports this diagnosis. A
+                # constructor tag in a scalar field is invalid data instead.
+                if (
+                    component_factory in _MODEL_CLASSES.values()
+                    and isinstance(name, str) and 0 < len(name) <= 128
+                    and name.isascii() and name.isidentifier() and not iskeyword(name)
+                    and value["fields"]
+                    and all(key.isidentifier() and not iskeyword(key) for key in value["fields"])
+                ):
+                    raise _LapRefusal("model", f"unsupported model class in snapshot: {name!r}")
                 raise ValueError(f"unsupported model class in snapshot: {name!r}")
             cls = _MODEL_CLASSES[name]
-            expected = {
-                field.name for field in fields(cls)
+            factories = {
+                field.name: field.default_factory for field in fields(cls)
                 if field.init and not (cls is Drivetrain and field.name == "tire")
             }
+            expected = factories.keys()
             # A v2 run saved before uniform road-grip scenarios has the same
             # tire constructor snapshot except for this new defaulted field.
             legacy_tire = (
@@ -169,9 +181,12 @@ def _restore_config(value: Any) -> Any:
                 raise ValueError(f"constructor fields do not match {name}")
             try:
                 return cls(**{
-                    key: _restore_config(item)
+                    key: _restore_config(item, component_factory=factories[key])
                     for key, item in value["fields"].items()
                 })
+            except _LapRefusal:
+                # A nested component can be unsupported even when the vehicle is known.
+                raise
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"could not restore model class {name}: {exc}") from exc
         return {key: _restore_config(item) for key, item in value.items()}
@@ -473,14 +488,24 @@ def _replay_loaded_lap(
 ) -> LapReplayReport:
     """Use the validated record without opening its source path again."""
     payload = record.to_dict()
+    if payload["schema_version"] == 1:
+        raise _LapRefusal("legacy", "only v2 records with an embedded solver grid can be replayed")
     if payload["schema_version"] != RUN_RECORD_SCHEMA_VERSION:
         raise ValueError("only v2 records with an embedded solver grid can be replayed")
     if payload.get("simulation_mode") != "prescribed_path_distance_domain":
         raise ValueError("unsupported lap simulation mode")
     saved_result = _required_object(payload, "result", "result")
-    if saved_result.get("status") != "completed":
-        raise ValueError("only completed one-lap records can replay recorded controls")
     completed_laps = saved_result.get("completed_laps")
+    if saved_result.get("status") != "completed":
+        reason = saved_result.get("termination_reason")
+        message = "only completed one-lap records can replay recorded controls"
+        if (
+            saved_result.get("status") == "failed" and type(completed_laps) is int
+            and completed_laps == 0 and saved_result.get("lap_times_s") == []
+            and isinstance(reason, str) and reason.strip() and reason.strip() != "completed"
+        ):
+            raise _LapRefusal("unfinished", message)
+        raise ValueError(message)
     if type(completed_laps) is not int or completed_laps != 1:
         raise ValueError("saved completed_laps must be the integer 1")
     if saved_result.get("termination_reason") != "completed":
@@ -513,7 +538,7 @@ def _replay_loaded_lap(
         if configuration.get(f"selected_{field}") != expected:
             raise ValueError(f"saved selected_{field} disagrees with the recorded profile selection")
 
-    vehicle = _restore_config(snapshot)
+    vehicle = _restore_config(snapshot, component_factory=Vehicle)
     if (
         type(vehicle) is not Vehicle
         or _digest(snapshot_vehicle_config(vehicle))

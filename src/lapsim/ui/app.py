@@ -310,10 +310,10 @@ def _verify_receipt(path: Path, *, moved_lap: Path | None) -> str:
         if not _original_lap_name(fields["path"], run_id):
             raise ValueError("Invalid original lap filename")
         source = moved_lap
-    report = _retained_lap_report(source, run_id, digest, expected_bytes=size)
-    # Preserve an existing local lap failure. A passing replay also needs the
-    # original receipt bytes and file identity to survive the calculation.
-    if moved_lap is not None or report["status"] == "passed":
+    report = _retained_lap_report(source, run_id, digest, expected_bytes=size, for_receipt=True)
+    # Preserve earlier local read and identity failures. Recheck the receipt
+    # before either a passing result or advice about a verified snapshot.
+    if moved_lap is not None or report["status"] == "passed" or report["record_unchanged"] is True:
         try:
             unchanged = _retained_bytes(path, 256 * 1024) == (data, stamp)
         except (OSError, ValueError):
@@ -325,7 +325,20 @@ def _verify_receipt(path: Path, *, moved_lap: Path | None) -> str:
         reason = report.get("failure")
         if reason in ("read", "input_changed", "byte_count", "file_sha256", "run_id"):
             return "Replay failed · original lap missing or changed. Check the receipt and saved lap."
-        return "Replay failed · check that the lap completed and the model versions agree."
+        advice = "Replay could not finish. Retry or check the local installation."
+        if report["record_unchanged"] is True:
+            if reason == "incomplete":
+                advice = "The replay did not finish. Check the model and settings, then retry."
+            else:
+                advice = {
+                    "model": "This lap uses an unsupported model. Try the version that saved it.",
+                    "legacy": "This v1 lap cannot replay. Choose a completed v2 lap.",
+                    "new_format": "This file reports a newer format. Check the saving version and the original files.",
+                    "unfinished": "This lap did not finish. Choose a completed lap.",
+                    "invalid": "Cannot validate the lap data. Get a fresh copy and its receipt.",
+                    "metrics": "Replay results differ. Check the model and settings before using this lap.",
+                }.get(report.get("receipt_issue", ""), advice)
+        return f"Replay failed · {advice}"
     replay = report["replay"]
     provenance = _receipt_provenance(report["source_runtime_match"], replay["provenance_warnings"])
     return (
