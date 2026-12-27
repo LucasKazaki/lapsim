@@ -911,3 +911,230 @@ def test_reload_repaired_garage_requires_approval_to_unblock(desktop, empty):
     d.profile_warning_label.pack_forget.assert_called_once()
     for button in (d.save_profile_button, d.delete_profile_button):
         button.configure.assert_called_with(state="normal")
+
+
+def _setup_folder(d):
+    return d.profile_store.path.parent / "centerline_setups"
+
+
+def _setup_view(d):
+    return _garage_snapshot(d), d._run_input_signature(), d.course_source_json
+
+
+def test_centerline_setup_round_trip_keeps_edits_separate_from_saved_car(desktop, monkeypatch):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    profile_id = save(d, "Controlled copy", DEFAULT)
+    prior_car = _file_snapshot(d.profile_store.path)
+    baseline = d._car_baseline
+    d.inputs["mass_kg"].set("1550.2500")
+    d.inputs["torque_request_percent"].set("75")
+    d.inputs["road_grip_percent"].set("85")
+    d.inputs["solver_step_m"].set("0.25")
+    snapshot = centerline_setup.capture(d)
+    assert snapshot["profile_id"] == profile_id
+    assert snapshot["course_id"] == ui.SYNTHETIC_DEMO_COURSE_ID
+    assert snapshot["cells"] == 785
+    assert snapshot["inputs"] == {key: var.get() for key, var in d.inputs.items()}
+
+    before = _setup_view(d)
+    prompt = Mock(return_value="Short cell")
+    monkeypatch.setattr(centerline_setup, "ask_save", prompt)
+    d._save_setup()
+    prompt.assert_called_once_with(d, snapshot)
+    assert d.status_text.get().startswith("Setup saved") and _setup_view(d) == before
+    path, = _setup_folder(d).glob("*.json")
+    prior_setup = _file_snapshot(path)
+    d._select_profile(BASE)
+    d.inputs["solver_step_m"].set("1.0")
+    d.inputs["torque_request_percent"].set("80")
+    d.inputs["road_grip_percent"].set("100")
+
+    def choose(app, folder):
+        assert folder == path.parent
+        return path, *centerline_setup.read(app, path)
+
+    monkeypatch.setattr(centerline_setup, "ask_restore", choose)
+    d._restore_setup()
+    assert d.status_text.get().startswith("Setup restored")
+    assert centerline_setup.capture(d) == snapshot
+    assert d._car_baseline == baseline and d._car_text() != baseline
+    assert d._read_run_inputs() == (replace(DEFAULT, mass_kg=1550.25, torque_request_fraction=0.75), 0.25, 0.75)
+    assert d._read_road_grip_multiplier() == 0.85
+    assert _file_snapshot(d.profile_store.path) == prior_car and _file_snapshot(path) == prior_setup
+    _spy(ui.threading.Thread).assert_not_called()
+
+
+def test_centerline_setup_read_only_car_uses_only_run_settings(desktop, monkeypatch):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    d._select_profile(BASE)
+    snapshot = centerline_setup.capture(d)
+    assert snapshot["profile_id"] == BASE
+    assert snapshot["inputs"] == {
+        "solver_step_m": "1.0", "torque_request_percent": "80", "road_grip_percent": "100",
+    }
+    path = centerline_setup.save(_setup_folder(d), "Baseline", snapshot)
+    d._select_profile(PRIUS)
+    monkeypatch.setattr(centerline_setup, "ask_restore",
+                        lambda app, folder: (path, *centerline_setup.read(app, path)))
+    d._restore_setup()
+    assert d.status_text.get().startswith("Setup restored")
+    assert centerline_setup.capture(d) == snapshot
+    assert d._read_run_inputs() == (None, 1.0, 0.8) and d._car_baseline is None
+    for entry in d.car_entries.values():
+        entry.configure.assert_called_with(state="disabled")
+
+
+def test_centerline_setup_exclusive_and_detects_valid_json_tampering(desktop):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    d.inputs["mass_kg"].set("1550.25")
+    snapshot = centerline_setup.capture(d)
+    path = centerline_setup.save(_setup_folder(d), "Reference", snapshot)
+    assert centerline_setup.read(d, path) == ("Reference", snapshot)
+    before = _file_snapshot(path)
+    with pytest.raises(FileExistsError):
+        centerline_setup.save(_setup_folder(d), "Reference", snapshot)
+    assert before == _file_snapshot(path)
+    edited = before[0].replace(b'"1550.25"', b'"1550.26"')
+    assert edited != before[0] and json.loads(edited)
+    path.write_bytes(edited)
+    with pytest.raises(ValueError):
+        centerline_setup.read(d, path)
+    assert path.read_bytes() == edited
+
+
+@pytest.mark.parametrize(("raw", "fraction"), [
+    ("-0.0", -0.0),
+    ("0", 0.0),
+    ("5e-322", 5e-324),  # A positive request still representable after / 100.
+    ("100", 1.0),
+])
+def test_centerline_setup_preserves_representable_request(desktop, raw, fraction):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    d.inputs["torque_request_percent"].set(raw)
+    snapshot = centerline_setup.capture(d)
+    assert snapshot["torque_request_fraction"] == fraction == d._read_run_settings()[0]
+    path = centerline_setup.save(_setup_folder(d), "Request limit", snapshot)
+    _, restored = centerline_setup.read(d, path)
+    assert restored == snapshot and restored["inputs"]["torque_request_percent"] == raw
+
+
+@pytest.mark.parametrize(("key", "raw"), [
+    ("torque_request_percent", "-1e-322"),  # Would become signed zero after / 100.
+    ("torque_request_percent", "1e-322"),
+    ("torque_request_percent", "-1e-999"),  # Underflow in float(), before / 100.
+    ("torque_request_percent", "1e-999"),
+    ("torque_request_percent", "100.00000000000001"),
+    ("torque_request_percent", "100.000000000000001"),  # Rounds to 100.0 as a float.
+    pytest.param("torque_request_percent", "9" * 400, id="request-overflow"),
+    pytest.param("road_grip_percent", "9" * 400, id="grip-overflow"),
+    ("solver_step_m", "5e-324"),  # The grid-length ratio overflows.
+    ("road_grip_percent", "-0.0"),
+    ("road_grip_percent", "1e-322"),
+    ("solver_step_m", "0.01"),  # More than 5,000 cells.
+    ("solver_step_m", "inf"),
+    ("mass_kg", "nan"),
+    ("mass_kg", "1e-"),
+])
+def test_centerline_setup_rejects_unusable_values(desktop, key, raw):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    d.inputs[key].set(raw)
+    before = _setup_view(d)
+    with pytest.raises(ValueError):
+        centerline_setup.capture(d)
+    assert _setup_view(d) == before and not _setup_folder(d).exists()
+
+
+def test_centerline_setup_never_converts_ai_inputs_to_centerline(desktop):
+    from lapsim.ui import centerline_setup
+
+    desktop.driving_mode_var.set("AI racing line (experimental)")
+    with pytest.raises(ValueError):
+        centerline_setup.capture(desktop)
+
+
+@pytest.mark.parametrize("change", ["mass", "new_id"])
+def test_centerline_setup_refuses_changed_garage_source(desktop, change):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    original_id = save(d, "Reference car", DEFAULT)
+    snapshot = centerline_setup.capture(d)
+    path = centerline_setup.save(_setup_folder(d), "Reference", snapshot)
+    store = ProfileStore(d.profile_store.path)
+    if change == "new_id":
+        store.delete(original_id)
+        assert store.save("Reference car", DEFAULT).profile_id != original_id
+    else:
+        data = json.loads(store.path.read_bytes())
+        data["profiles"][0]["inputs"]["mass_kg"] = 1550.25
+        store.path.write_text(json.dumps(data), encoding="utf-8")
+    before = _setup_view(d), _file_snapshot(path), _file_snapshot(store.path)
+    with pytest.raises(ValueError):
+        centerline_setup.capture(d)
+    with pytest.raises(ValueError):
+        centerline_setup.read(d, path)
+    assert before == (_setup_view(d), _file_snapshot(path), _file_snapshot(store.path))
+
+
+@pytest.mark.parametrize("pending", ["edit", "unfinished", "detached", "run", "invalid"])
+def test_centerline_setup_preview_cannot_discard_pending_inputs(desktop, monkeypatch, pending):
+    from lapsim.ui import centerline_setup
+
+    d = desktop
+    snapshot = centerline_setup.capture(d)
+    path = centerline_setup.save(_setup_folder(d), "Reference", snapshot)
+    if pending == "detached":
+        d._car_baseline = ()
+    elif pending in ("edit", "unfinished"):
+        d.inputs["mass_kg"].set("1500" if pending == "edit" else "1e-")
+    else:
+        d.inputs["torque_request_percent"].set("1e-" if pending == "run" else "120")
+    before = _setup_view(d), _file_snapshot(path)
+    prompt = Mock(side_effect=lambda app, folder: (path, *centerline_setup.read(app, path)))
+    monkeypatch.setattr(centerline_setup, "ask_restore", prompt)
+    d._restore_setup()
+    prompt.assert_called_once_with(d, path.parent)
+    assert d.status_text.get().startswith("Setup: ")
+    assert before == (_setup_view(d), _file_snapshot(path))
+
+
+@pytest.mark.parametrize("action", ["save", "restore"])
+def test_centerline_setup_cancel_blocks_nested_actions(current_car, monkeypatch, action):
+    from lapsim.ui import centerline_setup
+
+    d = current_car
+    if action == "restore":
+        d.inputs["solver_step_m"].set("1e-")
+    path = d.profile_store.path
+    before = _setup_view(d), _file_snapshot(path)
+    calls = []
+
+    def cancel(app, _):
+        assert app is d and not calls
+        calls.append(action)
+        d._save_setup()
+        d._restore_setup()
+        d._save_profile()
+        d._start_run()
+        d._request_close()
+        return None
+
+    monkeypatch.setattr(centerline_setup, "ask_restore", cancel)
+    monkeypatch.setattr(centerline_setup, "ask_save", cancel)
+    (d._save_setup if action == "save" else d._restore_setup)()
+    assert calls == [action] and not d._launch_or_close_blocked()
+    assert before == (_setup_view(d), _file_snapshot(path))
+    assert not list(_setup_folder(d).glob("*.json"))
+    _spy(ui.simpledialog.askstring).assert_not_called()
+    _spy(ui.threading.Thread).assert_not_called()
+    d.root.destroy.assert_not_called()
