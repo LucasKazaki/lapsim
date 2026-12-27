@@ -223,6 +223,42 @@ course map stays fixed rather than moving with the car. In the map,
 left-drag pans, the mouse wheel zooms around the cursor, and **Fit course**
 restores the full view.
 
+### Save and restore a Centerline setup
+
+Use **Save current** for a Garage car, or **Save setup…** for a complete
+single-lap scenario. A setup includes the selected car and course, cell size,
+driver request and uniform road grip. It keeps all seven editable Prius values
+at their entered precision. A read-only car uses its source model directly.
+
+1. Choose **Synthetic loop · AI demo** and **Centerline (default)**. For
+   example, start with the Prius LE and set its mass to **1550.25 kg**.
+   Use **Save current** to make a named copy if you want this as a Garage car.
+2. Set **Cell size (max)** to **0.25 m**, **Driver request** to **75%** and
+   road grip to **85%**. Choose **Save setup…** in the Garage, review the
+   785-cell preview, give it a name and choose **Save**. No lap runs yet.
+3. After reopening the desktop, choose **Restore setup…**, select the named
+   entry and review it. **Cancel** or Escape keeps your current form and
+   plots. **Restore** replaces the car, course and valid run settings.
+   Changed inputs retire the current plots. Saved laps stay available.
+   Choose **Run one lap** to calculate the restored scenario.
+
+Finish incomplete run entries first. Save or discard any pending Garage
+edits before restoring. A setup saved with edited car values brings them
+back as edits. It never adds or overwrites a Garage car. Driver request
+accepts 0 through 100%. Grip must be positive and may exceed 100%.
+Cell size must be positive, within the course length and produce at most
+5,000 cells. All values must be finite and representable in the model.
+
+Each snapshot has a separate SHA-256 filename under `centerline_setups`
+beside `car_profiles.json`. Changing a value or name creates a new file.
+The list shows the first 12 hash characters to distinguish similar names.
+Snapshots depend on the selected source car, course and solver settings.
+Keep the originals available. If a source changes, use **Review saved cars…**
+or reopen the course and save a new setup. A damaged file, an incompatible
+source or a change during review stops restore before it changes your form.
+A hash checks content consistency. It cannot authenticate the author.
+A/B choices, display preferences and experimental AI controls are separate.
+
 ### Inspect a Centerline lap one cell at a time
 
 1. Choose **Synthetic loop · AI demo** under Course, keep **Centerline (default)**
