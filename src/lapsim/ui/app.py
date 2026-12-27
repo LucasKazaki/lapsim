@@ -22,7 +22,6 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 
-from lapsim.courses.course_bundle import CourseBundle
 from lapsim.courses.spatial_track import SpatialTrack
 from lapsim.events.endurance import LapProgressSnapshot
 from lapsim.dynamics.conditions import (
@@ -41,10 +40,10 @@ from lapsim.solvers.path_constraints import PathConstraintProgressSnapshot
 from . import centerline_setup
 from .comparison import summarize_lap
 from .course_catalog import (
-    COURSE_OPTIONS, DEFAULT_COURSE_ID, MAX_SAVED_COURSE_FILES,
+    COURSE_OPTIONS, DEFAULT_COURSE_ID, ImportedCourseError,
     SYNTHETIC_DEMO_COURSE_ID,
     course_source_metadata, imported_course_spec, load_course,
-    load_imported_course_catalog, solver_cell_count_for_course,
+    keep_course_copy, load_course_import, load_imported_course_catalog, solver_cell_count_for_course,
     solver_track_for_course,
 )
 from .driver_view import DriverCellDecision, DriverFrame, DriverPlayback
@@ -2021,7 +2020,7 @@ class LapSimDesktop:
 
         if self.run_in_progress:
             raise ValueError("Wait for the current lap before importing a course")
-        bundle = CourseBundle.load(path)
+        bundle = load_course_import(path)
         spec = imported_course_spec(bundle)
         existing = self.imported_courses.get(spec.course_id)
         if existing is not None and existing.bundle_sha256 != bundle.bundle_sha256:
@@ -2033,20 +2032,9 @@ class LapSimDesktop:
             option.label == spec.label for option in self.course_options
         ):
             raise ValueError("Imported course display label conflicts with an existing course")
-        # Keep a portable local copy. Its content hash identifies the revision;
-        # no path in the imported file is followed by the loader.
-        directory = default_run_directory().parent / "courses"
-        stored_path = directory / f"{bundle.bundle_sha256}.json"
-        if existing is None and not stored_path.exists() and directory.exists():
-            saved_count = sum(
-                1 for saved in directory.iterdir()
-                if saved.name.lower().endswith(".json")
-            )
-            if saved_count >= MAX_SAVED_COURSE_FILES:
-                raise ValueError(
-                    f"Saved course catalog is limited to {MAX_SAVED_COURSE_FILES} JSON files"
-                )
-        bundle.save(stored_path)
+        keep_course_copy(default_run_directory().parent / "courses", bundle)
+        # A formatting-only reimport reuses the loaded object. Its raw source
+        # hash must still describe those selected bytes, not the new file.
         if existing is None:
             self.imported_courses[spec.course_id] = bundle
             self.course_options.append(spec)
@@ -2229,6 +2217,8 @@ class LapSimDesktop:
                     return
                 self._check_setup_form(before)
                 self._restore_reviewed_setup(folder, choice)
+        except ImportedCourseError as error:
+            self.status_text.set(f"Setup: {error.status()}")
         except FileExistsError:
             self.status_text.set("Setup: This exact copy already exists. Check Restore setup.")
         except FileNotFoundError:

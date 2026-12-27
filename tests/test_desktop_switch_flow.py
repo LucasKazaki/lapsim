@@ -3057,6 +3057,288 @@ def _current_lap(root, app, runs, profile):
     }, retained
 
 
+_PORTABLE_ID = "imported:practice_circle@r1"
+_PORTABLE_NAME = "Circle 128"
+
+
+def _portable_circle():
+    """The practice-circle fixture, also available in the installed-only probe."""
+    from math import pi
+
+    from lapsim.courses.course_bundle import CourseBundle, course_geometry_sha256
+    from lapsim.courses.spatial_track import SpatialTrack
+    from lapsim.courses.track import Curve, Track
+
+    track = SpatialTrack.from_track(
+        Track.from_segments([Curve(radius_m=10.0, span_rad=2 * pi)]), maximum_cell_length_m=2.0,
+    )
+    assert track.cell_count == 32
+    return CourseBundle.from_dict({
+        "schema_version": 1, "course_id": "practice_circle", "revision": "r1", "label": "Practice circle",
+        "description": "Synthetic import exercise for course provenance.", "source_kind": "synthetic",
+        "provenance": {"source_name": "Analytic circle", "source_sha256": None,
+                       "processing_method": "Exact circular arcs", "review_note": "No measured course or boundaries"},
+        "coordinate_frame": {"type": "local_cartesian_right_handed_xy", "units": "m", "origin": "Start",
+                             "x_axis": "east", "y_axis": "north"},
+        "travel_direction": "counterclockwise", "boundary_status": "absent",
+        "ai_defaults": {"width_source": "assumed_uniform", "half_width_m": 2.5, "vehicle_width_m": 1.8,
+                        "safety_margin_m": 0.2},
+        "geometry": {"model": "piecewise_constant_curvature_arcs", "closed": True,
+                     "distance_m": list(track.distance_m), "x_m": list(track.x_m), "y_m": list(track.y_m),
+                     "curvature_per_m": list(track.curvature_per_m)},
+        "geometry_sha256": course_geometry_sha256(track),
+    })
+
+
+def _circle_lap(root, app, profile, runs, setup_path, loaded_digest):
+    from dataclasses import asdict
+    from math import cos, sin
+
+    def fingerprint(value):
+        return sha256((json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()).hexdigest()
+
+    document = json.loads(setup_path.read_bytes())
+    setup = document["setup"]
+    assert document["name"] == _PORTABLE_NAME and fingerprint(document) == setup_path.stem
+    assert setup["profile_id"] == profile.profile_id and setup["saved_car_sha256"] == fingerprint(asdict(profile))
+    fields = {key: repr(value) for key, value in profile.inputs.items()}
+    fields.update(solver_step_m="0.5", torque_request_percent="80", road_grip_percent="100")
+    assert {k: v.get() for k, v in app.inputs.items()} == setup["inputs"] == fields
+    assert app.course_spec.course_id == setup["course_id"] == _PORTABLE_ID
+    assert app.profile_var.get() == app.profile_id_to_display[profile.profile_id]
+    assert app.cell_count_text.get() == "Centerline grid: 128 cells" and setup["cells"] == 128
+    assert app._car_text() == app._car_baseline
+    lap, record, receipt = _run_restored_lap(root, app, runs)
+    settings, trace = record["settings"], record["telemetry"]
+    assert record["run_id"] == receipt.run_id and record["configuration"]["selected_profile_id"] == profile.profile_id
+    assert record["configuration"]["user_overrides"] == asdict(profile.setup(0.8))
+    assert settings["profile_id"] == profile.profile_id and settings["track"]["id"] == _PORTABLE_ID
+    assert settings["solver"]["requested_maximum_cell_length_m"] == 0.5
+    assert settings["driver"]["torque_request_fraction"] == 0.8 and settings["conditions"]["road_grip_multiplier"] == 1
+    assert trace["sample_count"] == settings["track"]["cell_count"] == 128 and len(trace["channels"]) == 198
+    assert len(trace["sample_time_s"]) == len(trace["sample_distance_m"]) == 128
+    assert all(len(c["values"]) == 128 for c in trace["channels"].values())
+    source = dict(settings["track"]["source_course"])
+    assert source == json.loads(app.course_source_json) and source["selected_course_id"] == _PORTABLE_ID
+    assert source.pop("loaded_bundle_file_sha256") == loaded_digest
+    assert fingerprint(source) == setup["course_sha256"]
+    bundle = app.imported_courses[_PORTABLE_ID]
+    assert source["bundle_sha256"] == bundle.bundle_sha256
+    assert source["source_geometry_sha256"] == bundle.geometry_sha256
+    grid = settings["track"]["geometry"]
+    assert _draft_hash(grid) == settings["track"]["geometry_sha256"] == setup["grid_sha256"] != bundle.geometry_sha256
+    assert grid["closed"] is True and grid["curvature_per_m"] == [0.1] * 128
+    assert len(grid["distance_m"]) == 129 and grid["distance_m"][::4] == list(bundle.track.distance_m)
+    for s, x, y in zip(grid["distance_m"], grid["x_m"], grid["y_m"], strict=True):
+        assert abs(x - 10 * sin(s / 10)) < 1e-12 and abs(y - 10 * (1 - cos(s / 10))) < 1e-12
+    # Independent original-model circle, using the ordinary replay tolerances.
+    for key, value, tolerance in (
+        ("lap_s", 6.517317272441512, 0.01), ("kwh", 0.01007591763603805, 1e-5),
+        ("final_soc", 0.999702363686707, 1e-5), ("start_mps", 9.65375304222107, 0.01),
+        ("end_mps", 9.640796149529187, 0.01), ("peak_mps", 9.640796149529187, 0.01),
+        ("distance_m", 62.83185307179587, 1e-8),
+    ):
+        assert abs(lap[key] - value) <= tolerance, (key, lap[key], value)
+    return lap, record, receipt
+
+
+def _circle_write(root, app, profile, runs, fill):
+    """Exercise the actual post-picker import handler, without automating a native picker."""
+    home = _current_home()
+    store = app.profile_store.path
+    folder = store.parent / "centerline_setups"
+    courses = runs.parent / "courses"
+    assert not _edit_snapshot(folder) and not _edit_snapshot(courses) and not _edit_snapshot(runs)
+    assert courses.resolve() == courses and folder.resolve() == folder
+    garage = _current_stamp(store)
+    circle = _portable_circle()
+    source = home / "original-circle.json"
+    raw = (json.dumps(circle.to_dict(), indent=1, sort_keys=True) + "\n").encode()
+    with source.open("xb") as stream:
+        assert stream.write(raw) == len(raw)
+    original = _current_stamp(source)
+    app._import_course_bundle(source)
+    root.update()
+    local = courses / (circle.bundle_sha256 + ".json")
+    copied = _edit_snapshot(courses)
+    assert set(copied) == {local} and json.loads(copied[local][0]) == json.loads(raw) == circle.to_dict()
+    incoming, portable = sha256(raw).hexdigest(), sha256(copied[local][0]).hexdigest()
+    assert len({incoming, portable, circle.bundle_sha256}) == 3
+    fill({"solver_step_m": "0.5", "torque_request_percent": "80", "road_grip_percent": "100"})
+    _setup_dialog(root, app, "save", circle=True)
+    saved = _edit_snapshot(folder)
+    setup, = saved
+    lap, record, receipt = _circle_lap(root, app, profile, runs, setup, incoming)
+    assert _current_stamp(store) == garage and _edit_snapshot(folder) == saved
+    assert _edit_snapshot(courses) == copied and _current_stamp(source) == original
+    # Keep this record separate so the existing 392-cell control still starts
+    # with an empty run folder and must publish a new file.
+    first = home / "first-circle-lap.json"
+    assert not first.exists()
+    receipt.path.rename(first)
+    assert sha256(first.read_bytes()).hexdigest() == lap["file_sha256"]
+    source.rename(home / "trusted-circle.json")
+    assert not source.exists() and _current_stamp(home / "trusted-circle.json") == original
+    return {
+        "profile_id": profile.profile_id, "course_id": _PORTABLE_ID, "setup_id": setup.stem,
+        "manifest": circle.to_dict(), "bundle_sha256": circle.bundle_sha256,
+        "source_geometry_sha256": circle.geometry_sha256, "original_sha256": incoming, "copy_sha256": portable,
+        "grid_sha256": record["settings"]["track"]["geometry_sha256"],
+        "grid": record["settings"]["track"]["geometry"],
+        "original": lap,
+    }
+
+
+def _circle_refusals(root, app, profile, runs, proof, retained):
+    from lapsim.courses.course_bundle import CourseBundle
+
+    home = _current_home()
+    backup = home / "trusted-circle.json"
+    store = app.profile_store.path
+    folder = store.parent / "centerline_setups"
+    setups = _edit_snapshot(folder)
+    local = runs.parent / "courses" / (proof["bundle_sha256"] + ".json")
+    copy, garage, trusted = _current_stamp(local), _current_stamp(store), _current_stamp(backup)
+    assert copy and garage and trusted and sha256(trusted[0]).hexdigest() == proof["original_sha256"]
+    assert sha256(copy[0]).hexdigest() == proof["copy_sha256"]
+    other = CourseBundle.from_dict({**proof["manifest"], "description": "Different practice circle"})
+    alternate = other.save(home / "competing.json")
+    changed = _current_stamp(alternate)
+    assert changed and other.bundle_sha256 != proof["bundle_sha256"]
+    messages = {}
+
+    def refuse_import(path, key, text):
+        signature = app._run_input_signature()
+        prior = _edit_snapshot(local.parent)
+        try:
+            app._import_course_bundle(path)
+        except ValueError as error:
+            assert text in str(error)
+            messages[key] = str(error)
+        else:
+            raise AssertionError(f"Unexpected successful import: {key}")
+        root.update()
+        assert _edit_snapshot(local.parent) == prior and _edit_snapshot(folder) == setups
+        assert app._run_input_signature() == signature and _current_stamp(store) == garage
+        retained()
+
+    refuse_import(alternate, "conflict", "new revision")
+    preview = _setup_dialog(root, app, "cancel", circle=True)
+    retained()
+    # Substitute only our own profile after the genuine preview was displayed.
+    parked_car = home / "parked-car.json"
+    altered = json.loads(garage[0])
+    car, = (row for row in altered["profiles"] if row["profile_id"] == profile.profile_id)
+    car["inputs"]["mass_kg"] += 1
+    replacement = home / "changed-car.json"
+    with replacement.open("xb") as stream:
+        stream.write(json.dumps(altered).encode())
+    different = _current_stamp(replacement)
+
+    def change_car():
+        store.rename(parked_car)
+        replacement.rename(store)
+
+    assert _setup_dialog(root, app, "changed_source", circle=True, intervene=change_car) == preview
+    messages["car"] = app.status_text.get()
+    assert _current_stamp(store) == different and _edit_snapshot(folder) == setups
+    retained()
+    store.rename(replacement)
+    parked_car.rename(store)
+    assert _current_stamp(store) == garage
+
+    sibling = local.with_name(other.bundle_sha256 + ".json")
+    assert not sibling.exists()
+    assert _setup_dialog(
+        root, app, "ambiguous_course", circle=True, intervene=lambda: alternate.rename(sibling),
+    ) == preview
+    messages["ambiguous"] = app.status_text.get()
+    assert _edit_snapshot(local.parent) == {local: copy, sibling: changed}
+    assert _edit_snapshot(folder) == setups and _current_stamp(store) == garage
+    retained()
+    sibling.rename(alternate)
+    assert _edit_snapshot(local.parent) == {local: copy} and _current_stamp(alternate) == changed
+
+    def change_course():
+        local.rename(home / "prior-copy.json")
+        alternate.rename(local)
+
+    assert _setup_dialog(root, app, "changed_course", circle=True, intervene=change_course) == preview
+    messages["course"] = app.status_text.get()
+    assert _current_stamp(local) == changed and _edit_snapshot(folder) == setups
+    retained()
+    refuse_import(backup, "reimport", "The imported course has changed")
+    assert _current_stamp(local) == changed and _current_stamp(backup) == trusted
+    # Only the fixture operator moves the offending copy aside. No automatic repair.
+    local.rename(alternate)
+    assert not local.exists()
+    prior_course = app.course_var.get()
+    app._import_course_bundle(backup)
+    root.update()
+    assert app.course_spec.course_id == _PORTABLE_ID
+    restored = _current_stamp(local)
+    assert restored and restored[0] == copy[0] and _current_stamp(home / "prior-copy.json") == copy
+    assert _current_stamp(alternate) == changed and _current_stamp(backup) == trusted
+    assert _current_stamp(store) == garage and _edit_snapshot(folder) == setups
+    _show_setting(app, {}, "course", app.course_menu)
+    _select(app.course_menu, prior_course)
+    root.update()
+    assert app.course_var.get() == prior_course
+    print("CIRCLE_WRITE=" + json.dumps({
+        **proof, "notices": messages, "changed_sha256": sha256(changed[0]).hexdigest(),
+        "changed_bundle_sha256": other.bundle_sha256, "cancelled": True, "prior_preserved": True,
+        "ambiguous_preserved": True, "changed_copy_preserved": True, "explicit_recovery": True,
+    }))
+
+
+def _circle_reopen(root, app, profile, runs):
+    from lapsim.desktop import _retained_lap_report
+    from lapsim.experiments import RunRecord
+
+    home = _current_home()
+    assert not (home / "original-circle.json").exists()
+    store = app.profile_store.path
+    folder = store.parent / "centerline_setups"
+    setups, garage = _edit_snapshot(folder), _current_stamp(store)
+    setup, = setups
+    courses = _edit_snapshot(runs.parent / "courses")
+    local, = courses
+    digest = sha256(courses[local][0]).hexdigest()
+    bundle = app.imported_courses[_PORTABLE_ID]
+    assert local.stem == bundle.bundle_sha256 and bundle.source_file_sha256 == digest
+    first = home / "first-circle-lap.json"
+    previous = RunRecord.load(first).to_dict()
+    _setup_dialog(root, app, "restore", circle=True)
+    lap, record, receipt = _circle_lap(root, app, profile, runs, setup, digest)
+    assert previous["telemetry"] == record["telemetry"] and previous["result"] == record["result"]
+    old = dict(previous["settings"]["track"]["source_course"])
+    new = dict(record["settings"]["track"]["source_course"])
+    assert old.pop("loaded_bundle_file_sha256") == sha256((home / "trusted-circle.json").read_bytes()).hexdigest()
+    assert new.pop("loaded_bundle_file_sha256") == digest and old == new
+    snapshot = _edit_snapshot(runs)
+    report = _retained_lap_report(receipt.path, receipt.run_id, receipt.file_sha256, expected_bytes=receipt.byte_count)
+    assert report["status"] == "passed" and report["record_unchanged"] is True
+    assert report["file_sha256"] == receipt.file_sha256 and report["run_id"] == receipt.run_id
+    replay = report["replay"]
+    assert replay["replay_completed"] and replay["model_agreement"] and not replay["mismatch_reasons"]
+    assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 128
+    assert replay["run_id"] == receipt.run_id != previous["run_id"]
+    assert report["source_runtime_match"] is (not replay["provenance_warnings"])
+    metrics = replay["metrics"]
+    assert len(metrics) == 17 and all(m["passed"] and 0 <= m["maximum_absolute_error"] <= m["tolerance"]
+                                      for m in metrics)
+    assert _edit_snapshot(runs) == snapshot and _edit_snapshot(local.parent) == courses
+    assert _edit_snapshot(folder) == setups and _current_stamp(store) == garage
+    print("CIRCLE_REOPEN=" + json.dumps({
+        "restored": lap, "original_absent": True, "telemetry_identical": True, "replay": {
+            "run_id": replay["run_id"], "samples": replay["replayed_sample_count"], "metrics": len(metrics),
+            "max_errors": {m["name"]: m["maximum_absolute_error"] for m in metrics},
+            "tolerances": {m["name"]: m["tolerance"] for m in metrics},
+            "source_runtime_match": report["source_runtime_match"],
+        },
+    }))
+
+
 def _current_saves(root, app, mode):
     """Three real desktop launches, deliberately sequential under the same supervisor."""
     from dataclasses import asdict, replace
@@ -3128,6 +3410,7 @@ def _current_saves(root, app, mode):
         selected(profile)
     if mode == "--garage-current-reopen":
         assert len(prior) == 3
+        _circle_reopen(root, app, prior[1], runs)
         emit(reloaded_fields=len(CAR_INPUT_KEYS))
         return
 
@@ -3142,6 +3425,7 @@ def _current_saves(root, app, mode):
     first, second = other.list_profiles()
     assert first == prior[0] and second.setup() == loaded and first.profile_id != second.profile_id
     selected(second)
+    circle = _circle_write(root, app, second, runs, fill)
     lap, retained = _current_lap(root, app, runs, second)
     original = path.read_bytes()
     _current_prompt(root, app, "Cancelled", cancel=True)
@@ -3181,6 +3465,7 @@ def _current_saves(root, app, mode):
     previous, saved, external = other.list_profiles()
     assert previous == first and saved == second and external.setup() == stock
     assert app.saved_profiles == {p.profile_id: p for p in (first, second)}
+    _circle_refusals(root, app, second, runs, circle, retained)
     emit(lap=lap, messages=messages, second_sha256=sha256(original).hexdigest())
 
 
@@ -3556,7 +3841,7 @@ def _setup_home():
     return home
 
 
-def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None, inspect_list=None):
+def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None, inspect_list=None, circle=False):
     """Use the visible controls and the dialog's nested Tk event loop."""
     import tkinter as tk
 
@@ -3568,6 +3853,9 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=No
     _show_setting(app, {}, "setup", button)
     assert button.cget("text") == verb + " setup…" and button.cget("state") == "normal"
     course = next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID)
+    if circle:
+        course = next(c.label for c in app.course_options if c.course_id == _PORTABLE_ID)
+        dependency = (_PORTABLE_NAME, ("Saved: Current +75 kg", "128 cells", "max 0.5 m"))
     previous = app._run_input_signature(), app._car_baseline, app.saved_profiles.copy()
     cancel = case in ("save_cancel", "cancel", "dirty_cancel", "damaged")
     replies, errors = [], []
@@ -3665,6 +3953,8 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=No
         assert app.status_label.cget("text") == status and status.startswith(expected), (case, status)
         reason = {
             "missing": "missing", "changed_source": "source car", "missing_source": "source car",
+            "changed_course": "imported course has changed",
+            "ambiguous_course": "conflicts",
             "dirty_car": "car edits", "unfinished": "cell size",
         }
         if case in reason:
@@ -5917,13 +6207,40 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
     }, separators=(",", ":")))
 
 
+def _circle_files(directory, runs, proof):
+    """Retain stamps independently of both interpreters and the ordinary 392-cell CLI."""
+    setup = directory / "local/LapSim/centerline_setups" / (proof["setup_id"] + ".json")
+    course = runs.parent / "courses" / (proof["bundle_sha256"] + ".json")
+    assert not (directory / "original-circle.json").exists()
+    files = {
+        setup: setup.stem, course: proof["copy_sha256"],
+        directory / "trusted-circle.json": proof["original_sha256"],
+        directory / "prior-copy.json": proof["copy_sha256"],
+        directory / "competing.json": proof["changed_sha256"],
+        directory / "first-circle-lap.json": proof["original"]["file_sha256"],
+    }
+    stamps = {}
+    for path, digest in files.items():
+        pin = _current_stamp(path)
+        assert pin and sha256(pin[0]).hexdigest() == digest
+        stamps[path] = pin
+    assert _edit_snapshot(setup.parent) == {setup: stamps[setup]}
+    assert _edit_snapshot(course.parent) == {course: stamps[course]}
+    return stamps, json.loads(stamps[setup][0])["setup"]
+
+
 def _current_receipt(directory, run, script, payload, verify_lap):
     assert directory.name.startswith("lapsim-current-") and not list(directory.iterdir())
     path = directory / "local/LapSim/car_profiles.json"
     runs = directory / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
 
+    circle = {}
+
     def launch(role):
-        event = payload(run(script, "--garage-current-" + role), "CURRENT=")
+        output = run(script, "--garage-current-" + role)
+        event = payload(output, "CURRENT=")
+        if role in ("second", "reopen"):
+            circle.update(payload(output, "CIRCLE_WRITE=" if role == "second" else "CIRCLE_REOPEN="))
         state = _current_stamp(path)
         assert state is not None and state[1] == event["stamp"] and sha256(state[0]).hexdigest() == event["digest"]
         assert json.loads(state[0])["profiles"] == event["profiles"]
@@ -5940,13 +6257,31 @@ def _current_receipt(directory, run, script, payload, verify_lap):
     assert runs.resolve(strict=True) == runs and Path(lap["path"]) == runs / (lap["run_id"] + ".json")
     records, store = _edit_snapshot(runs), _current_stamp(path)
     assert set(records) == {Path(lap["path"])}
+    stamps, setup = _circle_files(directory, runs, circle)
+    assert circle["profile_id"] == second["profile_id"] == setup["profile_id"]
     reopened = launch("reopen")
     assert reopened["reloaded_fields"] == 7 and reopened["profiles"] == saved["profiles"]
+    restored = circle["restored"]
+    new_path = runs / (restored["run_id"] + ".json")
+    after = _edit_snapshot(runs)
+    pin = after.pop(new_path)
+    assert after == records and sha256(pin[0]).hexdigest() == restored["file_sha256"]
+    for field in ("cells", "channels", "telemetry_sha256", "lap_s", "kwh", "start_mps", "end_mps",
+                  "final_soc", "peak_mps", "distance_m"):
+        assert restored[field] == circle["original"][field], field
+    parked = directory / "restored-circle-lap.json"
+    assert not parked.exists()
+    new_path.rename(parked)
     assert _current_stamp(path) == store and _edit_snapshot(runs) == records
     report, _ = verify_lap(lap, directory / "current-replay.json")
     lap["replayed"], lap["metrics"] = report["replay"]["replayed_sample_count"], len(report["replay"]["metrics"])
     del lap["path"]
     assert _current_stamp(path) == store and _edit_snapshot(runs) == records
+    assert _current_stamp(parked) == pin and _circle_files(directory, runs, circle) == (stamps, setup)
+    print("PORTABLE_SETUP=" + json.dumps({
+        **circle, "inputs": setup["inputs"], "course_sha256": setup["course_sha256"],
+        "saved_car_sha256": setup["saved_car_sha256"], "telemetry_identical": True, "files_unchanged": True,
+    }, separators=(",", ":")))
     print("GARAGE_CURRENT=" + json.dumps({
         "first": first, "second": second, "external": external, "first_sha256": start["digest"],
         "second_sha256": saved["second_sha256"], "profile_sha256": reopened["digest"],

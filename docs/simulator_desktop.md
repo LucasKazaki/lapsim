@@ -73,6 +73,13 @@ import declares measured source-relative widths. See
 [Versioned course bundles](course_bundle_format.md) for source preparation,
 metadata, and numerical gates.
 
+Keep a trusted backup of your original import. **Restore setup** uses the
+validated local copy in the LapSim `courses` folder even if the original file
+has moved. If copies disagree on the same course ID and revision, none is
+selected. Compare the files with your backup. Move suspect copies out of
+`courses` and import the original again. Give changed content a new revision.
+Reimporting never replaces an occupied course file.
+
 The profile menu includes the Prius benchmark and unchanged repository model.
 When the local ENME408 evidence package is present in Downloads, it also
 offers two separate TREV5 working scenarios: geometry and geometry with the
