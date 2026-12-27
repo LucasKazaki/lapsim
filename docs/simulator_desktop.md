@@ -89,9 +89,10 @@ evidence, locators, model use, and caveats without changing the active car.
 
 Prius profile inputs are editable: vehicle mass, power-equivalent limit,
 wheelbase, tire radius, constant tire friction coefficient, drag area (`CdA`),
-and speed limit. Enter finite, positive numbers in the units shown. If
-a value is invalid, Run or Save identifies the field so you can correct it
-without retyping the other inputs. **Save current** creates another named local profile in
+and speed limit. Enter finite, positive numbers in the units shown. Run and
+Save check that the model can use these values. If a conversion fails, check
+the units and magnitude of your entries. Your other edits stay in place.
+**Save current** creates another named local profile in
 `%LOCALAPPDATA%\LapSim\car_profiles.json`; the file is outside the repository.
 The repository and source-backed profiles are read-only so source values and
 inherited model defaults remain distinguishable from edited assumptions.
@@ -270,12 +271,16 @@ accepts 0 through 100%. Grip must be positive and may exceed 100%.
 Cell size must be positive, within the course length and produce at most
 5,000 cells. All values must be finite and representable in the model.
 
-Use a single line of up to 512 printable characters for each percentage.
+Use one line of 1–512 printable characters for each numeric entry, including
+the seven editable car values. Ordinary spaces around a number are fine.
+If you paste from a table, remove tabs, line breaks and nonbreaking spaces.
+An invalid **Cell size (max)** or **Driver request** returns focus to that
+entry with an explanation in the status line. Correct it and try again.
+
+The grid uses the cell size rounded to the model’s floating-point precision.
 LapSim checks the driver request before rounding, so a value just above
 100% is rejected even if it would round to 100%. A nonzero percentage
-must remain nonzero when converted to a fraction. If the driver request
-is invalid, the status line explains the problem and the entry receives
-focus. Correct it and try the action again.
+must remain nonzero when converted to a fraction.
 
 Each snapshot has a separate SHA-256 filename under `centerline_setups`
 beside `car_profiles.json`. Changing a value or name creates a new file.

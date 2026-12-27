@@ -3842,7 +3842,7 @@ def _setup_home():
 
 
 def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None, inspect_list=None,
-                  circle=False, request=None):
+                  circle=False, request=None, cell_size=None):
     """Use the visible controls and the dialog's nested Tk event loop."""
     import tkinter as tk
 
@@ -3928,6 +3928,11 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=No
                     assert case == "save_cancel" and request in ("0", "75", "100")
                     assert f"Driver request {request}% · uniform grip 85%" in text.splitlines()
                     parts = (_SETUP_CAR, course, "785 cells", "0.25 m", f"{request}%", "85%", "1550.25")
+                if cell_size is not None:
+                    raw, count = cell_size
+                    assert case == "save_cancel" and request is None
+                    assert f"Centerline · {count} cells · max {raw} m" in text.splitlines()
+                    parts = (_SETUP_CAR, course, f"{count} cells", f"{raw} m", "75%", "85%", "1550.25")
                 for part in parts:
                     assert part in text, (case, part)
             assert (app._run_input_signature(), app._car_baseline, app.saved_profiles) == previous
@@ -4293,6 +4298,154 @@ def _driver_request_checks(root, app, runs, profile, setup, lap, save_preview):
     }
 
 
+def _cell_size_checks(root, app, runs, profile, setup, requests):
+    """Check each live entry point against the grid hint and the saved v1 setup."""
+    from math import ceil
+
+    start = time.monotonic()
+    key = "solver_step_m"
+    entry = app.entry_by_key[key]
+    hint, = (item for item in entry.master.winfo_children()
+             if item.winfo_class() == "Label" and str(item.cget("textvariable")) == str(app.cell_count_text))
+    store = app.profile_store.path
+    files = _current_stamp(store), _edit_snapshot(setup.parent), _edit_snapshot(runs)
+    saved = files[1][setup][0]
+    assert sha256(saved).hexdigest() == setup.stem == requests["setup_id"]
+    assert json.loads(saved)["format"] == "lapsim.centerline.v1"
+    record = runs / (requests["first_run_id"] + ".json")
+    assert sha256(files[2][record][0]).hexdigest() == requests["first_sha256"]
+    original = {k: v.get() for k, v in app.inputs.items()}
+    assert original == json.loads(saved)["setup"]["inputs"] and original[key] == "0.25"
+    launch = app.run_started_at, app._result_generation
+    baseline = app._car_baseline, app._setup_baseline
+    pair = ["prius_2026_le", profile.profile_id]
+    assert pair == requests["comparison"] and pair[0] != pair[1]
+    assert app.driving_mode_var.get() == "Centerline (default)"
+
+    def idle():
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert app._active_run_input_signature is None and (app.run_started_at, app._result_generation) == launch
+
+    def intact(raw):
+        idle()
+        assert (app._car_baseline, app._setup_baseline) == baseline
+        assert entry.get() == raw and {k: v.get() for k, v in app.inputs.items()} == {**original, key: raw}
+        assert app.profile_var.get() == app.profile_id_to_display[profile.profile_id]
+        assert [app.profile_display_to_id[v.get()] for v in (app.compare_a_var, app.compare_b_var)] == pair
+        assert app.saved_profiles[pair[1]] == profile
+        assert app._last_result is app.driver_playback is app._displayed_save_receipt is None
+        assert not app._displayed_run_records
+        assert (_current_stamp(store), _edit_snapshot(setup.parent), _edit_snapshot(runs)) == files
+
+    # The second budget case passes a whole-course length estimate, but not
+    # the real per-arc subdivision required for this synthetic loop.
+    coarse = ceil(app.track.length_m / 0.0391)
+    refined = sum(ceil(length / 0.0391) for length in app.track.cell_length_m)
+    assert coarse <= 5000 < refined == 5096
+    invalid_hint = "Enter a valid size within the 5,000-cell limit"
+    printable = "Use 1 to 512 printable characters for Cell size (max)."
+    positive = "Cell size (max) must be finite and above 0 m."
+    budget = "This Cell size (max) would exceed the 5000-cell compute cap."
+    controls = {
+        "run": (app.run_button, "Run one lap"), "step": (app.step_lap_button, "Step lap"),
+        "compare": (app.compare_button, "Run comparison"), "save": (app.save_setup_button, "Save setup…"),
+        "restore": (app.restore_setup_button, "Restore setup…"),
+    }
+    refused = {}
+    restore_preview = _setup_dialog(root, app, "cancel")
+    assert restore_preview == requests["restore_refused_preview"]
+    intact("0.25")
+    for raw, reason in (
+        ("0.5\u00a0", printable), ("0" * 510 + "0.5", printable),
+        ("1e-", "Enter a number for Cell size (max)."), ("NaN", positive), ("0", positive),
+        ("200", "Cell size (max) must be within the course length."), ("0.01", budget), ("0.0391", budget),
+    ):
+        _edit(entry, raw)
+        root.update()
+        assert hint.cget("text") == app.cell_count_text.get() == invalid_hint, raw
+        _fitted(hint, "invalid cell hint")
+        # Fail before invoking any worker control if the shared preflight disagrees.
+        try:
+            app._read_run_settings()
+        except ValueError as exc:
+            assert str(exc) == reason, (raw, str(exc))
+        else:
+            raise AssertionError(("Unexpectedly accepted cell size", raw))
+        signature = app._run_input_signature()
+        if not refused:
+            assert _setup_dialog(root, app, "cancel") == restore_preview
+            intact(raw)
+        feedback = {}
+        for action, (button, label) in controls.items():
+            if action == "save":
+                _show_setting(app, {}, "setup", button)
+            if action != "restore":
+                _fitted(button, action)
+            assert button.cget("text") == label and button.cget("state") == "normal"
+            writes = []
+            token = app.status_text.trace_add("write", lambda *_, log=writes: log.append(app.status_text.get()))
+            try:
+                if action == "restore":
+                    assert _setup_dialog(root, app, "cell_invalid") == restore_preview
+                else:
+                    button.invoke()
+                idle()
+            finally:
+                app.status_text.trace_remove("write", token)
+            root.update()
+            expected = ("Setup: " if action in ("save", "restore") else "") + reason
+            actual = app.status_text.get()
+            assert writes and writes[-1] == actual == expected, (raw, action, writes, actual)
+            assert app.status_label.cget("text") == actual and app._run_input_signature() == signature
+            assert hint.cget("text") == invalid_hint
+            _fitted(app.status_label, (action, "refusal"))
+            _fitted(entry, (action, "cell size"), natural=False)
+            # Tk's last focus request within this window, independent of OS activation.
+            assert root.focus_lastfor() is entry, (raw, action, root.focus_lastfor())
+            feedback[action] = actual
+            intact(raw)
+        refused[raw] = feedback
+
+    previews = {}
+    for raw, count in ((" 0.5 ", 392), (" 0.25 ", 785), ("0.25", 785)):
+        _edit(entry, raw)
+        root.update()
+        assert hint.cget("text") == app.cell_count_text.get() == f"Centerline grid: {count:,} cells"
+        _fitted(hint, "valid cell hint")
+        assert app._read_run_inputs() == (profile.setup(0.75), float(raw), 0.75)
+        previews[raw] = _setup_dialog(root, app, "save_cancel", cell_size=(raw, count))
+        intact(raw)
+    assert previews["0.25"] == requests["previews"]["75"] and len(set(previews.values())) == 3
+
+    # A draft that cannot be represented in a setup or instantiated by
+    # the vehicle model must also fail Save current before its name prompt.
+    garage = {}
+    for field, text, message in (
+        ("mass_kg", "1550.25\u00a0", "Mass (kg) must be a finite, positive number. "
+         "Use 1 to 512 printable characters for each car input."),
+        ("top_speed_kph", "5e-324", "Car inputs are outside the model range. Check speed, power and dimensions."),
+    ):
+        widget = app.entry_by_key[field]
+        _show_setting(app, {}, field, widget)
+        _edit(widget, text)
+        root.update()
+        status = _current_prompt(root, app, None, error=message)
+        assert widget.get() == text and status == "Garage save: " + message
+        garage[field] = [text, status]
+        _show_setting(app, {}, field, widget)
+        _edit(widget, original[field])
+        root.update()
+        intact("0.25")
+    return {
+        "setup_id": setup.stem, "first_run_id": record.stem, "first_sha256": requests["first_sha256"],
+        "comparison": pair, "refused": refused, "invalid_hint": invalid_hint, "previews": previews,
+        "restore_preview": restore_preview, "estimated_cells": coarse, "refined_cells": refined,
+        "garage_refused": garage,
+        "tk_focus_lastfor": key, "files_unchanged": True, "launch_unchanged": True, "cancel_kept_inputs": True,
+        "elapsed_ms": round((time.monotonic() - start) * 1000, 3),
+    }
+
+
 def _setup_session(root, app, saving):
     from dataclasses import asdict, replace
 
@@ -4350,6 +4503,8 @@ def _setup_session(root, app, saving):
         output.update(first=_setup_lap(root, app, profile, runs), save_cancelled=True, save_preview=preview)
         requests = _driver_request_checks(root, app, runs, profile, setup, output["first"], preview)
         print("REQUEST_CHECKS=" + json.dumps(requests, separators=(",", ":")))
+        cells = _cell_size_checks(root, app, runs, profile, setup, requests)
+        print("CELL_CHECKS=" + json.dumps(cells, separators=(",", ":")))
     else:
         output.update(_setup_restore(root, app, runs, profile, setup))
         assert configuration["inputs"] == {key: item.get() for key, item in app.inputs.items()}
@@ -6454,6 +6609,7 @@ def _setup_receipt(directory, run, script, payload, verify_lap):
     output = run(script, "--setup-save")
     first = payload(output, "SETUP_SESSION=")
     requests = payload(output, "REQUEST_CHECKS=")
+    cells = payload(output, "CELL_CHECKS=")
     garage = directory / "local/LapSim/car_profiles.json"
     setups = garage.parent / "centerline_setups"
     runs = directory / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
@@ -6495,6 +6651,13 @@ def _setup_receipt(directory, run, script, payload, verify_lap):
     print("DRIVER_REQUEST=" + json.dumps({
         **requests, "restored_run_id": restored["run_id"], "replayed": report["replay"]["replayed_sample_count"],
         "metrics": len(report["replay"]["metrics"]),
+    }, separators=(",", ":")))
+    for key in ("setup_id", "first_run_id", "first_sha256", "comparison"):
+        assert cells[key] == requests[key]
+    assert cells["previews"]["0.25"] == first["save_preview"]
+    print("CELL_SIZE=" + json.dumps({
+        **cells, "restored_run_id": restored["run_id"], "telemetry_sha256": restored["telemetry_sha256"],
+        "replayed": report["replay"]["replayed_sample_count"], "metrics": len(report["replay"]["metrics"]),
     }, separators=(",", ":")))
     print("SETUP_CLOSE_REVIEW=" + json.dumps({
         **rejected, "fresh_restore_replayed": report["replay"]["replayed_sample_count"],

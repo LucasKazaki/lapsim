@@ -236,7 +236,7 @@ def test_invalid_settings_block_both(desktop, key, value, reason):
     for action in (desktop._start_run, desktop._step_lap, desktop._start_comparison):
         ui.messagebox.showerror.reset_mock()
         action()
-        if key == "torque_request_percent":
+        if key in ("torque_request_percent", "solver_step_m"):
             _spy(ui.messagebox.showerror).assert_not_called()
             assert reason in desktop.status_text.get()
         else:
@@ -1011,6 +1011,184 @@ def test_centerline_setup_exclusive_and_detects_valid_json_tampering(desktop):
     with pytest.raises(ValueError):
         centerline_setup.read(d, path)
     assert path.read_bytes() == edited
+
+
+@pytest.mark.parametrize(("raw", "reason"), [
+    ("0.5\u00a0", "printable"),
+    ("0.5\t", "printable"),
+    ("0.5\n", "printable"),
+    ("", "printable"),
+    pytest.param("0" * 510 + "0.5", "printable", id="513-characters"),
+    ("1e-", "number"),
+    ("NaN", "finite"),
+    ("inf", "finite"),
+    ("0", "above 0"),
+    ("-1e-400", "above 0"),
+    ("200", "within the course length"),
+    ("0.0391", "5000-cell compute cap"),  # Ratio fits, but arc subdivision needs 5,096.
+    ("0.01", "5000-cell compute cap"),
+    ("5e-324", "5000-cell compute cap"),
+])
+def test_cell_size_refused_before_any_work_or_replacement(desktop, monkeypatch, raw, reason):
+    d = desktop
+    setup = ui.centerline_setup
+    path = setup.save(_setup_folder(d), "Control", setup.capture(d))
+    choice = (path, *setup.read(d, path))
+    saved = _file_snapshot(path)
+    ask_save, ask_exit = Mock(return_value=None), Mock(return_value=None)
+    monkeypatch.setattr(setup, "ask_save", ask_save)
+    monkeypatch.setattr(setup, "ask_restore", lambda *_: choice)
+    monkeypatch.setattr(setup, "ask_exit", ask_exit)
+    entry = d.entry_by_key["solver_step_m"] = Mock()
+    d.inputs["solver_step_m"].set(raw)
+    before = _setup_view(d)
+    d._update_cell_count_hint()
+    assert d.cell_count_text.get() == "Enter a valid size within the 5,000-cell limit"
+    for action in (d._start_run, d._step_lap, d._start_comparison, d._save_setup, d._restore_setup):
+        entry.reset_mock()
+        d.status_text.set("Waiting")
+        action()
+        message = d.status_text.get()
+        assert "Cell size (max)" in message and reason in message
+        assert message.startswith("Setup: ") == (action in (d._save_setup, d._restore_setup))
+        entry.focus_set.assert_called_once_with()
+        assert _setup_view(d) == before and d._lap_job is None and not d.run_in_progress
+    review = setup.ExitReview.start(d)
+    assert not review.plan(d) and review.choice is None
+    ask_exit.assert_called_once_with(d, None, d.status_text.get().removeprefix("Setup: "))
+    ask_save.assert_not_called()
+    _spy(ui.threading.Thread).assert_not_called()
+    _spy(ui.messagebox.showerror).assert_not_called()
+    assert list(path.parent.iterdir()) == [path] and _file_snapshot(path) == saved
+    assert not d.profile_store.path.exists() and not ui.default_run_directory().exists()
+
+
+@pytest.mark.parametrize(("raw", "cells"), [
+    (" 0.25 ", 785),
+    ("5e-1", 392),
+    ("0.5_0", 392),
+    pytest.param("0" * 509 + "0.5", 392, id="512-characters"),
+    ("195.39822368615580001", 392),  # Same binary value as the course length.
+])
+def test_cell_size_preserves_grid_and_raw_setup_text(desktop, raw, cells):
+    d = desktop
+    setup = ui.centerline_setup
+    d.inputs["solver_step_m"].set(raw)
+    d._update_cell_count_hint()
+    assert d.cell_count_text.get() == f"Centerline grid: {cells} cells"
+    assert d._read_run_inputs() == (DEFAULT, float(raw), 0.8)
+    setup.validate_current_run(d)
+    result = setup.capture(d)
+    assert result["cells"] == cells and result["inputs"]["solver_step_m"] == raw
+    path = setup.save(_setup_folder(d), "Grid", result)
+    assert setup.read(d, path) == ("Grid", result)
+
+
+@pytest.mark.parametrize("raw", [
+    "0.5\u00a0", "\t0.5", "0.5\n", pytest.param("0" * 510 + "0.5", id="513-characters"),
+    "1e-", "inf", "0", "0.01",
+])
+def test_cell_size_rejected_on_both_pose_grids(desktop, raw):
+    d = desktop
+    d.inputs["solver_step_m"].set(raw)
+    for source in (None, d.track):
+        with pytest.raises(ValueError, match="Cell size"):
+            d._read_pose_grid(source)
+    assert d.inputs["solver_step_m"].get() == raw
+
+
+def test_cell_size_pose_sources_keep_independent_limits(desktop):
+    d = desktop
+    d.inputs["solver_step_m"].set(" 200 ")
+    with pytest.raises(ValueError, match="within the course length"):
+        d._read_run_settings()
+    # The sampled path refines actual distances independently of coherent arcs.
+    for source, expected_track in ((None, d.track), (d.track, d.track.refine(ui.POSE_PREVIEW_MAX_CELL_M))):
+        step, track = d._read_pose_grid(source)
+        assert step == 200 and track == expected_track
+
+
+@pytest.mark.parametrize("key", CAR_INPUT_KEYS)
+@pytest.mark.parametrize("raw", [
+    "1\u00a0", "\t1", "1\n", pytest.param("0" * 512 + "1", id="513-characters"),
+])
+def test_garage_entry_shape_matches_setup_before_launch_or_copy(desktop, key, raw):
+    d = desktop
+    d.inputs[key].set(raw)
+    before = _setup_view(d)
+    with pytest.raises(ValueError, match="printable"):
+        d._read_run_inputs()
+    with pytest.raises(ValueError, match="printable"):
+        ui.centerline_setup.capture(d)
+    d._save_profile()
+    assert d.status_text.get().startswith("Garage save: ") and "printable" in d.status_text.get()
+    for action in (d._start_run, d._step_lap):
+        error = _spy(ui.messagebox.showerror)
+        error.reset_mock()
+        action()
+        error.assert_called_once()
+        assert "printable" in error.call_args.args[1]
+    _spy(ui.simpledialog.askstring).assert_not_called()
+    _spy(ui.threading.Thread).assert_not_called()
+    assert _setup_view(d) == before and not d.profile_store.path.exists()
+
+
+@pytest.mark.parametrize(("key", "raw"), [
+    ("top_speed_kph", "5e-324"),  # Positive but becomes zero when converted to m/s.
+    ("peak_power_kw", "1e308"),  # Finite but cannot be expressed in watts.
+    ("mass_kg", "1e-"),
+    ("tire_radius_m", "0"),
+])
+def test_garage_rejects_invalid_model_before_grid_or_copy(desktop, monkeypatch, key, raw):
+    d = desktop
+    setup = ui.centerline_setup
+    grid = Mock(wraps=setup.solver_track_for_course)
+    monkeypatch.setattr(setup, "solver_track_for_course", grid)
+    d.inputs[key].set(raw)
+    before = _setup_view(d)
+    with pytest.raises(ValueError):
+        setup.capture(d)
+    assert grid.call_count == 0
+    with pytest.raises(ValueError):
+        d._read_run_inputs()
+    d._save_profile()
+    assert d.status_text.get().startswith("Garage save: ")
+    _spy(ui.simpledialog.askstring).assert_not_called()
+    _spy(ui.threading.Thread).assert_not_called()
+    assert _setup_view(d) == before and not d.profile_store.path.exists()
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("bad", [
+    pytest.param(replace(DEFAULT, top_speed_kph=5e-324), id="speed-underflow"),
+    pytest.param(replace(DEFAULT, peak_power_kw=1e308), id="power-overflow"),
+])
+def test_garage_compare_only_checks_selected_models(desktop, side, bad):
+    d = desktop
+    saved = d.profile_store.save("Old copy", bad)
+    d._refresh_profile_menus()
+    prior = _file_snapshot(d.profile_store.path)
+    d.compare_a_var.set(d.profile_id_to_display[saved.profile_id if side == "A" else BASE])
+    d.compare_b_var.set(d.profile_id_to_display[saved.profile_id if side == "B" else BASE])
+    d._start_comparison()
+    error = _spy(ui.messagebox.showerror)
+    error.assert_called_once()
+    assert "Old copy" in error.call_args.args[1] and "model" in error.call_args.args[1]
+    _spy(ui.threading.Thread).assert_not_called()
+    # An unusable copy does not poison unrelated comparisons or editable values.
+    d.inputs["mass_kg"].set("1e-")
+    assert observe(d, PRIUS, compare=True) == expected(DEFAULT, None)
+    assert _file_snapshot(d.profile_store.path) == prior
+
+
+@pytest.mark.parametrize("key", CAR_INPUT_KEYS)
+def test_garage_preserves_valid_text_and_precise_values(desktop, key):
+    d = desktop
+    raw = ("  " + str(getattr(DEFAULT, key)) + " ").rjust(512)
+    d.inputs[key].set(raw)
+    assert d._read_run_inputs() == (DEFAULT, 1.0, 0.8)
+    assert ui.centerline_setup.capture(d)["inputs"][key] == raw
+    save(d, "Original", DEFAULT)
 
 
 @pytest.mark.parametrize(("raw", "message"), [
