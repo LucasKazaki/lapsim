@@ -3841,7 +3841,8 @@ def _setup_home():
     return home
 
 
-def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None, inspect_list=None, circle=False):
+def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None, inspect_list=None,
+                  circle=False, request=None):
     """Use the visible controls and the dialog's nested Tk event loop."""
     import tkinter as tk
 
@@ -3923,6 +3924,10 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=No
                          (_SETUP_CAR, course, "785 cells", "0.25 m", "75%", "85%", "1550.25"))
                 if dependency is not None:
                     parts = (course, "80%", "100%", *dependency[1])
+                if request is not None:
+                    assert case == "save_cancel" and request in ("0", "75", "100")
+                    assert f"Driver request {request}% · uniform grip 85%" in text.splitlines()
+                    parts = (_SETUP_CAR, course, "785 cells", "0.25 m", f"{request}%", "85%", "1550.25")
                 for part in parts:
                     assert part in text, (case, part)
             assert (app._run_input_signature(), app._car_baseline, app.saved_profiles) == previous
@@ -4165,6 +4170,129 @@ def _setup_restore(root, app, runs, profile, setup):
     }
 
 
+def _driver_request_checks(root, app, runs, profile, setup, lap, save_preview):
+    """Use the real controls on the just-saved lap before the fresh Restore process."""
+    start = time.monotonic()
+    key = "torque_request_percent"
+    entry = app.entry_by_key[key]
+    store = app.profile_store.path
+    files = _current_stamp(store), _edit_snapshot(setup.parent), _edit_snapshot(runs)
+    original = {k: v.get() for k, v in app.inputs.items()}
+    launch = app.run_started_at, app._result_generation
+    assert original[key] == "75" and launch[0] > 0
+    assert app.driving_mode_var.get() == "Centerline (default)"
+
+    def idle():
+        # Check before processing any queued results as well as after the Tk turn.
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert app._active_run_input_signature is None
+        assert (app.run_started_at, app._result_generation) == launch
+
+    def intact(raw):
+        idle()
+        assert entry.get() == raw and {k: v.get() for k, v in app.inputs.items()} == {**original, key: raw}
+        assert app.profile_var.get() == app.profile_id_to_display[profile.profile_id]
+        assert (_current_stamp(store), _edit_snapshot(setup.parent), _edit_snapshot(runs)) == files
+
+    def traces():
+        return [(line.get_label(), line.get_xydata().tobytes()) for line in app.speed_ax.lines]
+
+    app.tab_buttons["Analysis"].invoke()
+    root.update()
+    result, playback, receipt = app._last_result, app.driver_playback, app._displayed_save_receipt
+    assert result.completed and playback is not None and receipt.run_id == lap["run_id"]
+    assert any(len(line.get_xdata()) == _SETUP_CELLS for line in app.speed_ax.lines)
+    displayed = traces()
+    previews = {"75": _setup_dialog(root, app, "save_cancel", request="75")}
+    assert previews["75"] == save_preview
+    assert app.canvas_widget.winfo_viewable() and traces() == displayed
+    assert app._last_result is result and app.driver_playback is playback
+    assert app._displayed_save_receipt is receipt and app._displayed_run_records == (("Lap result", receipt.run_id),)
+    intact("75")
+
+    controls = {
+        "run": (app.run_button, "Run one lap"), "step": (app.step_lap_button, "Step lap"),
+        "compare": (app.compare_button, "Run comparison"), "save": (app.save_setup_button, "Save setup…"),
+    }
+    refused = {}
+    reveal = {}
+    pair = ["prius_2026_le", profile.profile_id]
+    for raw in ("100.000000000000001", "-1e-400", "1e-323", "1e-"):
+        _show_setting(app, {}, key, entry)
+        _edit(entry, raw)
+        root.update()
+        # A genuine edit retires the previous plot, but never its saved bytes.
+        assert app._last_result is app.driver_playback is app._displayed_save_receipt is None
+        assert not app._displayed_run_records
+        if not refused:
+            for menu, car in zip((app.compare_a_menu, app.compare_b_menu), pair, strict=True):
+                _fitted(menu, "Compare selector", natural=False)
+                _select(menu, app.profile_id_to_display[car])
+            root.update()
+            # Scroll the request away where the host has a constrained viewport.
+            bar = app.settings_scrollbar
+            for edge in (1.0, 0.0):
+                bar.tk.call(bar.cget("command"), "moveto", edge)
+                root.update_idletasks()
+                viewport = _rect(app.settings_canvas)
+                if _rect(entry)[1] < viewport[1] or _rect(entry)[3] > viewport[3]:
+                    reveal["before"] = [_rect(entry), viewport]
+                    break
+            assert "before" in reveal, "Expected request outside the scrolled viewport"
+        assert [app.profile_display_to_id[v.get()] for v in (app.compare_a_var, app.compare_b_var)] == pair
+        assert pair[0] != pair[1] and app.saved_profiles[pair[1]] == profile
+        signature = app._run_input_signature()
+        feedback = {}
+        reason = ("Finish the driver request entry." if raw == "1e-" else
+                  "Driver request must be representable from 0 to 100%.")
+        for action, (button, label) in controls.items():
+            if action == "save":
+                _show_setting(app, {}, "setup", button)
+            _fitted(button, action)
+            assert button.cget("text") == label and button.cget("state") == "normal"
+            writes = []
+            # Consecutive refusals can display identical text. Observe each real write.
+            token = app.status_text.trace_add("write", lambda *_, log=writes: log.append(app.status_text.get()))
+            try:
+                button.invoke()
+                idle()
+            finally:
+                app.status_text.trace_remove("write", token)
+            root.update()
+            expected = ("Setup: " if action == "save" else "") + reason
+            actual = app.status_text.get()
+            assert writes and writes[-1] == actual == expected, (raw, action, writes, actual)
+            assert app.status_label.cget("text") == actual and app._run_input_signature() == signature
+            _fitted(app.status_label, (action, "refusal"))
+            shown = _fitted(entry, (action, "request"), natural=False)
+            if not refused and action == "run":
+                reveal["after"] = [shown, _rect(app.settings_canvas)]
+            feedback[action] = actual
+            intact(raw)
+        refused[raw] = feedback
+
+    # The reviewed 75% setup must not replace the incomplete draft.
+    refused_preview = _setup_dialog(root, app, "request_invalid")
+    assert app.status_text.get() == "Setup: Finish the driver request entry."
+    intact("1e-")
+    for raw, fraction in (("0", 0.0), ("100", 1.0), ("75", 0.75)):
+        _show_setting(app, {}, key, entry)
+        _edit(entry, raw)
+        root.update()
+        assert app._read_run_inputs() == (profile.setup(fraction), 0.25, fraction)
+        if raw != "75":
+            previews[raw] = _setup_dialog(root, app, "save_cancel", request=raw)
+        intact(raw)
+    assert len(set(previews.values())) == 3
+    return {
+        "setup_id": setup.stem, "first_run_id": receipt.run_id, "first_sha256": receipt.file_sha256,
+        "telemetry_sha256": lap["telemetry_sha256"], "comparison": pair, "refused": refused,
+        "previews": previews, "restore_refused_preview": refused_preview, "reveal": reveal,
+        "elapsed_ms": round((time.monotonic() - start) * 1000, 3), "cancel_kept_plot": True,
+        "retired_after_edit": True, "files_unchanged": True, "launch_unchanged": True,
+    }
+
+
 def _setup_session(root, app, saving):
     from dataclasses import asdict, replace
 
@@ -4220,6 +4348,8 @@ def _setup_session(root, app, saving):
     if saving:
         assert preview and configuration["inputs"] == {key: item.get() for key, item in app.inputs.items()}
         output.update(first=_setup_lap(root, app, profile, runs), save_cancelled=True, save_preview=preview)
+        requests = _driver_request_checks(root, app, runs, profile, setup, output["first"], preview)
+        print("REQUEST_CHECKS=" + json.dumps(requests, separators=(",", ":")))
     else:
         output.update(_setup_restore(root, app, runs, profile, setup))
         assert configuration["inputs"] == {key: item.get() for key, item in app.inputs.items()}
@@ -6321,7 +6451,9 @@ def _review_receipt(directory, run, script, payload, verify_lap):
 def _setup_receipt(directory, run, script, payload, verify_lap):
     """Prove a second save even if deterministic record identities coincide."""
     assert directory.name.startswith("lapsim-setup-") and not list(directory.iterdir())
-    first = payload(run(script, "--setup-save"), "SETUP_SESSION=")
+    output = run(script, "--setup-save")
+    first = payload(output, "SETUP_SESSION=")
+    requests = payload(output, "REQUEST_CHECKS=")
     garage = directory / "local/LapSim/car_profiles.json"
     setups = garage.parent / "centerline_setups"
     runs = directory / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
@@ -6356,6 +6488,14 @@ def _setup_receipt(directory, run, script, payload, verify_lap):
     report, _ = verify_lap({**restored, "path": str(target)}, directory / "setup-replay.json")
     assert _edit_snapshot(runs) == records and (original.read_bytes(), original.stat().st_mtime_ns) == saved[path]
     assert _edit_snapshot(setups) == documents and _current_stamp(garage) == profiles
+    assert requests["setup_id"] == setup.stem and requests["previews"]["75"] == first["save_preview"]
+    assert requests["first_run_id"] == reference["run_id"] and requests["first_sha256"] == reference["file_sha256"]
+    assert requests["telemetry_sha256"] == restored["telemetry_sha256"]
+    assert requests["comparison"] == ["prius_2026_le", first["profile"]["profile_id"]]
+    print("DRIVER_REQUEST=" + json.dumps({
+        **requests, "restored_run_id": restored["run_id"], "replayed": report["replay"]["replayed_sample_count"],
+        "metrics": len(report["replay"]["metrics"]),
+    }, separators=(",", ":")))
     print("SETUP_CLOSE_REVIEW=" + json.dumps({
         **rejected, "fresh_restore_replayed": report["replay"]["replayed_sample_count"],
         "metrics": len(report["replay"]["metrics"]),

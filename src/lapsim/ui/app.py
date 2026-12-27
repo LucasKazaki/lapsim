@@ -1707,6 +1707,8 @@ class LapSimDesktop:
                     return
                 self._check_setup_form(before)
                 self._restore_reviewed_setup(folder, choice)
+        except centerline_setup.DriverRequestError as error:
+            self._show_driver_request_error(f"Setup: {error}")
         except ImportedCourseError as error:
             self.status_text.set(f"Setup: {error.status()}")
         except FileExistsError:
@@ -3072,23 +3074,32 @@ class LapSimDesktop:
         self._draw_plots(preserve_course_view=True)
         self._draw_driver_view()
 
+    def _show_driver_request_error(self, message: str) -> None:
+        self.status_text.set(message)
+        entry = self.entry_by_key.get("torque_request_percent")
+        if entry is None:
+            return
+        entry.focus_set()
+        canvas = self.settings_canvas
+        bounds = canvas.bbox("all")
+        top = entry.winfo_rooty() - canvas.winfo_rooty()
+        height = entry.winfo_height()
+        visible = canvas.winfo_height()
+        if bounds and bounds[3] > bounds[1] and (top < 0 or top + height > visible):
+            center = canvas.canvasy(top) + height / 2
+            canvas.yview_moveto((center - visible / 2 - bounds[1]) / (bounds[3] - bounds[1]))
+
     def _read_road_grip_multiplier(self) -> float:
-        try:
-            grip_percent = float(self.inputs["road_grip_percent"].get())
-        except ValueError as error:
-            raise ValueError("Enter a numeric assumed road grip percent.") from error
-        if not np.isfinite(grip_percent) or grip_percent <= 0.0:
-            raise ValueError("Assumed road grip must be finite and above 0%.")
-        return grip_percent / 100.0
+        return centerline_setup.road_grip_multiplier(self.inputs["road_grip_percent"].get())
 
     def _read_run_settings(self) -> tuple[float, float]:
+        torque_fraction = centerline_setup.driver_request_fraction(
+            self.inputs["torque_request_percent"].get()
+        )
         try:
-            torque_fraction = float(self.inputs["torque_request_percent"].get()) / 100.0
             solver_step_m = float(self.inputs["solver_step_m"].get())
         except ValueError as error:
             raise ValueError("Enter numeric driver request and Cell size (max) values.") from error
-        if not np.isfinite(torque_fraction) or not 0.0 <= torque_fraction <= 1.0:
-            raise ValueError("Driver request must be between 0 and 100%.")
         if not np.isfinite(solver_step_m) or not 0.0 < solver_step_m <= self.track.length_m:
             raise ValueError("Cell size (max) must be finite and within the course length.")
         if solver_cell_count_for_course(
@@ -3949,6 +3960,9 @@ class LapSimDesktop:
             road_grip_multiplier = self._read_road_grip_multiplier()
             ai_assumptions = self._read_ai_assumptions() if self._ai_mode_selected() else None
             ai_road = self._read_ai_road() if ai_assumptions is not None else None
+        except centerline_setup.DriverRequestError as error:
+            self._show_driver_request_error(str(error))
+            return
         except ValueError as error:
             messagebox.showerror("Check vehicle inputs", str(error), parent=self.root)
             return
@@ -4016,6 +4030,9 @@ class LapSimDesktop:
             second_id = self.profile_display_to_id[self.compare_b_var.get()]
             if first_id == second_id:
                 raise ValueError("Choose two different car profiles to compare.")
+        except centerline_setup.DriverRequestError as error:
+            self._show_driver_request_error(str(error))
+            return
         except (ValueError, KeyError) as error:
             messagebox.showerror("Check comparison", str(error), parent=self.root)
             return

@@ -78,27 +78,63 @@ def _number(text: str, label: str) -> float:
     return value
 
 
+class DriverRequestError(ValueError):
+    """A driver entry the operator can correct directly in the form."""
+
+
+def _check_text(key: str, text: object) -> None:
+    if isinstance(text, str) and 1 <= len(text) <= 512 and text.isprintable():
+        return
+    if key == "torque_request_percent":
+        raise DriverRequestError("Use 1 to 512 printable characters for driver request.")
+    if key == "road_grip_percent":
+        raise ValueError("Use 1 to 512 printable characters for road grip.")
+    raise ValueError("Expected complete, single-line Centerline inputs.")
+
+
+def driver_request_fraction(text: str) -> float:
+    """Bound the entered percentage exactly and retain the solver's float conversion."""
+    _check_text("torque_request_percent", text)
+    try:
+        fraction = float(text) / 100.0
+        entered = Decimal(text)
+    except (ValueError, InvalidOperation) as error:
+        raise DriverRequestError("Finish the driver request entry.") from error
+    if not isfinite(fraction):
+        raise DriverRequestError("Enter a finite driver request.")
+    # A value outside the range can round to an endpoint. A nonzero value
+    # can also vanish during either float conversion or division by 100.
+    if not 0 <= entered <= 100 or (fraction == 0 and not entered.is_zero()):
+        raise DriverRequestError("Driver request must be representable from 0 to 100%.")
+    return fraction
+
+
+def road_grip_multiplier(text: str) -> float:
+    _check_text("road_grip_percent", text)
+    try:
+        multiplier = float(text) / 100.0
+    except ValueError as error:
+        raise ValueError("Enter a numeric assumed road grip percent.") from error
+    if not isfinite(multiplier) or multiplier <= 0.0:
+        raise ValueError("Assumed road grip must be finite and above 0%.")
+    return multiplier
+
+
 def _settings(inputs: dict[str, str], length: float) -> tuple[float, float, float]:
     step = _number(inputs["solver_step_m"], "cell size")
-    percent = _number(inputs["torque_request_percent"], "driver request")
-    grip = _number(inputs["road_grip_percent"], "road grip")
+    request = driver_request_fraction(inputs["torque_request_percent"])
+    grip = road_grip_multiplier(inputs["road_grip_percent"])
     if not 0 < step <= length:
         raise ValueError("Cell size must be positive and within the course length.")
-    # Also bound the displayed percentage before binary64 rounding at 100.
-    if not 0 <= Decimal(inputs["torque_request_percent"]) <= 100 or (percent != 0 and percent / 100 == 0):
-        raise ValueError("Driver request must be representable from 0 to 100%.")
-    if grip / 100 <= 0:
-        raise ValueError("Road grip must be representable above 0%.")
-    return step, percent / 100, grip / 100
+    return step, request, grip
 
 
 def _check_inputs(inputs: Any, editable: bool) -> None:
     keys = (*CAR_INPUT_KEYS, *RUN_KEYS) if editable else RUN_KEYS
-    if not isinstance(inputs, dict) or inputs.keys() != set(keys) or any(
-        not isinstance(v, str) or not 1 <= len(v) <= 512 or not v.isprintable()
-        for v in inputs.values()
-    ):
+    if not isinstance(inputs, dict) or inputs.keys() != set(keys):
         raise ValueError("Expected complete, single-line Centerline inputs.")
+    for key in keys:
+        _check_text(key, inputs[key])
 
 
 def _resolve(app: LapSimDesktop, profile_id: str, course_id: str, inputs: dict[str, str]) -> Setup:
@@ -296,11 +332,14 @@ def publish(app: LapSimDesktop, folder: Path, name: str, setup: Setup) -> Path:
 
 
 def read(app: LapSimDesktop, path: Path) -> tuple[str, Setup]:
-    name, raw = _load(path)
     try:
+        name, raw = _load(path)
         rebuilt = _resolve(app, raw["profile_id"], raw["course_id"], raw["inputs"])
         if _encode(rebuilt) != _encode(raw):
             raise ValueError("Stored settings no longer match the car, course, grid or model.")
+    except DriverRequestError as error:
+        # A damaged file is not an error in the active form.
+        raise ValueError(f"Saved setup: {error}") from error
     except (ArithmeticError, KeyError, TypeError) as error:
         raise ValueError("Incomplete or out-of-range setup.") from error
     return name, rebuilt
