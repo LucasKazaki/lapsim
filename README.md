@@ -530,9 +530,19 @@ contains the original lap’s local path, ID, size and SHA-256.
 
 Keep the original receipt from a trusted source. Verification checks the exact
 lap bytes against its size, SHA-256 and run ID, then replays the recorded
-controls. It leaves your current results and inputs in place. The status shows
-sample and metric counts on success and reports source or runtime differences
-separately.
+controls. It leaves your current results and inputs in place. **Replay passed**
+means the recorded commands reproduced the checked metrics within tolerance.
+The status shows sample and metric counts, then compares the saved and current
+source commit, worktree state, Python, platform and dependencies.
+
+- **Different** lists fields with known, unequal values.
+- **Uncommitted** identifies which worktree had local edits.
+- **Unknown** marks missing or unusable information. For example, if the
+  recorded operating system differs and its release is missing, the status
+  reads **Different — platform · Unknown — other platform details**.
+
+These comparisons describe the recorded environments. They cannot confirm who
+created the files.
 
 For two laps from **Run comparison**, choose **Open comparison…**.
 A newly opened window fills in the current pair. Use **Copy IDs** to keep

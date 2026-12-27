@@ -245,6 +245,25 @@ def _original_lap_name(value: object, run_id: str) -> bool:
     return True
 
 
+def _receipt_provenance(match: bool, warnings: tuple[str, ...]) -> str:
+    from lapsim.experiments.lap_replay import _PROVENANCE_MESSAGES
+
+    if not warnings:
+        return "source and runtime match" if match is True else "Unknown — provenance"
+    remaining = set(warnings)
+    groups: dict[str, list[str]] = {"different": [], "uncommitted": [], "unknown": []}
+    for (group, member), message in _PROVENANCE_MESSAGES.items():
+        if message in remaining:
+            label = "Python" if member == "python" else member
+            if group == "unknown" and label in groups["different"]:
+                label = "other dependency versions" if member == "dependencies" else f"other {label} details"
+            groups[group].append(label)
+            remaining.remove(message)
+    if remaining:
+        groups["unknown"].append("provenance")
+    return " · ".join(f"{name.capitalize()} — {', '.join(labels)}" for name, labels in groups.items() if labels)
+
+
 def _verify_local_receipt(path: Path) -> str:
     """Check a receipt only against the matching file in this user's run directory."""
     return _verify_receipt(path, moved_lap=None)
@@ -308,10 +327,7 @@ def _verify_receipt(path: Path, *, moved_lap: Path | None) -> str:
             return "Replay failed · original lap missing or changed. Check the receipt and saved lap."
         return "Replay failed · check that the lap completed and the model versions agree."
     replay = report["replay"]
-    provenance = (
-        "source and runtime match" if report["source_runtime_match"] is True
-        else "source or runtime differs or could not be verified"
-    )
+    provenance = _receipt_provenance(report["source_runtime_match"], replay["provenance_warnings"])
     return (
         f"Replay passed · {replay['recorded_sample_count']} samples · "
         f"{len(replay['metrics'])} metrics · {provenance} · {run_id[:12]}"

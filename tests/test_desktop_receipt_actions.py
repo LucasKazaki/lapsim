@@ -138,6 +138,127 @@ def test_local_lap_failure_precedes_late_receipt_change(receipt, monkeypatch):
     assert not path.exists()
 
 
+@pytest.mark.parametrize("moved", [False, True], ids=["local", "moved"])
+@pytest.mark.parametrize(("case", "expected"), [
+    ("match", "source and runtime match"),
+    ("different", "Different — commit, Python, platform, dependencies"),
+    ("unknown", "Unknown — commit, saved worktree, dependencies"),
+    ("mixed", "Different — Python, platform · Uncommitted — saved worktree · Unknown — other platform details"),
+])
+def test_receipt_distinguishes_provenance(saved_laps, tmp_path, monkeypatch, moved, case, expected):
+    from lapsim.experiments import lap_replay
+    from lapsim.experiments.run_record import RunRecord
+
+    data = RunRecord.load(saved_laps["repository_baseline"]).to_dict()
+    data.pop("run_id")
+    source = data["configuration"]["base_profile_manifest"]
+    source.update(code_commit="1" * 40, dirty_worktree=False)
+    monkeypatch.setattr(lap_replay, "_code_identity", lambda: ("1" * 40, False))
+    if case == "different":
+        source["code_commit"] = "2" * 40
+        data["runtime"]["python"]["version"] = "3.6.0"
+        data["runtime"]["platform"]["machine"] = "other-machine"
+        data["runtime"]["dependencies"]["numpy"] = "1.7.0"
+    elif case == "unknown":
+        source.pop("code_commit")
+        source.pop("dirty_worktree")
+        data["runtime"]["dependencies"].pop("scipy")
+    elif case == "mixed":
+        source["dirty_worktree"] = True
+        data["runtime"]["python"]["version"] = "3.6.0"
+        data["runtime"]["platform"]["machine"] = "other-machine"
+        data["runtime"]["platform"]["release"] = None
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    data["run_id"] = sha256(canonical.encode()).hexdigest()
+    record = RunRecord._from_bytes(json.dumps(data).encode())
+    monkeypatch.setattr(app, "default_run_directory", lambda: tmp_path)
+    receipt = record.save_with_receipt(tmp_path / f"{record.run_id}.json")
+    sidecar = tmp_path / "receipt.json"
+    desktop._publish_lap_report(sidecar, app._receipt_fields(receipt))
+    selected = receipt.path.rename(tmp_path / "moved.json") if moved else receipt.path
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in (selected, sidecar)]
+    if moved:
+        status = app._verify_receipt(sidecar, moved_lap=selected)
+    else:
+        status = app._verify_local_receipt(sidecar)
+    assert status == f"Replay passed · 32 samples · 17 metrics · {expected} · {record.run_id[:12]}"
+    assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in (selected, sidecar)] == before
+
+
+@pytest.mark.parametrize("on_current", [False, True])
+@pytest.mark.parametrize("bad", [None, 0, False, {}, [], "", " ", "untrusted\nvalue"])
+def test_incomplete_runtime_is_not_a_known_difference(monkeypatch, on_current, bad):
+    from lapsim.experiments import lap_replay
+
+    first, second = lap_replay._runtime_identity(), lap_replay._runtime_identity()
+    incomplete = second if on_current else first
+    incomplete["python"]["implementation"] = bad
+    incomplete["platform"]["release"] = bad
+    incomplete["dependencies"]["scipy"] = bad
+    source = {"code_commit": "a" * 40, "dirty_worktree": False}
+    payload = {"configuration": {"base_profile_manifest": source}, "runtime": first}
+    monkeypatch.setattr(lap_replay, "_code_identity", lambda: ("a" * 40, False))
+    monkeypatch.setattr(lap_replay, "_runtime_identity", lambda: second)
+    warnings = lap_replay._provenance_warnings(payload)
+    assert app._receipt_provenance(False, warnings) == "Unknown — Python, platform, dependencies"
+
+
+def test_mixed_runtime_and_worktree_evidence(monkeypatch):
+    from lapsim.experiments import lap_replay
+
+    first, second = lap_replay._runtime_identity(), lap_replay._runtime_identity()
+    first["dependencies"]["scipy"] = "not a version"
+    first["dependencies"]["numpy"] = "1.7.0"
+    second["python"]["version"] = "not a version"
+    first["platform"] = ["unknown"]
+    source = {"code_commit": "not a commit", "dirty_worktree": 1}
+    payload = {"configuration": {"base_profile_manifest": source}, "runtime": first}
+    monkeypatch.setattr(lap_replay, "_code_identity", lambda: ("a" * 40, True))
+    monkeypatch.setattr(lap_replay, "_runtime_identity", lambda: second)
+    warnings = lap_replay._provenance_warnings(payload)
+    assert app._receipt_provenance(False, warnings) == (
+        "Different — dependencies · Uncommitted — current worktree · "
+        "Unknown — commit, saved worktree, Python, platform, other dependency versions"
+    )
+    assert app._receipt_provenance(False, ("unrecognized warning with private data",)) == "Unknown — provenance"
+    with pytest.raises(ValueError, match="runtime must be an object"):
+        lap_replay._provenance_warnings(dict(payload, runtime=[]))
+
+
+@pytest.mark.parametrize(("version", "known"), [
+    ("3.13garbage", False),
+    ("1.2.BAD", False),
+    ("1.7.1", True),
+    ("3.14.0b3", True),
+    ("3.15.0rc1", True),
+    ("2.5.0.post1", True),
+    ("1!2.3.4rc1.post2.dev3+linux.x86_64", True),
+])
+def test_runtime_version_shape(version, known):
+    from lapsim.experiments.lap_replay import _runtime_value_known
+
+    assert _runtime_value_known("python", "version", version) is known
+    assert _runtime_value_known("dependencies", "numpy", version) is known
+
+
+def test_recognize_release_versions_and_bound_malformed_data(monkeypatch):
+    from lapsim.experiments import lap_replay
+
+    first, second = lap_replay._runtime_identity(), lap_replay._runtime_identity()
+    for runtime in (first, second):
+        runtime["python"]["version"] = "3.15.0rc1"
+        runtime["dependencies"]["numpy"] = "2.4.0.dev35+git.abc123"
+    source = {"code_commit": "a" * 40, "dirty_worktree": False}
+    payload = {"configuration": {"base_profile_manifest": source}, "runtime": first}
+    monkeypatch.setattr(lap_replay, "_code_identity", lambda: ("a" * 40, False))
+    monkeypatch.setattr(lap_replay, "_runtime_identity", lambda: second)
+    assert not lap_replay._provenance_warnings(payload)
+    second["python"]["implementation"] = "PyPy"
+    second["python"]["version"] = "3." * 50000 + "!"
+    warnings = lap_replay._provenance_warnings(payload)
+    assert app._receipt_provenance(False, warnings) == "Different — Python · Unknown — other Python details"
+
+
 def _window():
     window = object.__new__(app.LapSimDesktop)
     window.root = Mock()

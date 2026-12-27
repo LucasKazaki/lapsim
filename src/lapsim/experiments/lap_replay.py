@@ -13,6 +13,7 @@ from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 from lapsim.core.controls import Controls
@@ -30,7 +31,7 @@ from vehicle_model import (
 )
 
 from .run_record import (
-    RUN_RECORD_SCHEMA_VERSION, RunRecord, _runtime_identity,
+    RUN_RECORD_SCHEMA_VERSION, RunRecord, _RUNTIME_DEPENDENCIES, _runtime_identity,
     _saved_cell_road_grip_multiplier, _saved_road_grip_multiplier,
     _validate_cell_grip_trace,
 )
@@ -353,27 +354,78 @@ def _validate_accepted_endpoint(
             match("accepted_state_of_charge", charge, values[-1])
 
 
+_RUNTIME_FIELDS = {
+    "python": ("implementation", "version"),
+    "platform": ("system", "release", "version", "machine"),
+    "dependencies": _RUNTIME_DEPENDENCIES,
+}
+
+# The report keeps its public warning strings. The receipt UI uses only these
+# field identifiers, never text supplied by a record.
+_PROVENANCE_MESSAGES = {
+    ("different", "commit"): "Current source commit differs from the saved run.",
+    ("unknown", "commit"): "Source commit is unavailable for the saved run or current checkout.",
+    ("uncommitted", "saved worktree"): "The saved worktree has uncommitted changes.",
+    ("unknown", "saved worktree"): "The saved worktree state is unavailable.",
+    ("uncommitted", "current worktree"): "The current worktree has uncommitted changes.",
+    ("unknown", "current worktree"): "The current worktree state is unavailable.",
+    **{("different", key): f"Current {key} differs from the saved run." for key in _RUNTIME_FIELDS},
+    **{("unknown", key): f"The {key} information is incomplete or unavailable." for key in _RUNTIME_FIELDS},
+}
+
+
+def _runtime_value_known(section: str, field: str, value: object) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= 512:
+        return False
+    if value != value.strip() or not value.isprintable():
+        return False
+    if section == "dependencies" or (section == "python" and field == "version"):
+        # Python and distribution versions start with a numeric release;
+        # platform versions are free-form OS build strings.
+        return re.fullmatch(
+            r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+"
+            r"(?:[._-]?(?:a|b|c|rc|alpha|beta|pre|preview)[._-]?[0-9]+)?"
+            r"(?:-[0-9]+|[._-]?(?:post|rev|r)[._-]?[0-9]+)?"
+            r"(?:[._-]?dev[._-]?[0-9]+)?"
+            r"(?:\+[a-z0-9]+(?:[._-][a-z0-9]+)*)?",
+            value, re.ASCII | re.IGNORECASE,
+        ) is not None
+    return True
+
+
 def _provenance_warnings(payload: Mapping[str, Any]) -> tuple[str, ...]:
-    warnings: list[str] = []
+    flags: set[tuple[str, str]] = set()
     configuration = _required_object(payload, "configuration", "configuration")
     source = _required_object(configuration, "base_profile_manifest", "base profile manifest")
     recorded_commit = source.get("code_commit")
-    recorded_dirty = source.get("dirty_worktree")
     current_commit, current_dirty = _code_identity()
-    if recorded_commit is None or current_commit is None:
-        warnings.append("Source commit is unavailable for the saved run or current checkout.")
+    if not all(isinstance(c, str) and re.fullmatch("[0-9a-f]{40}", c) for c in (recorded_commit, current_commit)):
+        flags.add(("unknown", "commit"))
     elif recorded_commit != current_commit:
-        warnings.append("Current source commit differs from the saved run.")
-    if recorded_dirty is not False:
-        warnings.append("The saved run used uncommitted or unknown source changes.")
-    if current_dirty is not False:
-        warnings.append("The current checkout has uncommitted or unknown source changes.")
+        flags.add(("different", "commit"))
+    for side, dirty in (("saved worktree", source.get("dirty_worktree")), ("current worktree", current_dirty)):
+        if dirty is True:
+            flags.add(("uncommitted", side))
+        elif dirty is not False:
+            flags.add(("unknown", side))
+
     recorded_runtime = _required_object(payload, "runtime", "runtime")
     current_runtime = _runtime_identity()
-    for key in ("python", "platform", "dependencies"):
-        if recorded_runtime.get(key) != current_runtime[key]:
-            warnings.append(f"Current {key} differs from the saved run.")
-    return tuple(warnings)
+    for key, member_names in _RUNTIME_FIELDS.items():
+        saved, current = recorded_runtime.get(key), current_runtime.get(key)
+        if not isinstance(saved, dict) or not isinstance(current, dict):
+            flags.add(("unknown", key))
+            continue
+        if saved.keys() != set(member_names) or current.keys() != set(member_names):
+            flags.add(("unknown", key))
+        # A missing member cannot hide a known difference in its sibling.
+        for field in member_names:
+            left, right = saved.get(field), current.get(field)
+            if not all(_runtime_value_known(key, field, v) for v in (left, right)):
+                flags.add(("unknown", key))
+            elif left != right:
+                flags.add(("different", key))
+    return tuple(message for tag, message in _PROVENANCE_MESSAGES.items() if tag in flags)
 
 
 def _metric(name: str, expected: float, actual: float, tolerance: float) -> LapReplayMetric:
