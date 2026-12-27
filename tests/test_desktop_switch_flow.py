@@ -16,6 +16,75 @@ import traceback
 import time
 
 
+# Keep the timed roles' samples in memory. Relay only a completed child's
+# fixed labels and durations after the supervisor's existing custody checks.
+_STARTUP = ("tk_import", "tk_create", "desktop_imports", "inputs", "desktop_init")
+_PHASE_ORDER = {
+    "child": _STARTUP + (
+        "first_idle", "opening_layout", "settings", "run_ui", "saved_checks",
+        "local_receipts", "moved_receipts", "step_stop", "step_holds", "resume_ui",
+        "switch_back", "lab_open", "short_save_ui", "lab_resize_close", "long_open",
+        "long_save_ui", "pending_open", "pending_close", "cleanup",
+    ),
+    "paired": _STARTUP + (
+        "first_update", "pair_open", "verify_ab", "report_checks", "refuse_incompatible",
+        "refuse_damaged", "reverse_setup", "verify_ba", "history_open", "first_history",
+        "refusals", "second_history", "cancel_a", "cancel_b", "journey_replay_ui",
+        "navigation", "draft_saves", "history_close", "cleanup",
+    ),
+    "draft-reopen": _STARTUP + (
+        "first_update", "lab_open", "history_open", "verify_match_ui", "inspect_match",
+        "verify_edit_ui", "inspect_edit", "cleanup",
+    ),
+}
+_TIMED_CHILD = (
+    __name__ == "__main__" and len(sys.argv) > 1
+    and sys.argv[1].startswith("--") and sys.argv[1][2:] in _PHASE_ORDER
+)
+_CLOCKS: list[tuple[str, int, int, int]] = []
+
+
+def _phase(label: str) -> None:
+    # Process CPU includes worker threads. Intervals that pump Tk include
+    # rendering, waits and checks; no inference of physical paint or focus.
+    if _TIMED_CHILD:
+        wall = time.monotonic_ns()
+        cpu = time.process_time_ns()
+        _CLOCKS.append((label, wall, cpu, time.monotonic_ns() - wall))
+
+
+def _publish_phases(role: str, output: str, started: float) -> None:
+    # Python 3.11+ on Windows and Linux shares the monotonic clock between
+    # processes. CPU deltas are strictly within the child and can exceed wall.
+    end = time.monotonic_ns()
+    prefix = "_DESKTOP_CLOCKS="
+    packet, = (line[len(prefix):] for line in output.splitlines() if line.startswith(prefix))
+    assert len(packet) <= 4096
+    samples = json.loads(packet)
+    labels = ("origin", *_PHASE_ORDER[role])
+    assert isinstance(samples, list) and len(samples) == len(labels)
+    for sample, expected in zip(samples, labels, strict=True):
+        assert isinstance(sample, list) and len(sample) == 4 and sample[0] == expected
+        assert all(type(value) is int and 0 <= value < 2**63 for value in sample[1:])
+
+    def ms(ns: int) -> float:
+        assert ns >= 0
+        return round(ns / 1_000_000, 3)
+
+    rows = [
+        [label, ms(wall - prior[1]), ms(cpu - prior[2])]
+        for prior, (label, wall, cpu, _) in zip(samples[:-1], samples[1:], strict=True)
+    ]
+    # launch includes interpreter and script startup. tail includes shutdown,
+    # pipe drain and custody checks. clock estimates sampling only (included
+    # in elapsed time); packet formatting and relay are not subtracted.
+    print("DESKTOP_PHASES=" + json.dumps(dict(
+        role=role, rows=rows, clock_ms=ms(sum(sample[3] for sample in samples)),
+        launch_ms=ms(samples[0][1] - round(started * 1_000_000_000)),
+        tail_ms=ms(end - samples[-1][1]),
+    ), separators=(",", ":")), flush=True)
+
+
 def _select(option, label: str) -> None:
     assert option.cget("state") == "normal"
     menu = option["menu"]
@@ -611,11 +680,13 @@ def _step_laps(root, app, runs, errors, ordinary, record, evidence):
     assert "Nothing saved" in app.status_text.get() and app._calculation_progress_mode == "stopped"
     assert app._last_result is app.driver_playback is app._displayed_save_receipt is None
     assert not app._displayed_run_records and app.progress_queue.empty() and not list(runs.iterdir())
+    _phase("step_stop")
 
     restarted, second = advance(5, 90)
     assert restarted is not cancelled and restarted.worker is not cancelled.worker
     assert first == second[:3] and cancelled.accepted is boundary
     assert frames[1]["heading_deg"] < 0 < frames[83]["heading_deg"] < frames[90]["heading_deg"]
+    _phase("step_holds")
     resume.invoke()
     cleared()
     assert not restarted.stepping and step.cget("state") == resume.cget("state") == "disabled"
@@ -811,6 +882,7 @@ def _lab_pair(root, app, errors):
     patch, = (w for w in lab._walk_widgets(lab.window)
               if isinstance(w, tk.Checkbutton) and w.cget("text") == "Enable low-grip rectangle")
     patch.invoke()
+    _phase("lab_open")
     lab.run_button.invoke()
     job = lab._comparison
     assert job is not None and job.worker is not None and lab.patch_enabled.get()
@@ -823,6 +895,7 @@ def _lab_pair(root, app, errors):
         time.sleep(0.01)
     assert lab._comparison is None and not job.worker.is_alive()
     assert job.result[3] is None and lab.settings is job.settings
+    _phase("short_save_ui")
     assert lab.settings.config.mass_kg == 320 and lab.view_notice.winfo_viewable()
     assert "Inputs changed" in lab.view_note.get()
     assert lab.canvas.get_tk_widget().winfo_viewable()
@@ -857,6 +930,7 @@ def _lab_pair(root, app, errors):
     assert lab.metric_values["airspeed"].get() == "17.000"
     _choose_lab_close(root, lab, "discard")
     assert lab._closed and not lab._view_traces and not lab.window.winfo_exists()
+    _phase("lab_resize_close")
 
     # One longer comparison with both patch edges inside the saved trajectory.
     # Keep the two short runs and the close-while-pending case independent.
@@ -874,6 +948,7 @@ def _lab_pair(root, app, errors):
                if isinstance(w, tk.Checkbutton) and w.cget("text") == "Enable low-grip rectangle")
     toggle.invoke()
     assert long_lab.patch_enabled.get() and long_lab.run_button.cget("state") == "normal"
+    _phase("long_open")
     long_lab.run_button.invoke()
     trip = long_lab._comparison
     assert trip is not None and trip.worker is not None and trip.settings.step_count == 800
@@ -885,6 +960,7 @@ def _lab_pair(root, app, errors):
         time.sleep(0.01)
     assert long_lab._comparison is None and not trip.worker.is_alive()
     assert trip.result[3] is None and long_lab.settings is trip.settings
+    _phase("long_save_ui")
     assert not long_lab.view_note.get() and long_lab.canvas.get_tk_widget().winfo_viewable()
     journey = directory / (trip.result[2] + ".json")
     assert journey != saved and journey.stem[:12] in long_lab.status.get()
@@ -900,6 +976,7 @@ def _lab_pair(root, app, errors):
     fresh, = (child for child in app._dynamics_labs if not child._closed)
     assert fresh.runs is None and not fresh.view_note.get() and not fresh.patch_enabled.get()
     change(fresh.maneuver_vars["duration_s"], "0.2", fresh)
+    _phase("pending_open")
     fresh.run_button.invoke()
     pending = fresh._comparison
     assert pending is not None and pending.worker is not None
@@ -911,6 +988,7 @@ def _lab_pair(root, app, errors):
     assert app._closed and fresh._closed and fresh._comparison is None
     assert not pending.worker.is_alive() and pending.result[3] is None
     assert not fresh._view_traces and not app._dynamics_labs
+    _phase("pending_close")
     assert saved.read_bytes() == before
     other = directory / (pending.result[2] + ".json")
     assert (journey.read_bytes(), journey.stat().st_mtime_ns) == original
@@ -1816,6 +1894,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         assert entry.get() == "325" and lab.settings is None and lab.runs is None
         assert lab.status.get() == prior_status and snapshot() == before
 
+    _phase("history_open")
     verify()
     first = _inspect_history(view, a)
     layout["summary"] = _history_layout(view, "summary", a.stem)
@@ -1876,6 +1955,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     draft = new_lab()
     copied = draft._read_settings()
     assert view.cursor is first_cursor and _grip_frame(view, saved_a, 14) == first["grip_map"][3]
+    _phase("first_history")
     removed = sha256(b"temporary missing selection").hexdigest()
     discarded = directory / (removed + ".json")
     with discarded.open("xb") as output:
@@ -1915,6 +1995,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         root.update()
         assert first_cursor.details.winfo_viewable() and first_cursor.clock.get() == clock
         assert first_cursor.details.get("1.0", "end-1c") == details
+    _phase("refusals")
     first_cursor.next_button.invoke()
     root.update()
     assert first_cursor.clock.get().startswith("Sample 15 / 20")
@@ -1945,6 +2026,7 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     old_files = set(directory.iterdir())
     choose_recent(journey_id)
     cancel_workers, attempts = [], []
+    _phase("second_history")
     for side in ("A", "B"):
         worker, attempt = _cancel_history(root, lab, view, errors, journey_id, side)
         cancel_workers.append(worker)
@@ -1961,9 +2043,11 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
         assert draft.source_run_id == a.stem and draft.settings is draft.runs is draft._comparison is None
         assert tuple(item for item in app._dynamics_labs if not item._closed) == (lab, draft)
         assert set(directory.iterdir()) == old_files and snapshot() == before
+        _phase("cancel_a" if side == "A" else "cancel_b")
     verify(timeout=40)
     assert view.canvas is not old_canvas and view.cursor is not old_cursor
     assert view.draft_button.cget("state") == "normal" and view.entry.get() == journey_id
+    _phase("journey_replay_ui")
     navigation = _navigation(root, view, journey, verify)
     navigation["unchanged_disabled"] = True
     layout["navigation"] = _history_layout(view, "jump after refusal", journey_id)
@@ -1974,7 +2058,9 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
     assert refusals == 7 and draft._read_settings() == copied
+    _phase("navigation")
     records = _save_draft(root, draft, errors, a, snapshot, before)
+    _phase("draft_saves")
     assert lab._read_settings() == original and original.config.mass_kg == 325 and entry.get() == "325"
     assert lab.settings is lab.runs is lab._comparison is None and lab.status.get() == prior_status
     print("DRAFT_SAVES=" + json.dumps({
@@ -2011,11 +2097,13 @@ def _lab_history(root, app, errors, journey_id, journey_sha):
 
 def _draft_reopen(root, source_id, source_sha, match_id, match_sha, edit_id, edit_sha):
     """An independent desktop must verify the exact two derived files and show their source."""
+    _phase("tk_create")
     import re
     import tkinter as tk
 
     from lapsim.experiments.dynamics_record import default_dynamics_run_directory
     from lapsim.ui.app import LapSimDesktop
+    _phase("desktop_imports")
 
     directory = default_dynamics_run_directory().resolve(strict=True)
     assert directory.is_relative_to(Path.cwd().resolve(strict=True))
@@ -2037,24 +2125,30 @@ def _draft_reopen(root, source_id, source_sha, match_id, match_sha, edit_id, edi
         root.quit()
 
     root.report_callback_exception = failed
+    _phase("inputs")
     app = LapSimDesktop(root)
+    _phase("desktop_init")
     root.update()
+    _phase("first_update")
     button, = (w for w in app._walk_widgets(root)
                if isinstance(w, tk.Button) and w.cget("text") == "Four-wheel lab")
     button.invoke()
     root.update()
     lab, = app._dynamics_labs
+    _phase("lab_open")
     lab.history_button.invoke()
     root.update()
     view = lab._history
     assert view is not None and view.window.winfo_viewable()
     _lab_window(view.window, "draft reopen")
     workers, verified = [], []
+    _phase("history_open")
     for rid in (match_id, edit_id):
         _edit(view.entry, rid)
         assert view.draft_button.cget("state") == "disabled"
         job = _draft_job(root, lab, view.verify_button, errors)
         workers.append(job.worker)
+        _phase("verify_match_ui" if rid == match_id else "verify_edit_ui")
         info = _inspect_history(view, paths[rid])
         assert info["run_id"] == rid and info["sha256"] == pins[rid]
         assert view.cursor.tabs.index("current") == 0 and view.draft_button.cget("state") == "normal"
@@ -2069,6 +2163,7 @@ def _draft_reopen(root, source_id, source_sha, match_id, match_sha, edit_id, edi
         verified.append({"run_id": rid, "sha256": info["sha256"], "source_id": source_id,
                          "report_sha256": info["report_sha256"]})
         assert set(directory.iterdir()) == files and snapshot() == prior
+        _phase("inspect_match" if rid == match_id else "inspect_edit")
     assert len(set(workers)) == 2 and all(not worker.is_alive() for worker in workers)
     view.window.tk.call(view.window.protocol("WM_DELETE_WINDOW"))
     assert not view.window.winfo_exists()
@@ -5746,10 +5841,12 @@ def _open_pair(root, app, expected_ids):
 
 def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
     """A fresh desktop after the writer and both individual replay processes exited."""
+    _phase("tk_create")
     import re
 
     from lapsim.experiments import default_run_directory
     from lapsim.ui.app import LapSimDesktop
+    _phase("desktop_imports")
 
     directory = default_run_directory().resolve(strict=True)
     assert directory.is_relative_to(Path.cwd().resolve(strict=True))
@@ -5774,8 +5871,11 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
         root.quit()
 
     root.report_callback_exception = failed
+    _phase("inputs")
     app = LapSimDesktop(root)
+    _phase("desktop_init")
     root.update()
+    _phase("first_update")
     view = _open_pair(root, app, ("", ""))
     controls = (*view.entries, *view.browse_buttons, view.verify_button, view.copy_button)
     workers = []
@@ -5822,7 +5922,9 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
         return view.report.get("1.0", "end-1c")
 
     _edit(view.entries[0], run_a)
+    _phase("pair_open")
     report = verify(run_b)
+    _phase("verify_ab")
     assert report.startswith("Comparison verified\n"), view.status.get()
     assert report.count("Provenance: ") == 2 and report.count(" · limit ") == 17
     assert "Original pairing is not authenticated" in report and "No physical telemetry" in report
@@ -5842,17 +5944,21 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
         assert f"Net energy: {result['pack_energy_kwh']:.6f} kWh" in report
         assert f"Finish: {result['ending_speed_mps']:.6f} m/s" in report
     assert report.count("392 samples · 17 metrics") == 2
+    _phase("report_checks")
     for refused, expected in ((baseline, "Incompatible laps"), (damaged, "missing or damaged")):
         assert verify(refused, expected) == report
         assert "Previous" in view.report_title.get()
         assert view.status.get().startswith("Verification failed"), view.status.get()
+        _phase("refuse_incompatible" if refused == baseline else "refuse_damaged")
     _edit(view.entries[1], run_b[:12])
     view.verify_button.invoke()
     assert app._lap_job is None and "Run B" in view.status.get()
     assert "Previous" in view.report_title.get() and view.report.get("1.0", "end-1c") == report
     # A retry in the same window must refresh the report, including its signs.
     _edit(view.entries[0], run_b)
+    _phase("reverse_setup")
     reversed_report = verify(run_a)
+    _phase("verify_ba")
     assert "Previous" not in view.report_title.get()
     assert reversed_report.index(run_b) < reversed_report.index(run_a)
     assert f"B − A: {-delta_s:+.6f} s · {-delta_kwh:+.6f} kWh" in reversed_report
@@ -5862,6 +5968,7 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
     history_started = time.monotonic()
     _lab_history(root, app, errors, journey_id, journey_sha)
     history_ms = round((time.monotonic() - history_started) * 1000, 3)
+    _phase("history_close")
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert app._closed and not app._owned_after_ids and not errors, errors
     assert len(set(workers)) == 4 and all(not worker.is_alive() for worker in workers)
@@ -6135,9 +6242,11 @@ def _verify_moved_lap(root, app, errors, receipt, control):
 
 
 def _exercise(root, *, stop_first=False) -> None:
+    _phase("tk_create")
     from lapsim.experiments import RunRecord, default_run_directory
     from lapsim.ui.app import LapSimDesktop
     from lapsim.ui.course_catalog import COURSE_OPTIONS, DEFAULT_COURSE_ID, SYNTHETIC_DEMO_COURSE_ID
+    _phase("desktop_imports")
 
     errors = []
 
@@ -6148,8 +6257,11 @@ def _exercise(root, *, stop_first=False) -> None:
     root.report_callback_exception = failed
     runs = default_run_directory().resolve()
     assert runs.is_relative_to(Path.cwd().resolve(strict=True)) and not list(runs.glob("*.json"))
+    _phase("inputs")
     app = LapSimDesktop(root)
+    _phase("desktop_init")
     root.update_idletasks()
+    _phase("first_idle")
     profiles = app.profile_id_to_display
     courses = {course.course_id: course.label for course in COURSE_OPTIONS}
     entries = app.entry_by_key
@@ -6170,6 +6282,7 @@ def _exercise(root, *, stop_first=False) -> None:
         root.update()
         assert not errors, errors
         _layout_state(app, evidence, "opening")
+        _phase("opening_layout")
 
     def reveal(key, widget):
         if not stop_first:
@@ -6216,6 +6329,7 @@ def _exercise(root, *, stop_first=False) -> None:
         _stop_active_lap(root, app, runs, errors)
         return
 
+    _phase("settings")
     app.run_button.invoke()
     job = app._lap_job
     assert app.run_in_progress and job is not None and job.kind == "single", errors
@@ -6240,6 +6354,7 @@ def _exercise(root, *, stop_first=False) -> None:
     assert all(control.cget("state") == "normal" for control in controls)
     assert mass.cget("state") == "disabled" and app._last_result.completed
     assert app.driver_playback is not None
+    _phase("run_ui")
     receipt = app._displayed_save_receipt
     assert receipt is not None and app._displayed_run_records == (("Lap result", receipt.run_id),)
     path = runs / f"{receipt.run_id}.json"
@@ -6269,13 +6384,17 @@ def _exercise(root, *, stop_first=False) -> None:
     # A matching ID alone cannot prove that Resume created a new save.
     control = Path.cwd() / "ordinary-lap"
     control.mkdir()
+    _phase("saved_checks")
     _verify_local_receipt_change(root, app, errors, receipt, control)
+    _phase("local_receipts")
     reference = _verify_moved_lap(root, app, errors, receipt, control)
     assert reference.read_bytes() == saved and not path.exists()
+    _phase("moved_receipts")
     receipt, locator, steps = _step_laps(root, app, runs, errors, receipt, record, evidence)
     assert receipt is not None
     assert path.read_bytes() == saved == reference.read_bytes()
     assert sha256(saved).hexdigest() == receipt.file_sha256 and not path.samefile(reference)
+    _phase("resume_ui")
 
     # A changed profile retires the open evidence and playback, never the file.
     app.saved_runs_button.invoke()
@@ -6292,6 +6411,7 @@ def _exercise(root, *, stop_first=False) -> None:
     _select(app.course_menu, courses[DEFAULT_COURSE_ID])
     root.update_idletasks()
     assert app.course_spec.course_id == DEFAULT_COURSE_ID and step.get() == "5"
+    _phase("switch_back")
     _lab_pair(root, app, errors)
     assert not errors, errors
     assert app._closed and not app._owned_after_ids
@@ -6418,7 +6538,7 @@ def _windows_supervisor():
         return facts
 
     def check(*, timed_out=False, role="startup", started=created, deadline=None,
-              child_exit=None, live=None):
+              child_exit=None, live=None, returned_id=None):
         nonlocal sequence
         if timed_out:
             # Terminate only this private Job, including its short-lived
@@ -6441,7 +6561,13 @@ def _windows_supervisor():
             receipt["live"] = live
         if not sole and members:
             extras = [pid for pid in members if pid != supervisor]
-            receipt["extra"] = [dict(slot=i, **observe(pid)) for i, pid in enumerate(extras)]
+            # Compare numbers from the first snapshot only. Reuse is possible;
+            # equality cannot establish process identity or continued life.
+            receipt["extra"] = [
+                dict(slot=i, same_returned_id=None if returned_id is None else pid == returned_id,
+                     **observe(pid))
+                for i, pid in enumerate(extras)
+            ]
             if deadline is not None and time.monotonic() + 0.05 < deadline:
                 time.sleep(0.05)
                 later, remaining = snapshot(started)
@@ -7997,7 +8123,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
                     child.kill()
                 raise
         if verify_job:
-            verify_job(role=role, started=started, deadline=deadline, child_exit=child.returncode, live=live)
+            verify_job(role=role, started=started, deadline=deadline, child_exit=child.returncode,
+                       live=live, returned_id=child.pid)
         if child.returncode == 1 and "--replay-retained-lap" in args:
             failure = json.loads(Path(args[-1]).read_bytes())
             print("Replay refusal", failure.get("failure"), failure.get("error_type"), flush=True)
@@ -8009,6 +8136,8 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
                 pass
             else:
                 raise AssertionError("Desktop process group still active")
+        if role in _PHASE_ORDER:
+            _publish_phases(role, out, started)
         return out
 
     def payload(output, prefix):
@@ -8343,8 +8472,10 @@ def test_desktop_switch_validate_retry_save_close(tmp_path: Path) -> None:
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("This regression requires assertions enabled")
+    _phase("origin")
     if sys.argv[1:] in (["--child"], ["--stop"]):
         import tkinter as tk
+        _phase("tk_import")
         desktop = tk.Tk()
         try:
             _exercise(desktop, stop_first=sys.argv[1] == "--stop")
@@ -8402,9 +8533,11 @@ if __name__ == "__main__":
         _read_pairs()
     elif len(sys.argv) == 7 and sys.argv[1] == "--paired":
         import tkinter as tk
+        _phase("tk_import")
         _reopen_comparison(tk.Tk(), *sys.argv[2:])
     elif len(sys.argv) == 8 and sys.argv[1] == "--draft-reopen":
         import tkinter as tk
+        _phase("tk_import")
         _draft_reopen(tk.Tk(), *sys.argv[2:])
     elif sys.argv[1:] == ["--create-child"]:
         import tkinter as tk
@@ -8444,3 +8577,7 @@ if __name__ == "__main__":
             _run(Path(temp))
     else:
         raise SystemExit("Run this file without arguments")
+
+    if _TIMED_CHILD:
+        _phase("cleanup")
+        print("_DESKTOP_CLOCKS=" + json.dumps(_CLOCKS, separators=(",", ":")), flush=True)
