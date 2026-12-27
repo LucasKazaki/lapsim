@@ -155,6 +155,11 @@ Choose **Restore setup…**, select the snapshot, check its preview and choose
 **Restore**, then **Run one lap**. Keep the original car and course available.
 [Try a 785-cell example](simulator_desktop.md#save-and-restore-a-centerline-setup).
 
+When closing, review Garage edits first, then changed Centerline settings,
+then any Four-wheel drafts. **Save setup** keeps the displayed car values
+alongside the run settings, even if you declined a separate Garage copy.
+**Cancel** at any prompt keeps the session open without applying the choices.
+
 **Delete saved** confirms the selected car by name. For an edited car, first
 choose **Save copy** under a new name or **Discard**. Cancel either prompt
 to keep both the saved car and the current inputs. Deleting a profile leaves

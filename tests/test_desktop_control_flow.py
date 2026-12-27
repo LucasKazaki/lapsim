@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import traceback
 from unittest.mock import patch
@@ -133,9 +134,45 @@ def _drive(root: tk.Tk, action: str) -> None:
         status = app.status_text.get()
         assert status.startswith("Replay passed · 392 samples · 17 metrics"), status
 
+    # The saved receipt belongs to a lap. Its setup is still unsaved.
+    decisions = []
+    folder = app.profile_store.path.parent / "centerline_setups"
+    if action == "save":
+        limit = time.monotonic() + 5
+
+        def discard_setup():
+            dialogs = [w for w in root.winfo_children()
+                       if isinstance(w, tk.Toplevel) and w.title() == "Unsaved Centerline setup"]
+            try:
+                if time.monotonic() >= limit:
+                    raise TimeoutError("Centerline Discard did not become ready")
+                if not dialogs or not dialogs[0].winfo_viewable() or dialogs[0].grab_current() is not dialogs[0]:
+                    root.after(15, discard_setup)
+                    return
+                dialog, = dialogs
+                discard, = (w for w in _descendants(dialog)
+                            if isinstance(w, tk.Button) and w.cget("text") == "Discard")
+                # On X11 the grab can precede the button's own map event.
+                if (not discard.winfo_viewable() or discard.winfo_width() < discard.winfo_reqwidth()
+                        or discard.winfo_height() < discard.winfo_reqheight()):
+                    root.after(15, discard_setup)
+                    return
+                assert discard.winfo_viewable() and discard.cget("state") == "normal"
+                decisions.append(discard.invoke())
+                assert not dialog.winfo_exists()
+            except (AssertionError, OSError, ValueError, tk.TclError):
+                # root.quit() alone cannot unwind a nested wait_window.
+                errors.append(traceback.format_exc())
+                for window in dialogs:
+                    if window.winfo_exists():
+                        window.tk.call(window.protocol("WM_DELETE_WINDOW"))
+
+        root.after(15, discard_setup)
     # Exercise the actual registered close action in both desktop processes.
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
     assert not errors, errors
+    assert len(decisions) == int(action == "save")
+    assert not list(folder.glob("*.json"))
     assert app._closed and not app._owned_after_ids
 
 

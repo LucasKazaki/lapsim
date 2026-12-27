@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
@@ -230,6 +230,78 @@ def read(app: LapSimDesktop, path: Path) -> tuple[str, Setup]:
     return name, rebuilt
 
 
+def run_text(app: LapSimDesktop) -> tuple[str, ...]:
+    """These controls are not part of a saved Garage car or a lab draft."""
+    return (app.course_spec.course_id, *(app.inputs[k].get() for k in RUN_KEYS))
+
+
+def _exit_form(app: LapSimDesktop) -> tuple[str, ...] | None:
+    if app._setup_baseline is None:
+        return None
+    return (*run_text(app), app.profile_var.get(), app.driving_mode_var.get())
+
+
+@dataclass
+class ExitReview:
+    """One decision for the exact form, including any pending car overrides."""
+
+    form: tuple[str, ...] | None
+    choice: Choice | None = None
+
+    @classmethod
+    def start(cls, app: LapSimDesktop) -> ExitReview:
+        return cls(_exit_form(app))
+
+    def plan(self, app: LapSimDesktop) -> bool:
+        self.check(app)
+        if self.form is None or run_text(app) == app._setup_baseline:
+            return True
+        error = ""
+        try:
+            setup = capture(app)
+        except (ArithmeticError, KeyError, OSError, TypeError, ValueError) as exc:
+            setup, error = None, str(exc)
+        decision = ask_exit(app, setup, error)
+        if decision is None:
+            return False
+        action, name = decision
+        if action == "discard":
+            return True
+        if action != "save" or setup is None:
+            return False
+        folder = app.profile_store.path.parent / "centerline_setups"
+        path = folder / (sha256(_document(name, setup)).hexdigest() + ".json")
+        self.choice = path, name.strip(), setup
+        return True
+
+    def check(self, app: LapSimDesktop) -> None:
+        if self.form != _exit_form(app):
+            raise ValueError("Centerline inputs changed. Close again to review them.")
+
+    def commit(self, app: LapSimDesktop) -> None:
+        """Run after all modal decisions, before the first unrelated write."""
+        self.check(app)
+        if self.choice is None:
+            return
+        path, name, setup = self.choice
+        if capture(app) != setup or path.parent != app.profile_store.path.parent / "centerline_setups":
+            raise ValueError("The car or course changed. Review the setup again.")
+        try:
+            save(path.parent, name, setup)
+        except FileExistsError:
+            # A previous attempt may have saved before another window vetoed
+            # teardown. Reuse only the exact original, never replace it.
+            pass
+        self.verify(app)
+
+    def verify(self, app: LapSimDesktop) -> None:
+        self.check(app)
+        if self.choice is not None:
+            path, name, setup = self.choice
+            if read(app, path) != (name, setup):
+                raise ValueError("Saved setup changed. Close again to review it.")
+
+
 def _summary(setup: Setup) -> str:
     from .app import CAR_FIELDS
 
@@ -266,7 +338,7 @@ def _show(view: tk.Text, message: str) -> None:
     view.configure(state="disabled")
 
 
-def _modal(app: LapSimDesktop, title: str, action: str, build):
+def _modal(app: LapSimDesktop, title: str, action: str, build, *, discard: bool = False):
     dialog = tk.Toplevel(app.root)
     accepted = None
     try:
@@ -286,8 +358,16 @@ def _modal(app: LapSimDesktop, title: str, action: str, build):
         def commit() -> None:
             nonlocal accepted
             accepted = selection()
-            dialog.destroy()
+            if accepted is not None:
+                dialog.destroy()
 
+        if discard:
+            def drop() -> None:
+                nonlocal accepted
+                accepted = ("discard", "")
+                dialog.destroy()
+
+            tk.Button(buttons, text="Discard", command=drop).pack(side="left")
         confirm.configure(command=commit)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
@@ -300,6 +380,38 @@ def _modal(app: LapSimDesktop, title: str, action: str, build):
         if dialog.winfo_exists():
             dialog.destroy()
     return accepted
+
+
+def ask_exit(app: LapSimDesktop, setup: Setup | None, error: str) -> tuple[str, str] | None:
+    def build(panel, confirm):
+        tk.Label(panel, text="Keep this setup before closing?").pack(anchor="w")
+        tk.Label(panel, text="Setup name").pack(anchor="w")
+        name = tk.Entry(panel, width=46)
+        name.pack(fill="x")
+        notice = tk.Label(panel, text="", wraplength=420, justify="left")
+        notice.pack(anchor="w")
+        view = _preview(panel)
+        if setup is None:
+            name.configure(state="disabled")
+            _show(view, f"Cannot save setup: {error}\n\nCancel to correct the form, or discard these settings.")
+        else:
+            _show(view, "Save setup keeps the car values shown below, even if you chose "
+                  "Discard in the Garage. It does not create a Garage car.\n\n" + _summary(setup))
+            confirm.configure(state="normal")
+
+        def choice():
+            if setup is None:
+                return None
+            try:
+                _document(name.get(), setup)
+            except ValueError as exc:
+                notice.configure(text=str(exc))
+                return None
+            return "save", name.get()
+
+        return choice
+
+    return _modal(app, "Unsaved Centerline setup", "Save setup", build, discard=True)
 
 
 def ask_save(app: LapSimDesktop, setup: Setup) -> str | None:
