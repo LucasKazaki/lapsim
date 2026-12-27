@@ -1384,3 +1384,154 @@ def test_delete_setup_new_reference_after_garage_staging_prevents_replacement(de
     assert not list(store.path.parent.glob(".car_profiles_*.tmp"))
     path, = _setup_folder(d).iterdir()
     assert centerline_setup.read(d, path) == ("Wet", setup)
+
+
+def _restore_picker(d, monkeypatch, exercise):
+    """Exercise the real Restore list and selection handlers without a Tk root."""
+    from lapsim.ui import centerline_setup
+
+    menu, confirm, view = Mock(), Mock(), Mock()
+    rows = []
+    menu.insert.side_effect = lambda _, text: rows.append(text)
+    menu.curselection.return_value = ()
+    monkeypatch.setattr(centerline_setup, "tk", NS(
+        Listbox=Mock(return_value=menu), Frame=Mock(), Label=Mock(), Scrollbar=Mock(),
+    ))
+    monkeypatch.setattr(centerline_setup, "_preview", lambda _: view)
+
+    def modal(app, title, action, build):
+        assert app is d and title == "Restore Centerline setup" and action == "Restore"
+        choose = build(Mock(), confirm)
+        event, changed = menu.bind.call_args.args
+        assert event == "<<ListboxSelect>>"
+
+        def select(row):
+            menu.curselection.return_value = (rows.index(row),) if row else ()
+            changed(None)
+            assert view.configure.call_args.kwargs["state"] == "disabled"
+            return confirm.configure.call_args.kwargs["state"], view.insert.call_args.args[1]
+
+        return exercise(rows, select, choose)
+
+    dialog = Mock(side_effect=modal)
+    monkeypatch.setattr(centerline_setup, "_modal", dialog)
+    d._restore_setup()
+    dialog.assert_called_once()
+
+
+def _unavailable_preview(result, filename):
+    state, body = result
+    assert state == "disabled"
+    assert body.startswith(f"Cannot restore this setup.\nUnavailable · {filename}\n")
+    assert "centerline_setups" in body and "backup" in body.lower()
+    assert "/" not in body and "\\" not in body.split("\n", 2)[2]
+
+
+@pytest.mark.parametrize("filename", ["unknown.json", "Other plan.JsOn", "UPPER.JSON"])
+def test_restore_only_renamed_file_matches_garage_without_opening_it(deletion, monkeypatch, filename):
+    from lapsim.ui import centerline_setup
+
+    d, source, _ = deletion
+    folder = _setup_folder(d)
+    path = centerline_setup.save(folder, "Wet", centerline_setup.capture(d))
+    path.rename(folder / filename)
+    (folder / "notes.txt").write_bytes(b"ignore")
+    before = _setup_view(d), {p: _file_snapshot(p) for p in folder.iterdir()}
+    reader = Mock(side_effect=AssertionError("Do not open unrecognized filenames"))
+    monkeypatch.setattr(centerline_setup.desktop, "_retained_bytes", reader)
+
+    def visit(rows, select, choose):
+        assert rows == [f"Unavailable · {filename}"]
+        _unavailable_preview(select(rows[0]), filename)
+        assert choose() is None
+
+    _restore_picker(d, monkeypatch, visit)
+    assert centerline_setup.review_deletion(folder, source.profile_id).unreadable == (filename,)
+    assert before == (_setup_view(d), {p: _file_snapshot(p) for p in folder.iterdir()})
+    reader.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["renamed", "damage", "missing-id", "directory"])
+def test_restore_valid_sibling_then_unavailable_revokes_preview(deletion, monkeypatch, case):
+    from lapsim.ui import centerline_setup
+
+    d, source, _ = deletion
+    folder = _setup_folder(d)
+    snapshot = centerline_setup.capture(d)
+    good = centerline_setup.save(folder, "Dry", snapshot)
+    if case == "directory":
+        bad = folder / ("f" * 64 + ".json")
+        bad.mkdir()
+    else:
+        other = snapshot.copy()
+        if case == "missing-id":
+            del other["profile_id"]
+        bad = centerline_setup.save(folder, "Wet", other)
+        if case == "renamed":
+            bad = bad.rename(folder / "Wet.JSON")
+        elif case == "damage":
+            bad.write_bytes(b"{")
+    before = _setup_view(d), _file_snapshot(good)
+    report = centerline_setup.review_deletion(folder, source.profile_id)
+    assert report.unreadable == (bad.name,) and report.matches == (("Dry", good.stem[:12]),)
+
+    def visit(rows, select, choose):
+        valid = f"{good.stem[:12]} · Dry"
+        blocked = f"Unavailable · {bad.name}"
+        assert sorted(rows) == sorted([valid, blocked])
+        assert select(valid)[0] == "normal" and choose() == (good, "Dry", snapshot)
+        _unavailable_preview(select(blocked), bad.name)
+        assert choose() is None
+        assert select(valid)[0] == "normal" and choose() == (good, "Dry", snapshot)
+        assert select(None)[0] == "disabled" and choose() is None
+
+    _restore_picker(d, monkeypatch, visit)
+    assert before == (_setup_view(d), _file_snapshot(good))
+
+
+@pytest.mark.parametrize("change", ["removed", "damaged", "source"])
+@pytest.mark.parametrize("commit", [False, True], ids=["reselect", "commit"])
+def test_restore_rechecks_open_choice_after_invalidation(deletion, monkeypatch, change, commit):
+    from lapsim.ui import centerline_setup
+
+    d, source, _ = deletion
+    folder = _setup_folder(d)
+    path = centerline_setup.save(folder, "Dry", centerline_setup.capture(d))
+    before = _setup_view(d)
+
+    def visit(rows, select, choose):
+        row, = rows
+        assert select(row)[0] == "normal"
+        if change == "removed":
+            path.rename(path.with_suffix(".backup"))
+        elif change == "damaged":
+            path.write_bytes(b"{")
+        else:
+            ProfileStore(d.profile_store.path).delete(source.profile_id)
+        if commit:
+            # Without a new selection event the desktop must reject the stale
+            # choice after the dialog closes, before replacing any inputs.
+            return choose()
+        _unavailable_preview(select(row), path.name)
+        assert choose() is None
+
+    _restore_picker(d, monkeypatch, visit)
+    assert _setup_view(d) == before
+    if commit:
+        assert d.status_text.get().startswith("Setup: ")
+        expected = {"removed": "missing", "damaged": "damaged", "source": "source car"}
+        assert expected[change] in d.status_text.get().lower()
+
+
+def test_restore_nonprinting_filename_never_reaches_widgets_verbatim(desktop, monkeypatch):
+    folder = _setup_folder(desktop)
+    folder.mkdir()
+    name = "name\u202eabc.json"
+    (folder / name).write_bytes(b"{}")
+
+    def visit(rows, select, choose):
+        assert rows == [f"Unavailable · {name!a}"]
+        _unavailable_preview(select(rows[0]), ascii(name))
+        assert choose() is None
+
+    _restore_picker(desktop, monkeypatch, visit)

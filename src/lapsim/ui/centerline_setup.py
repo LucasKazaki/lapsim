@@ -209,7 +209,19 @@ def save(folder: Path, name: str, setup: Setup) -> Path:
     return destination
 
 
+def _setup_files(folder: Path) -> list[Path]:
+    """Use the same discovery rules in Restore and the Garage deletion check."""
+    try:
+        _directory(folder)
+    except FileNotFoundError:
+        return []
+    return sorted(path for path in folder.iterdir() if path.name.casefold().endswith(".json"))
+
+
 def _load(path: Path) -> tuple[str, Setup]:
+    # Expose renamed entries in both lists without opening unrecognized names.
+    if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+        raise ValueError("The filename does not match the saved setup format.")
     raw = _snapshot(path)
     if path.name != sha256(raw).hexdigest() + ".json":
         raise ValueError("Damaged or renamed setup.")
@@ -220,6 +232,18 @@ def _load(path: Path) -> tuple[str, Setup]:
             raise ValueError("Unsupported setup format.")
     except (KeyError, RecursionError, TypeError, ValueError) as error:
         raise ValueError("Invalid setup file.") from error
+    source = setup.get("profile_id")
+    if setup.get("mode") != MODE or not isinstance(source, str) or not source.strip():
+        raise ValueError("Missing setup source.")
+    user_car = source.startswith("user:")
+    _check_inputs(setup.get("inputs"), user_car or source == "prius_2026_le")
+    digest = setup.get("saved_car_sha256")
+    if user_car:
+        if (not source[5:].strip() or not isinstance(digest, str)
+                or not re.fullmatch("[a-f0-9]{64}", digest)):
+            raise ValueError("Invalid saved car reference.")
+    elif digest is not None:
+        raise ValueError("Unexpected saved car reference.")
     return name, setup
 
 
@@ -247,34 +271,16 @@ class DeletionReview:
 
 def review_deletion(folder: Path, profile_id: str) -> DeletionReview:
     """Read source IDs even when a saved car or a course has since changed."""
-    try:
-        _directory(folder)
-    except FileNotFoundError:
-        return DeletionReview((), (), ())
     matches, unreadable, documents = [], [], []
-    for path in sorted(folder.iterdir()):
-        if not path.name.casefold().endswith(".json"):
-            continue
+    for path in _setup_files(folder):
         try:
             name, raw = _load(path)
-            source = raw.get("profile_id")
-            if raw.get("mode") != MODE or not isinstance(source, str) or not source.strip():
-                raise ValueError("Missing setup source.")
-            user_car = source.startswith("user:")
-            _check_inputs(raw.get("inputs"), user_car or source == "prius_2026_le")
-            digest = raw.get("saved_car_sha256")
-            if user_car:
-                if (not source[5:].strip() or not isinstance(digest, str)
-                        or not re.fullmatch("[a-f0-9]{64}", digest)):
-                    raise ValueError("Invalid saved car reference.")
-            elif digest is not None:
-                raise ValueError("Unexpected saved car reference.")
         except (OSError, ValueError):
             unreadable.append(path.name)
             continue
         # _load checked the full SHA-256 filename against the original bytes.
         documents.append(path.name)
-        if source == profile_id:
+        if raw["profile_id"] == profile_id:
             matches.append((name, path.stem[:12]))
     return DeletionReview(tuple(matches), tuple(unreadable), tuple(documents))
 
@@ -410,13 +416,16 @@ def _show(view: tk.Text, message: str) -> None:
     view.configure(state="disabled")
 
 
+def _unavailable(filename: str) -> str:
+    safe = filename if filename.isprintable() else ascii(filename)
+    return f"Unavailable · {safe}"
+
+
 def dependency_list(panel: tk.Widget, review: DeletionReview) -> tk.Text:
     view = _preview(panel)
     view.configure(height=6)
     rows = [f"{prefix} · {name}" for name, prefix in review.matches]
-    for filename in review.unreadable:
-        safe = filename if filename.isprintable() else ascii(filename)
-        rows.append(f"Unavailable · {safe}")
+    rows.extend(_unavailable(filename) for filename in review.unreadable)
     if review.unreadable:
         rows.append("\nCheck these files in centerline_setups against your backup before trying again.")
     _show(view, "\n".join(rows))
@@ -512,11 +521,7 @@ def ask_save(app: LapSimDesktop, setup: Setup) -> str | None:
 
 
 def ask_restore(app: LapSimDesktop, folder: Path) -> Choice | None:
-    try:
-        _directory(folder)
-    except FileNotFoundError:
-        raise ValueError("No saved Centerline setups yet.") from None
-    paths = sorted(p for p in folder.iterdir() if re.fullmatch(r"[0-9a-f]{64}\.json", p.name))
+    paths = _setup_files(folder)
     if not paths:
         raise ValueError("No saved Centerline setups yet.")
 
@@ -533,8 +538,9 @@ def ask_restore(app: LapSimDesktop, folder: Path) -> Choice | None:
             try:
                 label, _ = _load(path)
             except (OSError, ValueError):
-                label = "Unavailable"
-            menu.insert("end", f"{path.stem[:12]} · {label}")
+                menu.insert("end", _unavailable(path.name))
+            else:
+                menu.insert("end", f"{path.stem[:12]} · {label}")
         view = _preview(panel)
         choice: Choice | None = None
 
@@ -549,7 +555,10 @@ def ask_restore(app: LapSimDesktop, folder: Path) -> Choice | None:
             try:
                 name, setup = read(app, path)
             except (OSError, ValueError) as error:
-                _show(view, f"Cannot restore this setup. {error}")
+                reason = str(error) if isinstance(error, ValueError) else "The file is missing or unreadable."
+                _show(view, f"Cannot restore this setup.\n{_unavailable(path.name)}\n{reason}\n\n"
+                      "Check the original file and filename in centerline_setups against your backup. "
+                      "Keep the original car and course available.")
                 return
             _show(view, f"{name} · {path.stem[:12]}\n{_summary(setup)}\n"
                   "Restore replaces the car, course and run settings. Run again for updated plots.")
@@ -557,6 +566,7 @@ def ask_restore(app: LapSimDesktop, folder: Path) -> Choice | None:
             confirm.configure(state="normal")
 
         menu.bind("<<ListboxSelect>>", select)
+
         def selected() -> Choice | None:
             current = menu.curselection()
             if choice and current and paths[current[0]] == choice[0]:

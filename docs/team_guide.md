@@ -153,6 +153,8 @@ To repeat a Centerline scenario after a restart, use **Save setup…**.
 It keeps the car and edits, course, cell size, driver request and road grip.
 Choose **Restore setup…**, select the snapshot, check its preview and choose
 **Restore**, then **Run one lap**. Keep the original car and course available.
+For an **Unavailable** entry, select it to see the reason. Check the original
+file and its exact filename against your backup, or choose another setup.
 [Try a 785-cell example](simulator_desktop.md#save-and-restore-a-centerline-setup).
 
 When closing, review Garage edits first, then changed Centerline settings,
