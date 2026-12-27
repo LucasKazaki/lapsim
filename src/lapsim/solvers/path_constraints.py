@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from math import atan, isfinite
 from numbers import Integral, Real
 from operator import index
+from struct import pack
 
 import numpy as np
 from scipy.optimize import brentq
@@ -123,10 +124,22 @@ class PathSpeedConstraints:
         object.__setattr__(self, "braking_speed_ceiling_mps", braking)
 
 
+def _braking_key(
+    successor: float, limit: float, curvature: float, length: float, grip: float,
+) -> bytes | None:
+    """No coercion, tolerance or aliasing of positive and negative zero."""
+    values = successor, limit, curvature, length, grip
+    if not all(type(value) is float and isfinite(value) for value in values):
+        return None
+    return pack("!5d", *values)
+
+
 class PathConstraintSolver:
     """Precompute torque-profile-independent path speed ceilings."""
 
     _CYCLIC_SEAM_SAFETY_TOLERANCE_MPS = 1e-6
+    # Only set by replay on a fresh solver. Never a serialized solver setting.
+    _reuse_replay_bounds = False
 
     def __init__(
         self,
@@ -253,19 +266,47 @@ class PathConstraintSolver:
         ceilings = local_limits.copy()
         cell_lengths = track.cell_length_m
 
+        # During a passive replay this sweep reads no pending suspension
+        # estimates. A fresh seam evaluation below always rewrites them.
+        previous: list[tuple[bytes, float] | None] | None = None
+        if (
+            type(self) is PathConstraintSolver and self._reuse_replay_bounds
+            and progress_callback is None and cell_road_grip_multiplier is None
+            and track.cell_count <= 5000
+            and getattr(self._maximum_entry_speed_mps, "__func__", None) is _BUILTIN_ENTRY
+        ):
+            previous = [None for _ in range(track.cell_count)]
+
         for pass_number in range(1, index(self.maximum_passes) + 1):
             largest_change_mps = 0.0
             for cell_index in range(track.cell_count - 1, -1, -1):
                 if cell_road_grip_multiplier is not None:
                     vehicle.tire.road_grip_multiplier = cell_road_grip_multiplier[cell_index]
                 next_index = (cell_index + 1) % track.cell_count
-                reachable_speed_mps = self._maximum_entry_speed_mps(
-                    vehicle=vehicle,
-                    next_speed_mps=ceilings[next_index],
-                    local_speed_limit_mps=local_limits[cell_index],
-                    curvature_per_m=track.curvature_per_m[cell_index],
-                    cell_length_m=cell_lengths[cell_index],
-                )
+                key = prior = None
+                if previous is not None and type(vehicle.tire) is Tire:
+                    key = _braking_key(
+                        ceilings[next_index], local_limits[cell_index],
+                        track.curvature_per_m[cell_index], cell_lengths[cell_index],
+                        vehicle.tire.road_grip_multiplier,
+                    )
+                    prior = previous[cell_index]
+                if prior is not None and prior[0] == key:
+                    reachable_speed_mps = prior[1]
+                else:
+                    reachable_speed_mps = self._maximum_entry_speed_mps(
+                        vehicle=vehicle,
+                        next_speed_mps=ceilings[next_index],
+                        local_speed_limit_mps=local_limits[cell_index],
+                        curvature_per_m=track.curvature_per_m[cell_index],
+                        cell_length_m=cell_lengths[cell_index],
+                    )
+                    if previous is not None:
+                        previous[cell_index] = (
+                            (key, reachable_speed_mps)
+                            if key is not None and type(reachable_speed_mps) is float
+                            and isfinite(reachable_speed_mps) else None
+                        )
                 new_speed_mps = min(
                     ceilings[cell_index],
                     local_limits[cell_index],
@@ -548,6 +589,9 @@ class PathConstraintSolver:
             else:
                 upper_speed_mps = candidate_speed_mps
         return lower_speed_mps
+
+
+_BUILTIN_ENTRY = PathConstraintSolver._maximum_entry_speed_mps
 
 
 __all__ = [

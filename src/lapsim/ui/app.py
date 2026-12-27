@@ -210,7 +210,7 @@ def _original_lap_name(value: object, run_id: str) -> bool:
     """Check receipt syntax only. Never use this string for filesystem access."""
     import re
 
-    if not isinstance(value, str) or not value.isprintable():
+    if not isinstance(value, str):
         return False
     if value.startswith("/") and "\\" not in value:
         parts = value[1:].split("/")
@@ -227,7 +227,22 @@ def _original_lap_name(value: object, run_id: str) -> bool:
                 return False
     else:
         return False
-    return parts[-1] == f"{run_id}.json" and all(p not in ("", ".", "..") for p in parts)
+    if parts[-1] != f"{run_id}.json":
+        return False
+    for part in parts[:-1]:
+        if part in ("", ".", ".."):
+            return False
+        # The saver can write a nonbreaking space between words. Check the
+        # original characters in place, without folding them into ASCII spaces.
+        for i, char in enumerate(part):
+            if char.isprintable():
+                continue
+            if not (
+                char == "\u00a0" and 0 < i < len(part) - 1
+                and not part[i - 1].isspace() and not part[i + 1].isspace()
+            ):
+                return False
+    return True
 
 
 def _verify_local_receipt(path: Path) -> str:

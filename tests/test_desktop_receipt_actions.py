@@ -213,7 +213,10 @@ def test_close_during_replay_and_failure_preserve_results(receipt, monkeypatch):
     window._schedule_after.assert_called_once()
 
 
-@pytest.mark.parametrize("prefix", ["/another user's/λ/", "C:\\Users\\Team Lap\\λ\\"])
+@pytest.mark.parametrize("prefix", [
+    "/another user's/λ/", "C:\\Users\\Team Lap\\λ\\",
+    "/Lap\u00a0Data/runs/", "C:\\Lap\u00a0Data\\runs\\",
+])
 def test_moved_receipt_replays_only_explicit_file(comparison_files, tmp_path, monkeypatch, prefix):
     from lapsim.experiments.run_record import RunRecord
 
@@ -251,6 +254,10 @@ def test_moved_receipt_replays_only_explicit_file(comparison_files, tmp_path, mo
     None, 5, "", "/elsewhere/wrong.json", "relative/", "/a/../", "/a/./", "//host/",
     "/a\n/", "/a/\x00/", "/a\\b/", "file:///a/", "\\\\server\\share\\", "\\\\?\\C:\\",
     "C:relative\\", "C:\\..\\", "C:\\folder:stream\\", "C:\\aux.txt\\", "C:\\a.\\",
+    "/\u00a0Data/", "/Lap\u00a0/", "/Lap\u00a0Data/../", "C:\\\u00a0Data\\", "C:\\Lap\u00a0\\",
+    "C:\\Lap\u00a0Data\\NUL.txt\\", "/Lap\u00a0Data/a\nb/", "/Lap\u200bData/",
+    "/Lap\u2028Data/", "/Lap\u2029Data/", "/Lap\u202fData/", "/Lap\u3000Data/",
+    "/Lap \u00a0Data/", "/Lap\u00a0 Data/", "C:\\Lap\u00a0\u00a0Data\\",
 ])
 def test_moved_receipt_rejects_invalid_original_name(receipt, monkeypatch, original):
     path, fields = receipt
