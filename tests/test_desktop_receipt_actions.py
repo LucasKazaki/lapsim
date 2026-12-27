@@ -693,6 +693,10 @@ def test_verify_comparison_replays_both_and_detects_late_change(
     assert text.startswith("Comparison verified\n")
     assert "A · Prius" in text and "B · Baseline" in text
     assert text.count("392 samples · 17 metrics") == 2
+    assert text.count(
+        "Driver request: 80%\nRequested maximum cell length: 1 m\n"
+        "Assumed uniform road grip: 100%\n"
+    ) == 1
     assert text.count("Provenance:") == 2
     for metric in reports[a]["replay"]["metrics"]:
         line = next(line for line in text.splitlines() if line.startswith(metric["name"] + ":"))
@@ -777,6 +781,40 @@ def test_incompatible_pair_refused_before_replay(
     replay.assert_not_called()
 
 
+@pytest.mark.parametrize("request_fraction, length, grip, details", [
+    (0.75, 1.0, 1.0, "Driver request: A 80% · B 75%"),
+    (0.8, 5.0, 1.0, "Requested maximum cell length: A 1 m · B 5 m"),
+    (0.8, 1.0, 0.9, "Assumed uniform road grip: A 100% · B 90%"),
+    (0.8000000000000002, 1.0000000000000002, 0.9999999999999999,
+     ("Driver request: A 80% · B 80.00000000000002%\n"
+      "Requested maximum cell length: A 1 m · B 1.0000000000000002 m\n"
+      "Assumed uniform road grip: A 100% · B 99.99999999999999%")),
+])
+def test_comparison_identifies_saved_input_differences_before_replay(
+    comparison, comparison_files, tmp_path, monkeypatch, request_fraction, length, grip, details,
+):
+    from lapsim.experiments.run_record import _sha256_json
+
+    verify, a, _ = comparison
+    replay = Mock()
+    monkeypatch.setattr(desktop, "_retained_lap_report", replay)
+    payload = json.loads(comparison_files[1])
+    payload.pop("run_id")
+    settings = payload["settings"]
+    settings["driver"]["torque_request_fraction"] = request_fraction
+    settings["solver"]["requested_maximum_cell_length_m"] = length
+    settings["conditions"]["road_grip_multiplier"] = grip
+    requests = payload["telemetry"]["channels"]["endurance.torque_request_fraction"]
+    requests["values"] = [request_fraction] * len(requests["values"])
+    other = _sha256_json(payload)
+    path = tmp_path / f"{other}.json"
+    path.write_text(json.dumps(payload | {"run_id": other}), encoding="utf-8")
+    with pytest.raises(ValueError) as error:
+        verify(a, other)
+    assert str(error.value) == "Incompatible laps: saved values differ (not replayed).\n" + details
+    replay.assert_not_called()
+
+
 def test_pre_grip_v2_requires_the_whole_legacy_schema_on_both_sides(
     comparison, comparison_files, tmp_path,
 ):
@@ -807,6 +845,8 @@ def test_pre_grip_v2_requires_the_whole_legacy_schema_on_both_sides(
     old_a, old_b = map(legacy, comparison_files)
     text = verify(old_a, old_b)
     assert "Legacy v2" in text and "road grip not recorded" in text
+    assert "Driver request: 80%\nRequested maximum cell length: 1 m\n" in text
+    assert "Assumed uniform road grip:" not in text and "Replay assumes 1.0." in text
     assert text.count("392 samples · 16 metrics") == 2
     assert text.count(" · limit ") == 16 and "tire.road_grip_multiplier" not in text
     for pair in ((a, old_b), (old_a, b)):
