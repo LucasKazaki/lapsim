@@ -120,6 +120,9 @@ def main() -> int:
         [
             "/tmp/lapsim-semgrep/bin/semgrep",
             "scan",
+            # Avoid CPU contention that can trigger rule timeouts on shared runners.
+            "--jobs",
+            "1",
             "--config",
             "p/python",
             "--config",
