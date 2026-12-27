@@ -478,6 +478,74 @@ def _reject_before_model(saved_laps, tmp_path, monkeypatch, mutate, message):
     assert _file_snapshot(source) == original
 
 
+@pytest.mark.parametrize(("field", "fallback"), [
+    ("profile_id", "profile_id"), ("profile_label", "profile_name"),
+])
+@pytest.mark.parametrize("change", [
+    "selected", "settings", "missing-selected", "missing-setting",
+    "blank", "non-string", "wrong-fallback", "missing-fallback",
+])
+def test_replay_rejects_conflicting_profile_before_vehicle(
+    saved_laps, tmp_path, monkeypatch, field, fallback, change,
+):
+    from lapsim.experiments import lap_replay
+
+    def mutate(payload):
+        config, settings = payload["configuration"], payload["settings"]
+        selected = f"selected_{field}"
+        if change == "selected":
+            config[selected] = "another profile"
+        elif change == "settings":
+            settings[field] = "another profile"
+        elif change == "missing-selected":
+            del config[selected]
+        elif change == "missing-setting":
+            del settings[field]
+        elif change in ("blank", "non-string"):
+            settings[field] = config[selected] = "  " if change == "blank" else 7
+        else:
+            settings[field] = None
+            if change == "missing-fallback":
+                del config["base_profile_manifest"][fallback]
+            else:
+                config[selected] = "another profile"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("inconsistent saved profile reached vehicle restoration")
+
+    monkeypatch.setattr(lap_replay, "_restore_config", forbidden)
+    _reject_before_model(saved_laps, tmp_path, monkeypatch, mutate, field)
+
+
+@pytest.mark.parametrize("profile_id", [None, "user:copy"])
+@pytest.mark.parametrize("profile_label", [None, "Saved: edited Prius"])
+def test_replay_resolves_profile_fields_independently(tmp_path, profile_id, profile_label):
+    vehicle, manifest = build_vehicle("prius_2026_le")
+    vehicle.mass_kg += 10.0
+    track = SpatialTrack.from_track(
+        Track.from_segments([Curve(25.0, 2.0 * pi)]), maximum_cell_length_m=5.0,
+    )
+    result = run_one_lap(vehicle, track, torque_request_fraction=0.8)
+    settings = LapRunSettings.from_track(
+        track, track_id="short_closed_circle", solver_step_m=5.0,
+        solver_settings=path_solver_settings(vehicle), torque_request_fraction=0.8,
+        endurance_config=endurance_run_config(vehicle),
+        profile_id=profile_id, profile_label=profile_label,
+    )
+    path = capture_lap_run(
+        result, manifest, settings, actual_vehicle=vehicle,
+        user_overrides={"mass_kg": vehicle.mass_kg},
+    ).save(tmp_path / "selected.json")
+    before = _file_snapshot(path)
+    config = RunRecord.load(path).to_dict()["configuration"]
+    assert config["base_profile_manifest"]["profile_id"] == "prius_2026_le"
+    assert config["selected_profile_id"] == (profile_id or manifest.profile_id)
+    assert config["selected_profile_label"] == (profile_label or manifest.profile_name)
+    report = replay_lap_record(path)
+    assert report.replay_completed and report.model_agreement
+    assert _file_snapshot(path) == before
+
+
 @pytest.mark.parametrize(("changes", "message"), [
     ({"termination_reason": "vehicle stalled"}, "saved termination_reason must be 'completed'"),
     ({"termination_reason": None}, "saved termination_reason must be 'completed'"),
