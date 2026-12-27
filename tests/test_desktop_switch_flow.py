@@ -5629,6 +5629,141 @@ def _choose_moved_lap(root, app, case, sidecar, lap):
     assert not dialog.winfo_exists() and root.grab_current() is None
 
 
+@contextmanager
+def _observe_receipt_replay(app, selected, substitute, calls, reports):
+    """Swap one disposable sidecar on the second recorded control. Leave the solver untouched."""
+    from contextlib import ExitStack
+
+    from lapsim.desktop import _retained_lap_report
+    from lapsim.experiments.lap_replay import _RecordedCellControls
+
+    control = _RecordedCellControls.controls_at.__code__
+    report = _retained_lap_report.__code__
+
+    def owned():
+        job = app._lap_job
+        return job is not None and job.kind == "verify_receipt" and job.worker is threading.current_thread()
+
+    def step(code, offset):
+        if code is control and owned():
+            calls.append(threading.current_thread())
+            if len(calls) == 2 and substitute is not None:
+                substitute.replace(selected)
+
+    def finish(code, offset, result):
+        if code is report and owned():
+            reports.append(result)
+
+    monitor = getattr(sys, "monitoring", None)
+    if monitor is not None:
+        tool = monitor.PROFILER_ID
+        try:
+            monitor.use_tool_id(tool, "LapSim receipt observation")
+        except ValueError:
+            pass
+        else:
+            with ExitStack() as cleanup:
+                cleanup.callback(monitor.free_tool_id, tool)
+                for code, event, handler in (
+                    (control, monitor.events.PY_START, step),
+                    (report, monitor.events.PY_RETURN, finish),
+                ):
+                    monitor.register_callback(tool, event, handler)
+                    cleanup.callback(monitor.register_callback, tool, event, None)
+                    monitor.set_local_events(tool, code, event)
+                    cleanup.callback(monitor.set_local_events, tool, code, 0)
+                yield
+            return
+
+    # Python 3.11 or an occupied monitoring slot.
+    def profile(frame, event, result):
+        if event == "call" and frame.f_code is control:
+            step(control, 0)
+        elif event == "return" and frame.f_code is report:
+            finish(report, 0, result)
+
+    previous = threading.getprofile()
+    threading.setprofile(profile)
+    try:
+        yield
+    finally:
+        threading.setprofile(previous)
+
+
+def _verify_local_receipt_change(root, app, errors, receipt, control):
+    """Exercise the installed worker after file selection, without driving a native picker."""
+    from lapsim.desktop import _publish_lap_report
+    from lapsim.ui.app import _receipt_fields
+
+    def plot():
+        return tuple(tuple(line.get_xydata().tobytes() for line in ax.lines)
+                     for ax in (app.course_ax, app.speed_ax))
+
+    fields = _receipt_fields(receipt)
+    changed = ("1" if receipt.file_sha256[0] == "0" else "0") + receipt.file_sha256[1:]
+    selected = control / "selected.json"
+    substitute = control / "substitute.json"
+    original = control / "intact.json"
+    for sidecar in (selected, original):
+        _publish_lap_report(sidecar, fields)
+    _publish_lap_report(substitute, {**fields, "file_sha256": changed})
+    files = _edit_snapshot(control)
+    raw, altered = files[original][0], files[substitute][0]
+    assert raw == files[selected][0] and len(raw) == len(altered) and raw != altered
+    records = _edit_snapshot(receipt.path.parent)
+    assert list(records) == [receipt.path]
+    result, playback = app._last_result, app.driver_playback
+    inputs, charts = app._run_input_signature(), plot()
+    assert all(charts) and len(app.speed_ax.lines[0].get_xydata()) == 392
+    controls = (app.run_button, app.saved_runs_button, app.verify_lap_button, app.verify_moved_lap_button)
+    statuses, workers, maxima = {}, [], {}
+    for case, sidecar, replacement in (("swap", selected, substitute), ("retry", original, None)):
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert all(w.cget("state") == "normal" for w in controls)
+        calls, reports = [], []
+        until = time.monotonic() + 20
+        with _observe_receipt_replay(app, sidecar, replacement, calls, reports):
+            app._set_busy(True)
+            app._start_lap_worker("verify_receipt", target=app._calculate_receipt_check, args=(sidecar,))
+            job = app._lap_job
+            assert job is not None and job.kind == "verify_receipt" and app.run_in_progress
+            assert all(w.cget("state") == "disabled" for w in controls)
+            while app.run_in_progress and not errors and time.monotonic() < until:
+                root.update()
+                time.sleep(0.01)
+        assert not errors and app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert job.worker.ident is not None and not job.worker.is_alive() and calls == [job.worker] * 392
+        workers.append(job.worker)
+        report, = reports
+        assert report["status"] == "passed" and report["record_unchanged"] is True
+        assert report["run_id"] == receipt.run_id and report["file_sha256"] == receipt.file_sha256
+        assert report["record_bytes"] == receipt.byte_count
+        replay = report["replay"]
+        assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 392
+        maxima[case] = {m["name"]: m["maximum_absolute_error"] for m in replay["metrics"]}
+        assert len(maxima[case]) == 17 and all(m["passed"] for m in replay["metrics"])
+        status = statuses[case] = app.status_text.get()
+        assert job.terminal == ("verify_receipt", status, None) and app.status_label.cget("text") == status
+        if case == "swap":
+            assert status == "Replay failed · receipt missing or changed. Choose the original receipt again."
+        else:
+            assert status.startswith("Replay passed · 392 samples · 17 metrics · ")
+        assert all(w.cget("state") == "normal" for w in controls)
+        assert app._last_result is result and app.driver_playback is playback
+        assert app._displayed_save_receipt is receipt and app._displayed_run_records == (("Lap result", receipt.run_id),)
+        assert app._run_input_signature() == inputs and plot() == charts
+        assert _edit_snapshot(receipt.path.parent) == records
+        assert _edit_snapshot(control) == {original: files[original], selected: files[substitute]}
+    assert workers[0] is not workers[1] and maxima["swap"] == maxima["retry"]
+    print("LOCAL_RECEIPT=" + json.dumps({
+        "run_id": receipt.run_id, "file_sha256": receipt.file_sha256, "byte_count": receipt.byte_count,
+        "receipt_bytes": len(raw), "before_sha256": sha256(raw).hexdigest(),
+        "after_sha256": sha256(altered).hexdigest(), "replaced_on_control": 2,
+        "statuses": statuses, "workers_exited": len(workers), "max_errors": maxima["retry"],
+        "samples_per_replay": 392, "lap_unchanged": True, "plots_and_inputs_preserved": True,
+    }, separators=(",", ":")))
+
+
 def _verify_moved_lap(root, app, errors, receipt, control):
     """Drive the installed path-entry dialog while the original save is absent."""
     from lapsim.desktop import _publish_lap_report, _retained_destination
@@ -5833,6 +5968,7 @@ def _exercise(root, *, stop_first=False) -> None:
     # A matching ID alone cannot prove that Resume created a new save.
     control = Path.cwd() / "ordinary-lap"
     control.mkdir()
+    _verify_local_receipt_change(root, app, errors, receipt, control)
     reference = _verify_moved_lap(root, app, errors, receipt, control)
     assert reference.read_bytes() == saved and not path.exists()
     receipt, locator, steps = _step_laps(root, app, runs, errors, receipt, record, evidence)
@@ -7728,6 +7864,14 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     )
     maxima = {m["name"]: m["maximum_absolute_error"] for m in replay["metrics"]}
     assert len(maxima) == 17
+    local = payload(output, "LOCAL_RECEIPT=")
+    assert all(local[key] == receipt[key] for key in ("run_id", "file_sha256", "byte_count"))
+    assert local["before_sha256"] == moved["receipt_sha256"] != local["after_sha256"]
+    assert local["statuses"]["retry"] == moved["statuses"]["valid"]
+    assert local["max_errors"] == maxima and local["samples_per_replay"] == replay["replayed_sample_count"]
+    print("LOCAL_RECEIPT=" + json.dumps({
+        **local, "cli_matched": True, "source_runtime_match": report["source_runtime_match"],
+    }, separators=(",", ":")))
     print("MOVED_LAP=" + json.dumps({
         **moved, "cli_replayed": replay["replayed_sample_count"], "cli_max_errors": maxima,
         "source_runtime_match": report["source_runtime_match"], "provenance_warnings": warnings,

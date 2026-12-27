@@ -277,8 +277,16 @@ def _verify_receipt(path: Path, *, moved_lap: Path | None) -> str:
             raise ValueError("Invalid original lap filename")
         source = moved_lap
     report = _retained_lap_report(source, run_id, digest, expected_bytes=size)
-    if moved_lap is not None and _retained_bytes(path, 256 * 1024) != (data, stamp):
-        return "Replay failed · receipt changed. Choose both files again."
+    # Preserve an existing local lap failure. A passing replay also needs the
+    # original receipt bytes and file identity to survive the calculation.
+    if moved_lap is not None or report["status"] == "passed":
+        try:
+            unchanged = _retained_bytes(path, 256 * 1024) == (data, stamp)
+        except (OSError, ValueError):
+            unchanged = False
+        if not unchanged:
+            retry = "Choose both files again." if moved_lap is not None else "Choose the original receipt again."
+            return f"Replay failed · receipt missing or changed. {retry}"
     if report["status"] != "passed":
         reason = report.get("failure")
         if reason in ("read", "input_changed", "byte_count", "file_sha256", "run_id"):
