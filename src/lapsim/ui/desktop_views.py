@@ -7,6 +7,7 @@ module does not also construct or import the desktop.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -421,12 +422,105 @@ def build_run_controls(app: LapSimDesktop, parent: tk.Widget) -> None:
         parent, text="Verify saved lap…", font=ui.FONT, command=app._verify_saved_lap,
     )
     app.verify_lap_button.grid(row=7, column=0, sticky="ew", padx=(0, 4), pady=(5, 0))
+    app.verify_moved_lap_button = ui.tk.Button(
+        parent, text="Verify moved lap…", font=ui.FONT, command=app._verify_moved_lap,
+    )
+    app.verify_moved_lap_button.grid(row=7, column=1, sticky="ew", pady=(5, 0))
     app.open_comparison_button = ui.tk.Button(
         parent, text="Open comparison…", font=ui.FONT, command=app._open_comparison,
     )
-    app.open_comparison_button.grid(row=7, column=1, sticky="ew", pady=(5, 0))
+    app.open_comparison_button.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(3, 0))
     parent.grid_columnconfigure(0, weight=1)
     parent.grid_columnconfigure(1, weight=1)
+
+
+def choose_moved_lap(app: LapSimDesktop) -> tuple[Path, Path] | None:
+    """Collect two explicit choices without reading either file on the Tk thread."""
+    from . import app as ui
+
+    dialog = app.moved_lap_dialog = ui.tk.Toplevel(app.root)
+    selected = None
+    browsing = False
+
+    def browse(entry: tk.Entry, label: str) -> None:
+        nonlocal browsing
+        if browsing:
+            return
+        browsing = True
+        try:
+            name = ui.filedialog.askopenfilename(
+                parent=dialog, title=f"Choose {label.lower()}",
+                filetypes=(("JSON files", "*.json"), ("All files", "*")),
+            )
+            if name and dialog.winfo_exists():
+                entry.delete(0, "end")
+                entry.insert(0, name)
+                entry.xview_moveto(1.0)
+        finally:
+            browsing = False
+
+    def cancel() -> None:
+        if not browsing:
+            dialog.destroy()
+
+    def verify() -> None:
+        nonlocal selected
+        if browsing:
+            return
+        receipt = Path(app.moved_receipt_entry.get())
+        lap = Path(app.moved_lap_entry.get())
+        if not receipt.is_absolute() or not lap.is_absolute() or receipt == lap:
+            feedback.configure(text="Choose two different files or paste their full paths.")
+            return
+        selected = receipt, lap
+        dialog.destroy()
+
+    try:
+        dialog.withdraw()
+        dialog.title("Verify moved lap")
+        dialog.transient(app.root)
+        panel = ui.tk.Frame(dialog, padx=16, pady=14)
+        panel.pack(fill="both", expand=True)
+        panel.grid_columnconfigure(0, weight=1)
+        ui.tk.Label(
+            panel, text="Choose both files or paste their full paths. LapSim checks the "
+            "selected lap against the original receipt without opening the path in it.",
+            wraplength=440, justify="left", anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        def field(row: int, label: str) -> tk.Entry:
+            ui.tk.Label(panel, text=label, font=ui.FONT_BOLD).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(6, 2),
+            )
+            entry = ui.tk.Entry(panel, width=38, font=ui.FONT)
+            entry.grid(row=row + 1, column=0, sticky="ew")
+            ui.tk.Button(panel, text="Browse…", command=lambda: browse(entry, label)).grid(
+                row=row + 1, column=1, padx=(8, 0),
+            )
+            return entry
+
+        app.moved_receipt_entry = field(1, "Original receipt")
+        app.moved_lap_entry = field(3, "Saved lap")
+        feedback = ui.tk.Label(panel, anchor="w", justify="left", wraplength=440)
+        feedback.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 2))
+        actions = ui.tk.Frame(panel)
+        actions.grid(row=6, column=0, columnspan=2, sticky="e")
+        app.moved_verify_button = ui.tk.Button(actions, text="Verify", width=10, command=verify)
+        app.moved_verify_button.pack(side="left", padx=(0, 8))
+        app.moved_cancel_button = ui.tk.Button(actions, text="Cancel", width=10, command=cancel)
+        app.moved_cancel_button.pack(side="left")
+        dialog.bind("<Escape>", lambda _event: cancel())
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.deiconify()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        app.moved_receipt_entry.focus_set()
+        dialog.wait_window()
+        return selected
+    finally:
+        app.moved_lap_dialog = None
+        if dialog.winfo_exists():
+            dialog.destroy()
 
 
 def build_outputs(app: LapSimDesktop, parent: tk.Widget) -> None:

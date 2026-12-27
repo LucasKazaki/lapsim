@@ -518,11 +518,21 @@ this is an evidence viewer for saved model outputs.
 To check a completed **Centerline** lap after restarting, open **Saved run details**
 and choose **Save receipt…** before changing the inputs. Choose an unused filename
 on a local drive that supports hard links. Keep both files private. The receipt
-contains the original lap's local path, ID, size and SHA-256. It depends on the
-saved lap staying in the same user's run directory. Choose **Verify saved lap…**
-and select the receipt to replay the recorded controls without replacing the
-current display. The status shows sample and metric counts on success and
-reports source or runtime differences separately.
+contains the original lap’s local path, ID, size and SHA-256.
+
+- If the lap is still in your run directory, choose **Verify saved lap…**
+  and select the receipt.
+- If you moved or renamed the lap, choose **Verify moved lap…**. Browse for the
+  original receipt and the saved lap JSON separately, or paste both full paths.
+  Choose **Verify**. The receipt must describe an absolute Windows drive or
+  POSIX path ending in the original run ID and `.json`. LapSim checks that name
+  without opening the recorded path. The directory’s origin cannot be verified.
+
+Keep the original receipt from a trusted source. Verification checks the exact
+lap bytes against its size, SHA-256 and run ID, then replays the recorded
+controls. It leaves your current results and inputs in place. The status shows
+sample and metric counts on success and reports source or runtime differences
+separately.
 
 For two laps from **Run comparison**, choose **Open comparison…**.
 A newly opened window fills in the current pair. Use **Copy IDs** to keep

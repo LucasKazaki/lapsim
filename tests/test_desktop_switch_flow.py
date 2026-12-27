@@ -252,6 +252,7 @@ def _layout_state(app, evidence, name, *, cell=None, labels=None):
         "resume": app.resume_lap_button, "stop": app.stop_lap_button,
         "verify": app.verify_lap_button, "compare": app.open_comparison_button,
     }
+    _fitted(app.verify_moved_lap_button, (name, "verify moved lap"))
     row: dict = {
         "client": client, "frame": frame, "compact": app.compact_layout,
         "buttons": {key: _fitted(button, (name, key)) for key, button in controls.items()},
@@ -5579,6 +5580,124 @@ def _reopen_comparison(root, run_a, run_b, baseline, journey_id, journey_sha):
     )))
 
 
+def _choose_moved_lap(root, app, case, sidecar, lap):
+    import tkinter as tk
+
+    replies, failures = [], []
+
+    def answer():
+        dialog = app.moved_lap_dialog
+        try:
+            if dialog is None or not dialog.winfo_viewable() or dialog.grab_current() is not dialog:
+                root.after(15, answer)
+                return
+            entries = app.moved_receipt_entry, app.moved_lap_entry
+            buttons = app.moved_verify_button, app.moved_cancel_button
+            if not all(w.winfo_viewable() for w in (*entries, *buttons)):
+                root.after(15, answer)
+                return
+            assert dialog.title() == "Verify moved lap"
+            if case == "cancel":
+                app.moved_verify_button.invoke()
+                assert dialog.winfo_exists() and app._lap_job is None
+            for entry, path in zip(entries, (sidecar, lap), strict=True):
+                _fitted(entry, case, natural=False)
+                assert entry.get() == ""
+                _edit(entry, str(path))
+            for action, label in zip(buttons, ("Verify", "Cancel"), strict=True):
+                _fitted(action, label)
+                assert action.cget("text") == label and action.cget("state") == "normal"
+            replies.append(dialog)
+            (app.moved_cancel_button if case == "cancel" else app.moved_verify_button).invoke()
+        except (AssertionError, AttributeError, ValueError, tk.TclError) as exc:
+            failures.append(exc)
+            if dialog is not None and dialog.winfo_exists():
+                dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    def dismiss_stalled():
+        failures.append("Moved-lap dialog did not finish")
+        dialog = app.moved_lap_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.tk.call(dialog.protocol("WM_DELETE_WINDOW"))
+
+    root.after(15, answer)
+    guard = root.after(5000, dismiss_stalled)
+    app.verify_moved_lap_button.invoke()
+    root.after_cancel(guard)
+    assert not failures, (case, failures)
+    dialog, = replies
+    assert not dialog.winfo_exists() and root.grab_current() is None
+
+
+def _verify_moved_lap(root, app, errors, receipt, control):
+    """Drive the installed path-entry dialog while the original save is absent."""
+    from lapsim.desktop import _publish_lap_report, _retained_destination
+    from lapsim.ui.app import _receipt_fields
+
+    # Same encoder and exclusive publisher as Save receipt. No native picker.
+    fields = _receipt_fields(receipt)
+    original = _retained_destination(control / "original receipt.json")
+    _publish_lap_report(original, fields)
+    reference = receipt.path.rename(control / receipt.path.name)
+    assert json.loads(original.read_bytes()) == fields
+    # Preserve a well-formed receipt with the wrong identity, and a separate
+    # same-size lap differing only in JSON whitespace. Neither may replay.
+    stale = control / "stale.json"
+    other = ("1" if receipt.run_id[0] == "0" else "0") + receipt.run_id[1:]
+    _publish_lap_report(stale, {**fields, "run_id": other, "path": str(receipt.path.with_name(other + ".json"))})
+    changed = control / "changed.json"
+    data = reference.read_bytes()
+    assert len(data) == receipt.byte_count and sha256(data).hexdigest() == receipt.file_sha256
+    assert data.endswith(b"\n")
+    with changed.open("xb") as stream:
+        assert stream.write(data[:-1] + b" ") == len(data)
+    before = _edit_snapshot(control)
+    result, playback = app._last_result, app.driver_playback
+    button = app.verify_moved_lap_button
+    controls = (button, app.verify_lap_button, app.run_button, app.saved_runs_button)
+    assert button.cget("text") == "Verify moved lap…"
+    outcomes, workers = {}, []
+    for case, sidecar, lap in (("cancel", original, reference), ("stale", stale, reference),
+                               ("changed", original, changed), ("valid", original, reference)):
+        old_status = app.status_text.get()
+        assert not list(receipt.path.parent.iterdir())
+        assert all(w.cget("state") == "normal" for w in controls)
+        _choose_moved_lap(root, app, case, sidecar, lap)
+        if case == "cancel":
+            assert app.status_text.get() == old_status
+        else:
+            job = app._lap_job
+            assert app.run_in_progress and job is not None and job.kind == "verify_receipt"
+            assert all(w.cget("state") == "disabled" for w in controls)
+            workers.append(job.worker)
+            until = time.monotonic() + 20
+            while app.run_in_progress and not errors and time.monotonic() < until:
+                root.update()
+                time.sleep(0.01)
+            assert job.worker.ident is not None and not job.worker.is_alive()
+            status = app.status_text.get()
+            assert job.terminal == ("verify_receipt", status, None)
+            assert app.status_label.cget("text") == status
+            if case == "valid":
+                assert status.startswith("Replay passed · 392 samples · 17 metrics · ")
+                assert status.endswith(" · " + receipt.run_id[:12])
+            else:
+                assert status == "Replay failed · original lap missing or changed. Check the receipt and saved lap."
+            outcomes[case] = status
+        assert not errors and app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert all(w.cget("state") == "normal" for w in controls)
+        assert app._last_result is result and app.driver_playback is playback
+        assert app._displayed_save_receipt is receipt and app._displayed_run_records == (("Lap result", receipt.run_id),)
+        assert not list(receipt.path.parent.iterdir()) and _edit_snapshot(control) == before
+    assert len(set(workers)) == 3
+    print("MOVED_LAP=" + json.dumps({
+        "run_id": receipt.run_id, "file_sha256": receipt.file_sha256, "byte_count": receipt.byte_count,
+        "receipt_sha256": sha256(original.read_bytes()).hexdigest(), "cancel_preserved": True,
+        "original_absent": True, "inputs_unchanged": True, "workers_exited": len(workers), "statuses": outcomes,
+    }))
+    return reference
+
+
 def _exercise(root, *, stop_first=False) -> None:
     from lapsim.experiments import RunRecord, default_run_directory
     from lapsim.ui.app import LapSimDesktop
@@ -5714,7 +5833,7 @@ def _exercise(root, *, stop_first=False) -> None:
     # A matching ID alone cannot prove that Resume created a new save.
     control = Path.cwd() / "ordinary-lap"
     control.mkdir()
-    reference = path.rename(control / path.name)
+    reference = _verify_moved_lap(root, app, errors, receipt, control)
     assert reference.read_bytes() == saved and not path.exists()
     receipt, locator, steps = _step_laps(root, app, runs, errors, receipt, record, evidence)
     assert receipt is not None
@@ -7596,6 +7715,23 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
     assert not path.samefile(reference) and path.read_bytes() == reference.read_bytes()
     assert steps["run_id"] == report["run_id"]
     assert steps["ordinary_sha256"] == steps["file_sha256"] == report["file_sha256"]
+    # The normal and stepped runs are byte-identical. Cross-check the actual
+    # moved-lap status against the independent CLI replay of those same bytes.
+    moved = payload(output, "MOVED_LAP=")
+    assert all(moved[key] == receipt[key] for key in ("run_id", "file_sha256", "byte_count"))
+    replay = report["replay"]
+    warnings = replay["provenance_warnings"]
+    assert report["source_runtime_match"] is (not warnings)
+    provenance = "source or runtime differs or could not be verified" if warnings else "source and runtime match"
+    assert moved["statuses"]["valid"] == (
+        f"Replay passed · 392 samples · 17 metrics · {provenance} · {receipt['run_id'][:12]}"
+    )
+    maxima = {m["name"]: m["maximum_absolute_error"] for m in replay["metrics"]}
+    assert len(maxima) == 17
+    print("MOVED_LAP=" + json.dumps({
+        **moved, "cli_replayed": replay["replayed_sample_count"], "cli_max_errors": maxima,
+        "source_runtime_match": report["source_runtime_match"], "provenance_warnings": warnings,
+    }, separators=(",", ":")))
     locator = payload(output, "LAP_LOCATOR=")
     assert locator["run_id"] == report["run_id"] and locator["file_sha256"] == report["file_sha256"]
     evidence = payload(output, "LAP_LAYOUT=")

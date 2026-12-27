@@ -206,8 +206,37 @@ def _receipt_fields(receipt: RunSaveReceipt) -> dict[str, str | int]:
     }
 
 
+def _original_lap_name(value: object, run_id: str) -> bool:
+    """Check receipt syntax only. Never use this string for filesystem access."""
+    import re
+
+    if not isinstance(value, str) or not value.isprintable():
+        return False
+    if value.startswith("/") and "\\" not in value:
+        parts = value[1:].split("/")
+    elif re.match(r"[A-Za-z]:\\", value):
+        parts = value[3:].split("\\")
+        for part in parts:
+            if (
+                part.endswith((" ", ".")) or re.search(r'[:/<>|"?*]', part)
+                or re.fullmatch(
+                    r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]",
+                    part.partition(".")[0].rstrip(), re.IGNORECASE,
+                )
+            ):
+                return False
+    else:
+        return False
+    return parts[-1] == f"{run_id}.json" and all(p not in ("", ".", "..") for p in parts)
+
+
 def _verify_local_receipt(path: Path) -> str:
-    """Run the CLI's retained-lap check against a local save, never a supplied path."""
+    """Check a receipt only against the matching file in this user's run directory."""
+    return _verify_receipt(path, moved_lap=None)
+
+
+def _verify_receipt(path: Path, *, moved_lap: Path | None) -> str:
+    """Replay the retained snapshot with the original size, digest and run ID."""
     import re
     from lapsim.desktop import _invalid_retained_name, _retained_bytes, _retained_lap_report
     from lapsim.experiments.run_record import _MAX_RUN_RECORD_BYTES
@@ -218,9 +247,14 @@ def _verify_local_receipt(path: Path) -> str:
             raise ValueError("Duplicate receipt key")
         return fields
 
+    if moved_lap is not None and (
+        not path.is_absolute() or not moved_lap.is_absolute()
+        or path == moved_lap or _invalid_retained_name(moved_lap)
+    ):
+        raise ValueError("Choose two distinct files")
     if _invalid_retained_name(path):
         raise ValueError("Invalid receipt filename")
-    data, _ = _retained_bytes(path, 256 * 1024)
+    data, stamp = _retained_bytes(path, 256 * 1024)
     fields = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
     if not isinstance(fields, dict) or set(fields) != {
         "path", "run_id", "file_sha256", "byte_count",
@@ -233,12 +267,18 @@ def _verify_local_receipt(path: Path) -> str:
     ) or type(size) is not int or not 0 < size <= _MAX_RUN_RECORD_BYTES:
         raise ValueError("Invalid receipt identity")
 
-    # Resolve only the trusted directory. The retained reader checks the leaf
-    # with lstat, including when it has been replaced with a symbolic link.
-    source = default_run_directory().resolve() / f"{run_id}.json"
-    if fields["path"] != str(source):
-        raise ValueError("Not a receipt for this run directory")
+    if moved_lap is None:
+        # Only the trusted local directory is resolved. Never follow the receipt path.
+        source = default_run_directory().resolve() / f"{run_id}.json"
+        if fields["path"] != str(source):
+            raise ValueError("Not a receipt for this run directory")
+    else:
+        if not _original_lap_name(fields["path"], run_id):
+            raise ValueError("Invalid original lap filename")
+        source = moved_lap
     report = _retained_lap_report(source, run_id, digest, expected_bytes=size)
+    if moved_lap is not None and _retained_bytes(path, 256 * 1024) != (data, stamp):
+        return "Replay failed · receipt changed. Choose both files again."
     if report["status"] != "passed":
         reason = report.get("failure")
         if reason in ("read", "input_changed", "byte_count", "file_sha256", "run_id"):
@@ -600,6 +640,12 @@ class LapSimDesktop:
     _opening_lab = False
     _receipt_dialog = False
     verify_lap_button: tk.Button | None = None
+    verify_moved_lap_button: tk.Button | None = None
+    moved_lap_dialog: tk.Toplevel | None = None
+    moved_receipt_entry: tk.Entry
+    moved_lap_entry: tk.Entry
+    moved_verify_button: tk.Button
+    moved_cancel_button: tk.Button
     open_comparison_button: tk.Button | None = None
     _comparison_view: ComparisonView | None = None
     _handling_result = False
@@ -1317,7 +1363,7 @@ class LapSimDesktop:
             ))
         else:
             guidance.configure(text=(
-                "Receipt saved. Choose Verify saved lap… for completed laps, even after a restart."
+                "Receipt saved. Choose Verify saved lap… here or Verify moved lap… with both files."
             ))
 
     def _open_comparison(self) -> None:
@@ -1384,9 +1430,31 @@ class LapSimDesktop:
             "verify_receipt", target=self._calculate_receipt_check, args=(Path(name),),
         )
 
-    def _calculate_receipt_check(self, path: Path) -> None:
+    def _verify_moved_lap(self) -> None:
+        if self._launch_or_close_blocked() or self.run_in_progress:
+            return
+        self._receipt_dialog = True
         try:
-            message = _verify_local_receipt(path)
+            selected = desktop_views.choose_moved_lap(self)
+        finally:
+            self._receipt_dialog = False
+        if selected is None or self._launch_or_close_blocked() or self.run_in_progress:
+            return
+        self._set_busy(True)
+        self.status_text.set("Verifying the selected Centerline lap…")
+        self._start_lap_worker(
+            "verify_receipt", target=self._calculate_receipt_check, args=selected,
+        )
+
+    def _calculate_receipt_check(self, path: Path, moved_lap: Path | None = None) -> None:
+        try:
+            if moved_lap is None:
+                message = _verify_local_receipt(path)
+            else:
+                try:
+                    message = _verify_receipt(path, moved_lap=moved_lap)
+                except (OSError, ValueError, RecursionError):
+                    message = "Replay failed · check the original receipt and the selected lap."
         except Exception as error:
             self._post_lap_result(("verify_receipt", None, error))
         else:
@@ -1462,7 +1530,7 @@ class LapSimDesktop:
         grid_warning.pack(fill="x", pady=(0, 4))
         if available is not None:
             guidance.configure(text=(
-                "The receipt contains the local file path. Keep the original lap in place. "
+                "The receipt includes the original path. Keep both files private. "
                 "Only completed Centerline laps can be verified."
             ))
             tk.Button(
@@ -3327,6 +3395,8 @@ class LapSimDesktop:
             self.stop_lap_button.configure(state="disabled")
         if self.verify_lap_button is not None:
             self.verify_lap_button.configure(state=state)
+        if self.verify_moved_lap_button is not None:
+            self.verify_moved_lap_button.configure(state=state)
         if self.open_comparison_button is not None:
             self.open_comparison_button.configure(state=state)
         if self.pose_preview_button is not None:
