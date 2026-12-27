@@ -304,6 +304,14 @@ Each snapshot has a separate SHA-256 filename under `centerline_setups`
 beside `car_profiles.json`. Changing a value or name creates a new file.
 The list shows the first 12 hash characters to distinguish similar names.
 
+For **Synthetic loop · AI demo** and **Synthetic FSAE-style · practice**,
+Windows and Linux can calculate slightly different X/Y coordinates for
+the same bends. Restore accepts the two verified versions of each grid
+when every other setting matches. It uses the local grid and leaves the
+original setup file untouched. A new save can have a different filename.
+Imported courses still require the original course and grid identities.
+Saved laps and numerical replay keep their existing checks.
+
 If a file is marked **Unavailable**, select it to see the filename and reason.
 **Restore** stays disabled for that file. You can still select another setup
 or choose **Cancel**. Compare the file with a trusted backup. Recovery needs

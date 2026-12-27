@@ -374,11 +374,30 @@ def publish(app: LapSimDesktop, folder: Path, name: str, setup: Setup) -> Path:
         return save(folder, name, setup)
 
 
+def _matches_synthetic_v1(stored: Setup, rebuilt: Setup) -> bool:
+    """Accept only two measured renderings of the same built-in grid."""
+    variants = _SYNTHETIC_V1_GRIDS.get(rebuilt["course_id"])
+    if variants is None:
+        return False
+    # The validated local request selects the row. Never look up a file's
+    # untrusted cell count, or mix one host's source with the other's grid.
+    for candidate in (rebuilt, stored):
+        source = candidate.get("course_sha256")
+        if not isinstance(source, str):
+            return False
+        grid = variants.get(source, {}).get(rebuilt["cells"])
+        if grid is None or candidate.get("grid_sha256") != grid:
+            return False
+    # Compare encoded bytes, including JSON number types and signed zeros.
+    peer = dict(rebuilt, course_sha256=stored["course_sha256"], grid_sha256=stored["grid_sha256"])
+    return _encode(peer) == _encode(stored)
+
+
 def read(app: LapSimDesktop, path: Path) -> tuple[str, Setup]:
     try:
         name, raw = _load(path)
         rebuilt = _resolve(app, raw["profile_id"], raw["course_id"], raw["inputs"])
-        if _encode(rebuilt) != _encode(raw):
+        if _encode(rebuilt) != _encode(raw) and not _matches_synthetic_v1(raw, rebuilt):
             raise ValueError("Stored settings no longer match the car, course, grid or model.")
     except RunEntryError as error:
         # A damaged file is not an error in the active form.
@@ -659,3 +678,158 @@ def ask_restore(app: LapSimDesktop, folder: Path) -> Choice | None:
         return selected
 
     return _modal(app, "Restore Centerline setup", "Restore", build)
+
+
+# lapsim.centerline.v1 only. Exact generator_v1 observations from the Windows
+# and Ubuntu installed packages in https://github.com/LucasKazaki/lapsim/actions/runs/52115043949
+# (desktop-garage-reload.log, SETUP_GRID_DEMO and SETUP_GRID_PRACTICE).
+# Course ID -> full source metadata digest -> cell count -> full grid digest.
+# As the requested length decreases, no source interval loses subdivisions.
+# Thus each distinct split vector has a distinct total for a fixed source.
+# All 65 pairs agreed on closed, stations, curvature and split vectors. Tiny
+# trigonometric differences in x/y change the complete digests. Never round
+# those coordinates or promote a new pair without an independent comparison.
+_SYNTHETIC_V1_GRIDS: dict[str, dict[str, dict[int, str]]] = {
+    "synthetic_rounded_rectangle_v1": {
+        "b1e4d4224b01b2402ca2eee1aca3c90e723acdf714a180b55a91137c60a4c5c3": {
+            392: "a094b5c46cda594bf131c36d48b434cf35b7bf4c1198cd36bce5980d96569784",
+            632: "83093d80a78d47f5393690df40d2abe620e6e3cc0ae75bdc80d2f661bb4b0a92",
+            708: "65c98a30dbd209e407e917ce1f1e1e74247c6f090e1eb2f64d0289cbf77544ee",
+            746: "66e9d984d45ad975287d59ea5fa0380205f169f79e3942dccdf66cef3a9da674",
+            784: "a191e07b0191cea4c326459c1e60e59367433bb69c905d22ded948cdbd32e1e8",
+            785: "54518105baa4690674b30ba80fadffa8e18e2658a89da52895c67e505cafa56c",
+            1024: "15e298008b7da5db1e1b2f3fbd4e9a88aca5b031ccc9e660bdc6c980b18de02e",
+            1100: "5e92a3bf936a4806fc683d9ad29aae2362ead3c7f1023a9f21ec14c5943ff477",
+            1138: "08a732631b6d053491c549112b9d84c0a60008b04fc6e49a837a3c503eafc279",
+            1176: "1da754553b7dd5da89e15aaaf50d1672e5497b9095e45abd8e9ea4fcecc76ad9",
+            1177: "21ba50b5afcc7520722469a5ff6eef46e931c601e1b7ba339c1c81cea909089a",
+            1416: "06b21ff16be17327ea0b7edb59c1351bad54cad468a903457b2bc7f7c6392e19",
+            1492: "1b9e42e32498b02d5307d64e91992602748068b5d30dc720fb624c61ab7698f4",
+            1530: "6030615aaae376512ab1fc7caa4f010847cacba9ac1272af31fbe24c86956e18",
+            1568: "c87ecf249007de4f51867b801d4ef8f73cd2851f4c2a3f6e9b8e4fcb77e546dc",
+            1569: "15ea506e73849e2947d30a4bf44cb98ffc7e9b2c69ae7f3fc8efb9ce64d3ef63",
+            1808: "c0e5fdbc739fe230189f7c918fb153058415a413e9e237b48f2550b0162b1ad1",
+            1884: "1f6d36d0928e66148c588f8f90dd662cf06c182708ff4dc721f1bc331231d853",
+            1922: "0f54ef70a0cd751896737594cf0ece2c748f9b625f5ed69698c189676628d147",
+            1960: "02c5ca98d86ff63daf41487e30d7660204ca2c05815e125b20f1ea76dfe5029b",
+            1961: "c222ebb812f6ba47557eeff2cc566fab109835ae60fca5847e92bdfe5304a6e7",
+            2200: "8cbc720007d9a560d08e3f89bf492c13adc7c65dd50858e80a2af4af94477464",
+            2276: "330ba97786ec36ead4e6e82e83420302a1fd8f270bc74846258518c17b1188c4",
+            2314: "b1c0a07e1dbf7feeadd861f7d901e0730ebc67eb158a7cad416e3d29d7436da8",
+            2352: "bf13242c6e60be34984aac82400ab483b8b10c9fcec06909ec8fa0a7e900b875",
+            2353: "6574b6ffbebc20a108fb4ea18dd918506fe6f8e3210300eeb59001ce61d26aca",
+            2592: "e04f612dde2ab62486e6da8a40cf3efad93b891251348d0bed329cf64d6b7e6c",
+            2668: "135c1d68c7139f6f7a9acb36a9ce145ff924a60dec0339fc20c5aa80e6c0f6cf",
+            2706: "fac4aa7945efddf048a21c2a96cc23159cece314643e1f529ca58519f859b2de",
+            2744: "a43357fb5a525e7c7e1b9fb1fbe18de469722678c04643cbfa47ea312ca95b37",
+            2745: "c4bef25cd9255a812d0ae577aaa7d295363225a4deab201edb0ff76fb94024bb",
+            2984: "ad3bed03bf7b0f478d35aacb94ef53e7eae283c8977cf64a0a17b0cf9e8efa05",
+            3060: "25a619df337099b6f767771376e2ecbbed7c8dbefdcc712921726aceb785e934",
+            3098: "262ab9d5d06a252b4eb07a215f0ff245a493e65bf7330042c6e204aa72fb9016",
+            3136: "42786d943a400862ae8a29adb09ec15e3fa107b60c415689fbb1b2014152ee0d",
+            3137: "8f6b57e10e1d1454fa753340d5d81539ba3652ee050bed0bcf954fdf1512c7ed",
+            3376: "317db36932348a10ee32226cab8718debb59c48523d126206f3cfd049ecf5a3d",
+            3452: "1a9c0f2c62cd81a0c5cb9f2fc38ee874602da62e3e082a80e99539625cfccbb1",
+            3490: "2d24e28c62824b55e3db54457bb67b65d6a1a719a08b236fcfd87b8bc4aa464d",
+            3528: "b4fa82154ad39ead953b13a54212ffe059858d433dd380a40c0367a263f52b1e",
+            3529: "ecf95be989307a6710b934fe36fcabc25d6d51cdeb20665a4fb95e44766f142b",
+            3768: "14f3dbc648a183e7b1b7d5bde165b6b3ec3e8bfbede6a91e771e108fc5b7a518",
+            3844: "1a17a86b50f8212b1c9f092d87347ef592ccf6e762249d4866aed702b2e4e5d0",
+            3882: "d22b5f320b6ffec3007c9bd4bb0b75b2b10d2ba9cb18da71c8a8c0ad286317f0",
+            3920: "f15a43598bd79f76739049dadef1610aa8416615fec8dcd1c7d9ca99ad869eea",
+            3921: "1f46acb96988532158dedeb023c43c1b70a5c1a362db22f1eff49107d845fb7d",
+            4160: "f2006ccf1d8319dcef139d0f71dd06e9ec45ecd5bfdec4749a0b5b77f04660c4",
+            4236: "8ea1da447b3b73565818b33e3354765814fbd3517766f6bf61201bf281fd94d1",
+            4274: "d168be6f4d7dc2f7506ed18dca470759dca948f666e39d9b13578900ab86ea6b",
+            4312: "f7457f596b5fd8522485cf174a4f2e6ecd1a990e90ca0e7a6f82bfddb0e0f22a",
+            4313: "91b6a6b0d5f3a1ae99d591290c40afe226656f4a7998080848f0d3996d675b7b",
+            4552: "adc386c63ddd858264562c4ce328827077c88d92f4bd1ec3037f721615b77769",
+            4628: "37146bc4eb70f362c7e95315dcd98cbabbb21ed8941251a2afe8b093943346ff",
+            4666: "68e17371fdf40ff720811a5044942ea240b1087c43b8a03c7c232a85a4e6568e",
+            4704: "b7049134b09e44fef586d827fc14f5dc48a20f0970d33fc80e6bb4c92eff1702",
+            4705: "d647d2fa39962fa9d16e2ebbaec8668915944aa9a711912fa906025139188ebc",
+            4944: "3eac6314a3b130ae8aa25184d285afbfa323c798ca5ce0cb4091c8384767c05d"
+        },
+        "ab8cffb248dd2cfd83a4cc6bb911e84ddae58227c531a23481104b5a153da9f7": {
+            392: "4fccd2e3626db26e27c5c3e1ed0f4f7f6e43f0e87dcab3881b83973b1b5819bb",
+            632: "bba63a3971c12a07908a3efc6981441e2cbc32113c26d2e856e602937e438afb",
+            708: "882d4c66696d3878a1af8ae0f3fc6e6750ea66f65c33c71dcb8ea5341c2329f0",
+            746: "3b354320f7f0b0b8c8f51553ca6b642ed2fbfa1d486c4bc1a2ca85bceca5ee94",
+            784: "083c98dd9fa94ef67824352170e23f0aa88a3f68c0cd776333a9303c7f53bf59",
+            785: "deed7f806a6755dbb4ba26554eee7d39ccb4e9213d6b6ea3d32d65d1a1694d00",
+            1024: "6f4fb8d6c96be05592dd80bce6279908458769c2f47937b7031e7a9b03f5457a",
+            1100: "37957f56d13425353cecc317a0bc91ba3437cb8e61a55a74f60ef2e07b14b80e",
+            1138: "1ee35e0e4c5276040e51441a1bd08dc910cec48d538f35f304f0e4f2296ec783",
+            1176: "91dc392634908a27c4c3208afcb1911ad3f06e26d5ac53043e5ab8286dba2797",
+            1177: "b940d37ee29ee441ff4fcab8fcd4eef16352a547bea450162a6abd1094e5e13d",
+            1416: "7d5c679cfdfe5a938a71bbf7166d4f1f0ffc6268dba76431b0cb25e8d596ca2b",
+            1492: "2b0c5fd606a5c58a873b1ea97cc7cff69c8ac41e45112e34af376612159f514b",
+            1530: "b7cb5b3833c2fce4dfb0b442c01c539e9d937fca1d4ae8499a3d0887e30943e6",
+            1568: "b04b162045bc8c5b19c9d252e1424d9e7f05c84ad6244245ca3e332c831fe881",
+            1569: "9860ede97aa5dea03f000793769b857658caac8943b100b5e649aea148824e53",
+            1808: "32a22236865adb16a3e32f6959b3a561008f9ff8d7c6d5bd13e466927ebc06c1",
+            1884: "f374e9170fd7b51d6b03303c16ad21e325e59cb4b1aa75e7e48144a4606a241e",
+            1922: "9d5bedc0660b5a990d13afde06eebaf81cf98891b6e43e9f4fcf9c9d37612d6c",
+            1960: "1c27da70d3a2785509f634d2dea2e31460968ff7a1e0bc7aab1ab94d86b05ab3",
+            1961: "837dd54d38e0131767290c3bb54a91f3f9e7cfadcfb1500d5c22011cbb37a340",
+            2200: "e19d36c2dd96ab83f1f8495c3abfb9c9e050f86df1369a310acbbb593d24e76a",
+            2276: "bd731306af60a8ecb9abfffa47edc56db8c4136a874dcb48b3dba0da834b354c",
+            2314: "8ae1a819cd53e163a16c88346a3bc2fdaedce238914207f727b6f8a5d4fa1daa",
+            2352: "6c459e70bbd63c786af9944ef019ce892d5c38b4628905d743c9a4bb023ca463",
+            2353: "1c1c5ed717cedcd3241de1c72376ff074b1c270229c85517a8a34e30ef8574d3",
+            2592: "cde65b8dc3128eb52054ae7315d50e115a8fb22c88df4e29331fd192df5b467f",
+            2668: "efb683e51233e85616a1659eee9a374c42012ce0f9ca876869a8b48a09e1b326",
+            2706: "eecb8981e3716a795dec782d8a1a5e9f22e5ae59874fed87b315612f0af94ecf",
+            2744: "547729e414f0f23a7f4ea839e31a8945d9218d6d04500e8d16fcafd52b641578",
+            2745: "1f52ac5d153a098cbc93c9aefea9d7d3a79d827d286980ed09709aba7e5cb1e3",
+            2984: "5c4a8be4e6e2276ad440602435707b570b814c3221d4ea0813921338d40badb0",
+            3060: "b3994fdb8c4c11cb86d33925c03dd23617ca0373ad7779049ba198b7be54b43a",
+            3098: "f58246e38b730ef6ea90348b639498208395f7d9df61c11993f285e29ad612ec",
+            3136: "7ce3fcae1b244193d80224109ba50c01ab7d44f45b39f12088d6e700ebadb1cc",
+            3137: "aabafe84c4f096dd7cd5e411814c6c9f9761a96e53e2fb3b68b37a311847e12c",
+            3376: "a3e4f2e311958edbefeb4c6592c9ab65137cb10f71824eaaca776ea8e2df5e31",
+            3452: "5d8e71038814bee8bcc24154c09065e257525e230d876dc635060a4b2aec6636",
+            3490: "b4bbbca58d70ba53d90024db7b55d6ad69f51ef8ac3ef66d363cdb6b97e4deac",
+            3528: "2267be5a14e51b8d19eb30cbf27db5ac986cc4f8deb446d5473899823e233a44",
+            3529: "2c84bc7a43db53d7495563f67db203faa7ac71f44107fa99c05a21909ed7e250",
+            3768: "202e1123cbdc771cdafe8de069dbf1c4b264aa3684475c1ff5de8fcdb61c5e0f",
+            3844: "947b8b4e8a3653038393d628aca8bf10137a53480a99d5dcff306c064fcab6a4",
+            3882: "9e3108dd26658c612e666bca784ab9c11d53e6a5cec98dfda769cdf3e8d143e7",
+            3920: "db76e02f76777c0e28c9fdb97b4cb0c066858c4388d105d838677f77241a43db",
+            3921: "fbb98401f63a6f925a6f06cf89dcf5e1b4528e3b747161550d5a8375161baf13",
+            4160: "1a704e830127949c3996999a8a9f0c54d1ca4e394250ba019b29cb82de11659b",
+            4236: "fcc4f0485d8cc315bfe18346dd1f9493845bd07bb6cca67c415cccce22ed7fa7",
+            4274: "9d8313f3037e751dc622df792ab1cf57c6f586f18e69bb5a35eb56a41b00b8e6",
+            4312: "152590ba9c155162f96f581021906277df6318451392eff006a1700ea276c03c",
+            4313: "6ec7f799d1bd2d243d7cfcd38e1955b65ba4f5751ab51a587f7176f37074aee8",
+            4552: "863973a3fd1cd29ce7c8921a256d26e3fe3c5d9070f9573819b4023129bc6cac",
+            4628: "ff63491cdd274fc29f6eb6d0c9889b15a3a78adf97197a70868784b682e238b3",
+            4666: "0c358bb4699f81f1d1cf50f7a72294f7705d606b6fd169799603fc46dad9c482",
+            4704: "69272fde0090e0cc10ff6a999d2b95456950ac6ac1da7b33984f1209512cb7eb",
+            4705: "d9e928d3429199f7a8631b5656cce9df45b99278c99917b1293cf75868d06971",
+            4944: "21313c5af9bf194f438951efd7d8f521ac04e79854e4e845e4cc4516d46548f7"
+        }
+    },
+    "synthetic_fsae_endurance_style_v1": {
+        "6b077526bd56124b7499b2d72b682e99d215723ad6c0bfb04afd2e71bbc62a4b": {
+            1640: "007df88ec76d88640cb6b32cd1ccbfc43ef0c253dc9225c7d4259d60cc262702",
+            2960: "22d4e7d48f75f2251a2f213bd2b0bb6700745d412e2b2d5a9a6acb4f631f2fb8",
+            2968: "df89dc7c16df7773df0e64d223ede8bedf96208cb0d2fcb6b8e6e23a46960b42",
+            3280: "da3b80a953ec4f0b652226a3fe85ca7d56d11b573ab7ed447b85622e4a423575",
+            4599: "5362f58222db60a24edf8f252c99fea3011f5d853845aa0d53c0c1615804658c",
+            4600: "63c608d2bb3be1ac0fa735727d6d60ce4b155aa8ab8a0fa40bb330e8c2e5c713",
+            4608: "b926fbbaf2f21388597708d06379d85ba66751ec02a068f293cc936260fe7c72",
+            4920: "a41ef5d3733b572f96508dba3d9224986d9ee79599b63cfabbc59b39532c3971"
+        },
+        "3fbecea03ea6b82c7fd2a422ca4de03417f82f2a14d5b195accef032de7eec55": {
+            1640: "aca80eb23ef94c5834c2ca5a58ab9c1d4d88def038b13423ab7d638d6d17cda0",
+            2960: "3c7160999273c43c94a4b30a9b127e8148b275a2b4e7238539b3a8903e112bb9",
+            2968: "b4e83293914d9667625d4a65c4a9713624f3a308bffdcf10543c4314b692eb34",
+            3280: "ecc912f089d069248c7c0eb7507f5b1903b54f58094a82b2c554608d36f37ecc",
+            4599: "610d13016dfa977d434ce138e0aa07c18665ae1d556952094c61f2d52d943544",
+            4600: "ef3b6982bff4a8f7e633f662b103082be55ad32224621af93f9ca0c6eca4862d",
+            4608: "655f21abeb1227f29958249ad098d6b3c0b5a3749a77dc312719177fcbccb82f",
+            4920: "6c316a8b24f412dfa36746cfe06589d05a3abf3ae310b66f4c7fa0007b3144d7"
+        }
+    }
+}

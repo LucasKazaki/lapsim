@@ -3603,6 +3603,405 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
     return status, replies[0] if replies else None
 
 
+def _setup_grid_observations():
+    """Fingerprint both built-in synthetic grids without starting another lap."""
+    from itertools import pairwise
+
+    from lapsim.courses.course_bundle import course_geometry_sha256
+    from lapsim.ui import centerline_setup as setup
+    from lapsim.ui.course_catalog import (
+        COURSE_OPTIONS,
+        SYNTHETIC_DEMO_COURSE_ID,
+        SYNTHETIC_FSAE_COURSE_ID,
+        course_source_metadata,
+        load_course,
+        solver_track_for_course,
+    )
+
+    # One representative inside each distinct subdivision interval up to the
+    # 5,000-cell cap. Near-identical lengths have different binary breakpoints.
+    demo = (
+        1.0, 0.49802047260183796, 0.4960409453036582, 0.4960409453036511,
+        0.3730204726518273, 0.25, 0.24901023632591543, 0.2480204726518291,
+        0.24802047265182556, 0.20734356965924758, 0.16666666666666902, 0.16600682421727694,
+        0.16534698176788606, 0.1653469817678837, 0.14517349088394302, 0.12500000000000175,
+        0.12450511816295771, 0.12401023632591456, 0.12401023632591278, 0.11200511816295736,
+        0.10000000000000141, 0.09960409453036617, 0.09920818906073164, 0.09920818906073021,
+        0.0912707611970326, 0.08333333333333451, 0.08300341210863847, 0.08267349088394303,
+        0.08267349088394185, 0.07705103115625736, 0.07142857142857244, 0.0711457818074044,
+        0.07086299218623689, 0.07086299218623587, 0.06668149609311856, 0.06250000000000087,
+        0.06225255908147886, 0.06200511816295728, 0.06200511816295639, 0.058780336859256536,
+        0.05555555555555634, 0.05533560807242565, 0.05511566058929535, 0.05511566058929457,
+        0.05255783029464779, 0.050000000000000704, 0.049802047265183086, 0.04960409453036582,
+        0.04960409453036511, 0.04752931999245575, 0.045454545454546094, 0.04527458842289372,
+        0.04509463139124166, 0.045094631391241015, 0.04338064902895427, 0.041666666666667254,
+        0.041501706054319236,
+    )
+    practice = (
+        20.766869257417, 0.49543692601170347, 0.49087385212340345, 0.3704369260616999,
+        0.24999999999998576, 0.24771846303083753, 0.24543692606170173, 0.2060517963641833,
+    )
+    for marker, course_id, steps, expected in (
+        ("SETUP_GRID_DEMO", SYNTHETIC_DEMO_COURSE_ID, demo, 57),
+        ("SETUP_GRID_PRACTICE", SYNTHETIC_FSAE_COURSE_ID, practice, 8),
+    ):
+        spec = next(c for c in COURSE_OPTIONS if c.course_id == course_id)
+        track = load_course(course_id)
+        source = course_source_metadata(spec, track)
+        grids = []
+        patterns = set()
+        for step in steps:
+            grid = solver_track_for_course(course_id, track, step)
+            # Recover the actual split vector from retained source stations,
+            # independently of the solver's ceil and threshold decisions.
+            index = {station: i for i, station in enumerate(grid.distance_m)}
+            stops = [index[station] for station in track.distance_m]
+            splits = tuple(b - a for a, b in pairwise(stops))
+            assert min(splits) > 0 and sum(splits) == grid.cell_count <= 5000
+            patterns.add(splits)
+            invariant = _draft_hash({
+                "closed": grid.closed, "distance_m": grid.distance_m,
+                "curvature_per_m": grid.curvature_per_m, "splits": splits,
+            })
+            # Compare 0.1-micrometre bins across hosts for diagnostics only.
+            # Keep the exact full-precision geometry digest separate.
+            xy_bins = _draft_hash({
+                "x_m": [round(x * 10_000_000) for x in grid.x_m],
+                "y_m": [round(y * 10_000_000) for y in grid.y_m],
+            })
+            grids.append([step, grid.cell_count, course_geometry_sha256(grid), invariant, xy_bins])
+        counts = [row[1] for row in grids]
+        assert counts == sorted(set(counts)) and len(counts) == len(patterns) == expected
+        print(marker + "=" + json.dumps({
+            "course_id": course_id, "revision": source["revision"],
+            "course_sha256": setup._digest(source), "source_geometry_sha256": source["source_geometry_sha256"],
+            "grids": grids,
+        }, separators=(",", ":")))
+
+
+# Complete synthetic v1 files from the two independent installed diagnostics.
+# Verify each original before use. Only the rejection case combines identities.
+_PEER_SETUPS = {
+    "25312db1f65954a2410785d77d025ae839b5f0d99663ecabc97454508e5f06d6": br"""{
+  "format": "lapsim.centerline.v1",
+  "name": "Before readback",
+  "setup": {
+    "base_profile_sha256": null,
+    "cells": 392,
+    "course_id": "synthetic_rounded_rectangle_v1",
+    "course_label": "Synthetic loop \u00b7 AI demo",
+    "course_sha256": "b1e4d4224b01b2402ca2eee1aca3c90e723acdf714a180b55a91137c60a4c5c3",
+    "effective_vehicle_sha256": "10d81c4eb66a3f7d6c75e3a524199ee24c13da05d3badcbaafccc9e429e5da75",
+    "grid_sha256": "a094b5c46cda594bf131c36d48b434cf35b7bf4c1198cd36bce5980d96569784",
+    "inputs": {
+      "drag_area_m2": "0.59",
+      "mass_kg": "1404.77556989",
+      "peak_power_kw": "144.665775168",
+      "road_grip_percent": "100",
+      "solver_step_m": "1",
+      "tire_mu": "0.95",
+      "tire_radius_m": "0.3329",
+      "top_speed_kph": "180.0",
+      "torque_request_percent": "80",
+      "wheelbase_m": "2.7508199999999996"
+    },
+    "mode": "Centerline (default)",
+    "profile_id": "prius_2026_le",
+    "profile_label": "Built-in: 2026 Prius LE benchmark",
+    "road_grip_multiplier": 1.0,
+    "run": {
+      "laps": 1,
+      "maximum_brake_pressure_psi": 300.0,
+      "maximum_driving_time_s": 3600.0,
+      "minimum_moving_speed_mps": 0.05,
+      "path_curvature_tolerance_per_m": 1e-09,
+      "path_speed_tolerance_mps": 0.06,
+      "regenerative_braking_soc_threshold": null,
+      "starting_speed_mps": null
+    },
+    "saved_car_sha256": null,
+    "solver": {
+      "air_density_kgpm3": 1.225,
+      "convergence_tolerance_mps": 0.005,
+      "gravity_mps2": 9.81,
+      "maximum_brake_pressure_psi": 300.0,
+      "maximum_entry_iterations": 20,
+      "maximum_passes": 120,
+      "steady_state_iterations": 24
+    },
+    "torque_request_fraction": 0.8
+  }
+}
+""",
+    "8f186b4f3005dfc2fd26bc5c531f2dcd620595e6fa6f0b156d9f0c0654eb7a8e": br"""{
+  "format": "lapsim.centerline.v1",
+  "name": "Before readback",
+  "setup": {
+    "base_profile_sha256": null,
+    "cells": 392,
+    "course_id": "synthetic_rounded_rectangle_v1",
+    "course_label": "Synthetic loop \u00b7 AI demo",
+    "course_sha256": "ab8cffb248dd2cfd83a4cc6bb911e84ddae58227c531a23481104b5a153da9f7",
+    "effective_vehicle_sha256": "10d81c4eb66a3f7d6c75e3a524199ee24c13da05d3badcbaafccc9e429e5da75",
+    "grid_sha256": "4fccd2e3626db26e27c5c3e1ed0f4f7f6e43f0e87dcab3881b83973b1b5819bb",
+    "inputs": {
+      "drag_area_m2": "0.59",
+      "mass_kg": "1404.77556989",
+      "peak_power_kw": "144.665775168",
+      "road_grip_percent": "100",
+      "solver_step_m": "1",
+      "tire_mu": "0.95",
+      "tire_radius_m": "0.3329",
+      "top_speed_kph": "180.0",
+      "torque_request_percent": "80",
+      "wheelbase_m": "2.7508199999999996"
+    },
+    "mode": "Centerline (default)",
+    "profile_id": "prius_2026_le",
+    "profile_label": "Built-in: 2026 Prius LE benchmark",
+    "road_grip_multiplier": 1.0,
+    "run": {
+      "laps": 1,
+      "maximum_brake_pressure_psi": 300.0,
+      "maximum_driving_time_s": 3600.0,
+      "minimum_moving_speed_mps": 0.05,
+      "path_curvature_tolerance_per_m": 1e-09,
+      "path_speed_tolerance_mps": 0.06,
+      "regenerative_braking_soc_threshold": null,
+      "starting_speed_mps": null
+    },
+    "saved_car_sha256": null,
+    "solver": {
+      "air_density_kgpm3": 1.225,
+      "convergence_tolerance_mps": 0.005,
+      "gravity_mps2": 9.81,
+      "maximum_brake_pressure_psi": 300.0,
+      "maximum_entry_iterations": 20,
+      "maximum_passes": 120,
+      "steady_state_iterations": 24
+    },
+    "torque_request_fraction": 0.8
+  }
+}
+""",
+}
+
+
+def _peer_stop(root, app):
+    """Hold the actual first accepted cell for Stop, then wait for its worker to leave."""
+    from lapsim.ui.app import _LapStopped
+
+    def until(ready):
+        def poll():
+            if not app.run_in_progress or ready():
+                root.quit()
+            else:
+                root.after(15, poll)
+
+        root.after(0, poll)
+        root.mainloop()
+        assert ready()
+
+    step, stop = app.step_lap_button, app.stop_lap_button
+    assert step.cget("state") == "normal" and stop.cget("state") == "disabled"
+    _fitted(step, "Step restored lap")
+    step.invoke()
+    job = app._lap_job
+    assert job is not None and job.kind == "single" and app.run_in_progress
+    until(lambda: job.paused and step.cget("state") == "normal")
+    root.update_idletasks()
+    cell = job.accepted
+    initial_terminal = job.terminal
+    assert job.worker.is_alive() and initial_terminal is None and cell.cell_index == 0 and cell.cell_count == 392
+    assert "Paused at cell 1/392" in app.status_text.get() and stop.cget("state") == "normal"
+    _fitted(stop, "Stop restored lap")
+    stop.invoke()
+    assert job.stop_requested and stop.cget("state") == "disabled"
+    until(lambda: not app.run_in_progress)
+    assert job.accepted is cell and not job.saving and not job.worker.is_alive()
+    terminal = job.terminal
+    assert terminal is not None and terminal[:2] == ("single", None) and isinstance(terminal[2], _LapStopped)
+    assert app._lap_job is None and app.result_queue.empty() and app.progress_queue.empty()
+    assert app._displayed_save_receipt is None and "Nothing saved" in app.status_text.get()
+    return cell
+
+
+def _peer_setup(root, app):
+    """A fresh desktop compares its own control with the other host's unedited setup."""
+    from lapsim.desktop import _retained_lap_report
+    from lapsim.experiments import default_run_directory
+
+    home, runs = _review_home(), default_run_directory()
+    store = app.profile_store.path
+    folder = store.parent / "centerline_setups"
+    prior, garage, setups = _edit_snapshot(runs), _current_stamp(store), _edit_snapshot(folder)
+    old, = prior
+    local, = setups
+    assert folder.resolve(strict=True) == folder and setups[local][0] == _PEER_SETUPS[local.stem]
+    other, = set(_PEER_SETUPS) - {local.stem}
+    original, incoming = (json.loads(_PEER_SETUPS[k]) for k in (local.stem, other))
+    here, there = original["setup"], incoming["setup"]
+    assert here.keys() == there.keys()
+    assert {k for k in here if here[k] != there[k]} == {"course_sha256", "grid_sha256"}
+    assert here["profile_id"] == "prius_2026_le" and here["cells"] == 392
+    expected = there["inputs"]
+    assert len(expected) == 10
+    dependency = ("Before readback", (here["profile_label"], "392 cells", "max 1 m", *expected.values()))
+
+    def controls():
+        assert app.course_spec.course_id == here["course_id"] and app.course_var.get() == here["course_label"]
+        assert app.profile_var.get() == here["profile_label"] and app._car_text() == app._car_baseline
+        assert app.driving_mode_var.get() == here["mode"] and app.cell_count_text.get() == "Centerline grid: 392 cells"
+        assert {k: item.get() for k, item in app.inputs.items()} == expected
+        assert _current_stamp(store) == garage
+
+    prior_profile = app.profile_display_to_id[app.profile_var.get()]
+    prior_course = app.course_var.get()
+    assert prior_profile != here["profile_id"]
+    _setup_dialog(root, app, "restore", dependency=dependency)
+    controls()
+    control, reference, first = _run_restored_lap(root, app, runs)
+    app.tab_buttons["Analysis"].invoke()
+    root.update()
+    visible = _edit_snapshot(runs)
+    assert set(visible) == {old, first.path} and visible[old] == prior[old]
+
+    def plot():
+        assert app.canvas_widget.winfo_viewable() and app._displayed_save_receipt is first
+        assert any(len(line.get_xdata()) == 392 for line in app.speed_ax.lines)
+        return [(line.get_label(), line.get_xydata().tobytes()) for line in app.speed_ax.lines]
+
+    shown = plot()
+
+    def deposit(raw):
+        path = folder / (sha256(raw).hexdigest() + ".json")
+        with path.open("xb") as stream:
+            stream.write(raw)
+        assert path.read_bytes() == raw
+        return path
+
+    peer = deposit(_PEER_SETUPS[other])
+    assert peer.stem == other
+    # A well-formed, rehashed negative with a genuine source and the wrong grid.
+    bad = dict(incoming, setup=dict(there, grid_sha256=here["grid_sha256"]))
+    mixed = deposit((json.dumps(bad, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
+    staged = _edit_snapshot(folder)
+    assert set(staged) == {local, peer, mixed} and staged[local] == setups[local]
+    rows = [f"{p.stem[:12]} · Before readback" for p in sorted(staged)]
+    index = sorted(staged).index(peer)
+
+    def reject(menu, body, button):
+        assert list(menu.get(0, "end")) == rows and not menu.curselection()
+        for row, enabled in ((index, True), (sorted(staged).index(mixed), False)):
+            menu.selection_clear(0, "end")
+            menu.selection_set(row)
+            menu.event_generate("<<ListboxSelect>>")
+            assert menu.curselection() == (row,) and body.cget("state") == "disabled"
+            text = body.get("1.0", "end-1c")
+            if enabled:
+                assert text.startswith("Before readback · " + other[:12])
+                assert button.cget("state") == "normal"
+            else:
+                assert button.cget("state") == "disabled" and text.startswith("Cannot restore this setup.")
+                assert mixed.name in text
+
+    _setup_dialog(root, app, "cancel", inspect_list=reject)
+    assert plot() == shown and _edit_snapshot(runs) == visible and _edit_snapshot(folder) == staged
+    controls()
+    preview = _setup_dialog(root, app, "cancel", dependency=dependency, peer_row=(rows, index))
+    assert plot() == shown and _edit_snapshot(runs) == visible and _edit_snapshot(folder) == staged
+    controls()
+
+    # Change the form through the menu first. This must really apply the
+    # selected setup, not merely leave a matching set of controls in place.
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, prior_profile, None)
+    _show_setting(app, {}, "course", app.course_menu)
+    _select(app.course_menu, prior_course)
+    for key, raw in (("torque_request_percent", "75"), ("road_grip_percent", "85")):
+        _show_setting(app, {}, key, app.entry_by_key[key])
+        _edit(app.entry_by_key[key], raw)
+    _edit(app.entry_by_key["solver_step_m"], "2")
+    root.update()
+    assert app.profile_var.get() != here["profile_label"] and app.course_var.get() != here["course_label"]
+    assert all(app.inputs[k].get() != expected[k] for k in (
+        "torque_request_percent", "road_grip_percent", "solver_step_m",
+    ))
+    applied = _setup_dialog(root, app, "restore", dependency=dependency, peer_row=(rows, index))
+    assert applied == preview
+    controls()
+    assert _edit_snapshot(runs) == visible and _edit_snapshot(folder) == staged
+    boundary = _peer_stop(root, app)
+    controls()
+    assert _edit_snapshot(runs) == visible and _edit_snapshot(folder) == staged
+
+    # Identical cells and model may yield the same record ID. Retain this
+    # extra control separately, never moving a pre-existing Garage record.
+    def retain(source, name, snapshot):
+        target = home / name
+        assert not target.exists() and not target.is_symlink()
+        assert _current_stamp(source) == snapshot
+        source.rename(target)
+        assert _current_stamp(target) == snapshot
+
+    retain(first.path, "peer-control.json", visible[first.path])
+    assert _edit_snapshot(runs) == prior
+    lap, record, receipt = _run_restored_lap(root, app, runs)
+    controls()
+    assert record["result"] == reference["result"]
+    assert record["settings"] == reference["settings"] and record["configuration"] == reference["configuration"]
+    trace = record["telemetry"]
+    assert trace == reference["telemetry"] and len(trace["channels"]) == 198
+    assert all(len(c["values"]) == 392 for c in trace["channels"].values())
+    assert len(trace["sample_time_s"]) == len(trace["sample_distance_m"]) == trace["sample_count"] == 392
+    assert boundary.elapsed_time_s == trace["sample_time_s"][0]
+    assert boundary.total_distance_m == trace["sample_distance_m"][0]
+    assert boundary.speed_mps == trace["channels"]["vehicle.speed_mps"]["values"][0]
+    track = record["settings"]["track"]
+    assert track["id"] == here["course_id"] and track["cell_count"] == 392
+    assert _draft_hash(track["geometry"]) == track["geometry_sha256"] == here["grid_sha256"]
+    source = (json.dumps(track["source_course"], sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+    assert sha256(source).hexdigest() == here["course_sha256"]
+    assert record["settings"]["profile_id"] == record["configuration"]["selected_profile_id"] == here["profile_id"]
+    vehicle = record["configuration"]["effective_vehicle_config"]
+    vehicle_bytes = (json.dumps(vehicle, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+    assert sha256(vehicle_bytes).hexdigest() == here["effective_vehicle_sha256"]
+    assert record["settings"]["solver"]["path_constraint_settings"] == here["solver"]
+    assert record["settings"]["solver"]["requested_maximum_cell_length_m"] == 1.0
+    assert record["settings"]["driver"]["torque_request_fraction"] == 0.8
+    assert record["settings"]["conditions"]["road_grip_multiplier"] == 1.0
+    assert lap["telemetry_sha256"] == control["telemetry_sha256"]
+    saved = _edit_snapshot(runs)
+    report = _retained_lap_report(receipt.path, receipt.run_id, receipt.file_sha256, expected_bytes=receipt.byte_count)
+    assert report["status"] == "passed" and report["record_unchanged"] is True
+    assert report["file_sha256"] == receipt.file_sha256 and report["run_id"] == receipt.run_id
+    replay = report["replay"]
+    assert replay["replay_completed"] and replay["model_agreement"] and not replay["mismatch_reasons"]
+    assert replay["recorded_sample_count"] == replay["replayed_sample_count"] == 392
+    assert replay["run_id"] == receipt.run_id and report["source_runtime_match"] is True
+    metrics = replay["metrics"]
+    assert len({m["name"] for m in metrics}) == len(metrics) == 17
+    assert all(m["passed"] and 0 <= m["maximum_absolute_error"] <= m["tolerance"] for m in metrics)
+    assert _edit_snapshot(runs) == saved and _edit_snapshot(folder) == staged
+    assert _current_stamp(store) == garage and peer.read_bytes() == _PEER_SETUPS[other]
+    return {
+        "saved_id": local.stem, "received": {"setup_id": other, "utf8": peer.read_bytes().decode("utf-8")},
+        "mixed_id": mixed.stem, "preview_sha256": preview, "inputs": expected, "control": control, "lap": lap,
+        "effective_vehicle_sha256": sha256(vehicle_bytes).hexdigest(),
+        "local_course_sha256": here["course_sha256"], "local_grid_sha256": track["geometry_sha256"],
+        "stop": {"cell": boundary.cell_index + 1, "time_s": boundary.elapsed_time_s,
+                 "distance_m": boundary.total_distance_m, "speed_mps": boundary.speed_mps},
+        "replay": {"run_id": replay["run_id"], "samples": replay["replayed_sample_count"],
+                   "source_runtime_match": report["source_runtime_match"],
+                   "max_errors": {m["name"]: m["maximum_absolute_error"] for m in metrics},
+                   "tolerances": {m["name"]: m["tolerance"] for m in metrics}},
+        "prior_run_id": old.stem, "prior_sha256": sha256(prior[old][0]).hexdigest(),
+        "cancel_preserved": True, "mixed_refused": True, "restored": True, "no_save_on_stop": True,
+        "workers_exited": True, "telemetry_identical": True,
+        "stamps": [staged[peer][1], staged[mixed][1], saved[receipt.path][1], visible[first.path][1]],
+    }
+
+
 def _review_setup(root, app, *, saving):
     """A built-in source remains available when the external writer removes the saved car."""
     from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
@@ -4044,7 +4443,7 @@ def _setup_home():
 
 
 def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None, inspect_list=None,
-                  circle=False, request=None, cell_size=None):
+                  circle=False, request=None, cell_size=None, peer_row=None):
     """Use the visible controls and the dialog's nested Tk event loop."""
     import tkinter as tk
 
@@ -4105,16 +4504,24 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=No
             if isinstance(field, tk.Entry):
                 _edit(field, dependency[0] if dependency is not None else _SETUP_NAME)
             else:
-                assert field.size() == 1 and not field.curselection() and buttons[verb].cget("state") == "disabled"
+                assert not field.curselection() and buttons[verb].cget("state") == "disabled"
+                if peer_row is None:
+                    assert field.size() == 1
+                    index = 0
+                else:
+                    rows, index = peer_row
+                    assert dependency and case in ("cancel", "restore") and list(field.get(0, "end")) == rows
                 if dependency is not None:
-                    assert dependency[0] in field.get(0)
+                    assert dependency[0] in field.get(index)
                 elif joint:
                     assert _JOINT_SETUP in field.get(0)
                 else:
                     assert ("Unavailable" if case == "damaged" else _SETUP_NAME) in field.get(0)
-                field.selection_set(0)
+                field.selection_set(index)
                 field.event_generate("<<ListboxSelect>>")
-                assert field.curselection() == (0,)
+                assert field.curselection() == (index,)
+                if peer_row is not None:
+                    assert body.get("1.0", "1.end") == f"Before readback · {field.get(index)[:12]}"
             assert body.cget("state") == "disabled"
             text = body.get("1.0", "end-1c")
             if case == "damaged":
@@ -4798,6 +5205,7 @@ def _garage(root, mode):
             assert {k: float(app.entry_by_key[k].get()) for k in CAR_INPUT_KEYS} == profile.inputs
         assert app._pending_profile_copy is None
         _review_setup(root, app, saving=False)
+        print("PEER_OPEN=" + json.dumps(_peer_setup(root, app), separators=(",", ":")))
         print("REVIEW_OPEN=" + json.dumps([asdict(p) for p in restored]))
     elif mode.startswith("--garage-current-"):
         _current_saves(root, app, mode)
@@ -6780,6 +7188,19 @@ def _current_receipt(directory, run, script, payload, verify_lap):
     }, separators=(",", ":")))
 
 
+def _setup_observations(output, payload, raw):
+    # Only the two known disposable #240 Before readback files can be logged.
+    digest = sha256(raw).hexdigest()
+    if digest not in (
+        "25312db1f65954a2410785d77d025ae839b5f0d99663ecabc97454508e5f06d6",
+        "8f186b4f3005dfc2fd26bc5c531f2dcd620595e6fa6f0b156d9f0c0654eb7a8e",
+    ):
+        raise AssertionError("Unrecognized synthetic setup " + digest)
+    for prefix in ("SETUP_GRID_DEMO=", "SETUP_GRID_PRACTICE="):
+        print(prefix + json.dumps(payload(output, prefix), separators=(",", ":")))
+    print("SETUP_V1=" + json.dumps({"setup_id": digest, "utf8": raw.decode("utf-8")}, separators=(",", ":")))
+
+
 def _review_receipt(directory, run, script, payload, verify_lap):
     """Reload from a clean launch, then replay the lap without its former Garage source."""
     assert directory.name.startswith("lapsim-review-") and not list(directory.iterdir())
@@ -6805,7 +7226,34 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     assert setup.stem == recovery["setup_id"] and stamp == recovery.pop("setup_stamp")
     document = json.loads(raw)
     assert data["recovered"]["profile_id"] == recovery["profile_id"]
-    assert payload(run(script, "--garage-review-reopen"), "REVIEW_OPEN=") == profiles
+    output_open = run(script, "--garage-review-reopen")
+    assert payload(output_open, "REVIEW_OPEN=") == profiles
+    peer = payload(output_open, "PEER_OPEN=")
+    assert peer["saved_id"] == setup.stem and peer["prior_run_id"] == lap["run_id"]
+    assert peer["prior_sha256"] == lap["file_sha256"]
+    peer_id = peer["received"]["setup_id"]
+    assert peer_id != setup.stem and peer["received"]["utf8"].encode() == _PEER_SETUPS[peer_id]
+    # Only park files added for this observation. The original setup, lap
+    # and Garage remain in place with their original byte and stamp checks.
+    stamps = peer.pop("stamps")
+    assert len(stamps) == 4
+    assert all(len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+               for value in (peer_id, peer["mixed_id"], peer["lap"]["run_id"]))
+    for i, (source, digest) in enumerate((
+        (folder / f"{peer_id}.json", peer_id),
+        (folder / (peer["mixed_id"] + ".json"), peer["mixed_id"]),
+        (runs / (peer["lap"]["run_id"] + ".json"), peer["lap"]["file_sha256"]),
+        (directory / "peer-control.json", peer["control"]["file_sha256"]),
+    )):
+        assert source not in setups and source not in before
+        snapshot = _current_stamp(source)
+        assert snapshot and snapshot[1] == stamps[i] and sha256(snapshot[0]).hexdigest() == digest
+        target = directory / f"inspected-{i}.json"
+        assert not target.exists() and not target.is_symlink()
+        source.rename(target)
+        assert _current_stamp(target) == snapshot
+    peer["prior_unchanged"] = True
+    peer["clean_exit"] = True
     assert _edit_snapshot(folder) == setups
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
     report, _ = verify_lap(lap, directory / "review-replay.json")
@@ -6813,6 +7261,8 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     del lap["path"]
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
     assert _edit_snapshot(folder) == setups
+    _setup_observations(output, payload, raw)
+    print("SETUP_PEER=" + json.dumps(peer, separators=(",", ":")))
     print("GARAGE_RECOVERY=" + json.dumps({
         **recovery, "setup_unchanged": True, "setup_previewed": True, "setup_name": document["name"],
         "setup_cells": document["setup"]["cells"], "setup_profile": document["setup"]["profile_id"],
@@ -7322,6 +7772,8 @@ if __name__ == "__main__":
         _review_home()
         import tkinter as tk
         _garage(tk.Tk(), sys.argv[1])
+        if sys.argv[1] == "--garage-review-live":
+            _setup_grid_observations()
     elif sys.argv[1:] == ["--garage-review"]:
         with TemporaryDirectory(prefix="lapsim-review-", dir=Path.cwd()) as temp:
             _run(Path(temp), garage_review=True)
