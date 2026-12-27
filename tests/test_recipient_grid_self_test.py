@@ -208,6 +208,91 @@ def test_windows_installed_references_are_joined_and_isolated(tmp_path, monkeypa
     assert all(not d.exists() for paths in started.values() for d in paths)
 
 
+@pytest.mark.parametrize("mode", ["pass", "timeout", "both_fail", "bad_report", "changed", "interrupt"])
+def test_windows_installed_desktops_capture_before_join(tmp_path, monkeypatch, mode):
+    """Only the coordinator is under test here. Hosted CI supplies the real Tk processes."""
+    import subprocess
+    from threading import Barrier, Event
+    from types import SimpleNamespace
+
+    path = Path(__file__).resolve().parents[1] / "quality/run_package_runtime.py"
+    api = run_path(str(path))
+    pair = api["_windows_desktops"]
+    validate = api["_desktop_grid_inputs"]
+    python = {kind: tmp_path / kind / "python.exe" for kind in ("wheel", "sdist")}
+    sources = {"wheel": "a" * 64, "sdist": "b" * 64}
+    ready, wheel_done = Barrier(2, timeout=5), Event()
+    expired = subprocess.TimeoutExpired("wheel", 300)
+    interrupted = KeyboardInterrupt()
+    private, captured, finished = {}, [], []
+
+    def launch(argv, *, cwd, env, stdout, stderr, timeout, check):
+        kind = Path(argv[0]).parent.name
+        report = tmp_path / f"{kind}-desktop.json"
+        assert argv == [str(python[kind]), "-X", "utf8", "-I", "-m", "lapsim.desktop", "--self-test", str(report)]
+        assert timeout == 300 and check is False and stderr == subprocess.STDOUT
+        assert Path(stdout.name) == tmp_path / f"{kind}-desktop.log"
+        assert " " in cwd.name and "λ" in cwd.name and cwd.is_dir()
+        assert env["TEMP"] == env["TMP"] == env["TMPDIR"]
+        assert env["USERPROFILE"] == env["HOME"] == env["LOCALAPPDATA"] == env["APPDATA"]
+        names = ("TEMP", "HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "MPLCONFIGDIR")
+        private[kind] = {cwd, *(Path(env[key]) for key in names)}
+        assert len(private[kind]) == 7 and all(p.is_dir() and p.parent == cwd.parent for p in private[kind])
+        ready.wait()
+        if kind == "wheel" and mode in {"timeout", "both_fail", "interrupt"}:
+            wheel_done.set()
+            raise interrupted if mode == "interrupt" else expired
+        if kind == "sdist":
+            assert wheel_done.wait(5), "Wheel report must be read before the second writer exits"
+            if mode == "changed":
+                (tmp_path / "wheel-desktop.json").write_bytes(b"replaced")
+        report.write_bytes(b"{}")
+        finished.append(kind)
+        return SimpleNamespace(returncode=int(kind == "sdist" and mode == "both_fail"))
+
+    def capture(path, expected_source):
+        kind = path.name.split("-")[0]
+        try:
+            assert kind in finished and expected_source == sources[kind]
+            assert path == tmp_path / f"{kind}-desktop.json" and path.read_bytes() == b"{}"
+            captured.append(kind)
+            if kind == "wheel" and mode == "bad_report":
+                return validate(path, expected_source)  # reject the incomplete document
+            return {"source": expected_source}, api["_report_stamp"](path)
+        finally:
+            if kind == "wheel":
+                wheel_done.set()
+
+    monkeypatch.setitem(pair.__globals__, "subprocess", SimpleNamespace(run=launch, STDOUT=subprocess.STDOUT))
+    monkeypatch.setitem(pair.__globals__, "_desktop_grid_inputs", capture)
+    args = python, sources, tmp_path
+    if mode == "pass":
+        reports = pair(*args)
+        assert {k: v[0]["source"] for k, v in reports.items()} == sources
+    elif mode == "both_fail":
+        with pytest.raises(ExceptionGroup) as caught:
+            pair(*args)
+        first, second = caught.value.exceptions
+        assert first is expired and isinstance(second, RuntimeError) and "sdist-desktop.log" in str(second)
+    elif mode == "interrupt":
+        with pytest.raises(KeyboardInterrupt) as caught:
+            pair(*args)
+        assert caught.value is interrupted
+    elif mode == "timeout":
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            pair(*args)
+        assert caught.value is expired
+    else:
+        reason = "Invalid wheel-desktop.json" if mode == "bad_report" else "changed during the pair"
+        with pytest.raises(RuntimeError, match=reason):
+            pair(*args)
+    assert "sdist" in finished
+    assert captured == ([] if mode == "both_fail" else ["sdist"] if mode in {"timeout", "interrupt"}
+                        else ["wheel", "sdist"])
+    assert private["wheel"].isdisjoint(private["sdist"])
+    assert all(not p.exists() for paths in private.values() for p in paths)
+
+
 @pytest.fixture
 def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LapSimDesktop]:
     for name in ("LOCALAPPDATA", "XDG_DATA_HOME"):

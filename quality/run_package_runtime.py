@@ -621,7 +621,7 @@ def _fused_grid_identity(report: dict, *, source_root: Path | None = None) -> di
 
 def run(
     argv: list[str], cwd: Path, log: Path, *,
-    timeout=300, offline=False, private_root: Path | None = None,
+    timeout=300, offline=False, private_root: Path | None = None, desktop_caches: bool = False,
 ) -> None:
     env = dict(
         os.environ,
@@ -641,6 +641,14 @@ def run(
             TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp),
             HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
         )
+    if desktop_caches:
+        if private_root is None:
+            raise ValueError("Desktop caches need an isolated root")
+        for variable, name in (("MPLCONFIGDIR", "mpl"), ("XDG_DATA_HOME", "data"),
+                               ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache")):
+            folder = private_root / name
+            folder.mkdir()
+            env[variable] = str(folder)
     if offline:
         env.update(
             HTTP_PROXY="http://127.0.0.1:9",
@@ -1030,6 +1038,59 @@ def _windows_references(wheel: Path, sdist: Path, output: Path, results: dict) -
     results.update(reports)
 
 
+def _installed_desktop(
+    kind: str, python: Path, cwd: Path, output: Path, expected_source: str,
+    *, private_root: Path | None = None,
+) -> tuple[dict, tuple]:
+    report = output / (kind + "-desktop.json")
+    run(
+        [str(python), "-I", "-m", "lapsim.desktop", "--self-test", str(report)],
+        cwd,
+        output / (kind + "-desktop.log"),
+        timeout=300,
+        private_root=private_root,
+        desktop_caches=private_root is not None,
+    )
+    # Capture this writer's report immediately, without waiting for its peer.
+    return _desktop_grid_inputs(report, expected_source)
+
+
+def _windows_desktops(
+    interpreters: dict[str, Path], sources: dict[str, str], output: Path,
+) -> dict[str, tuple[dict, tuple]]:
+    """Pair only the input-independent self-tests. Their Tk children may map."""
+    reports = {}
+    errors: list[Exception] = []
+    with TemporaryDirectory(prefix="lap-gui-") as directory:
+        def check(kind: str) -> tuple[dict, tuple]:
+            root = Path(directory) / kind
+            cwd = root / "work space λ"
+            cwd.mkdir(parents=True)
+            return _installed_desktop(
+                kind, interpreters[kind], cwd, output, sources[kind], private_root=root
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = {kind: pool.submit(check, kind) for kind in ("wheel", "sdist")}
+            wait(jobs.values())
+        for kind, job in jobs.items():
+            try:
+                reports[kind] = job.result()
+            except Exception as error:
+                error.add_note(f"{kind} installed desktop self-test")
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Installed desktop self-tests failed", errors)
+
+    # A report could have been replaced while the other child was still running.
+    for kind, (_, stamp) in reports.items():
+        if _report_stamp(output / (kind + "-desktop.json")) != stamp:
+            raise RuntimeError(f"{kind} desktop report changed during the pair")
+    return reports
+
+
 def verify(output: Path, *, desktop: bool) -> dict:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -1072,27 +1133,6 @@ def verify(output: Path, *, desktop: bool) -> dict:
             if recipient_zip["source_sha256"] != bootstrap_source:
                 raise RuntimeError("Windows kit and sdist source identities differ")
             _windows_quickstart(source, output, installed=False)
-
-        def check_desktop(kind: str, python: Path) -> None:
-            desktop_report = output / (kind + "-desktop.json")
-            run(
-                [
-                    str(python),
-                    "-I",
-                    "-m",
-                    "lapsim.desktop",
-                    "--self-test",
-                    str(desktop_report),
-                ],
-                outside,
-                output / (kind + "-desktop.log"),
-                timeout=300,
-            )
-            inputs, stamp = _desktop_grid_inputs(
-                desktop_report, results[kind]["source"]["source_sha256"]
-            )
-            results[kind].update(inputs)
-            desktop_stamps[desktop_report] = stamp
 
         # Keep both pip installs serial, outside the extraction. Do not warm
         # the shipped CMD's cache by provisioning these two environments first.
@@ -1144,7 +1184,11 @@ def verify(output: Path, *, desktop: bool) -> dict:
             else:
                 results[kind]["reference_suite"] = _reference_suite(kind, python, outside, output)
                 if desktop:
-                    check_desktop(kind, python)
+                    inputs, stamp = _installed_desktop(
+                        kind, python, outside, output, results[kind]["source"]["source_sha256"]
+                    )
+                    results[kind].update(inputs)
+                    desktop_stamps[output / (kind + "-desktop.json")] = stamp
         if parallel_references:
             from windows_launch import exercise
 
@@ -1153,9 +1197,12 @@ def verify(output: Path, *, desktop: bool) -> dict:
             references: dict = {}
             scope = _windows_references(interpreters["wheel"], interpreters["sdist"], output, references)
             windows_lifecycle = exercise(source, first_setup_scope=scope)
-            for kind, python in interpreters.items():
+            sources = {kind: results[kind]["source"]["source_sha256"] for kind in interpreters}
+            reports = _windows_desktops(interpreters, sources, output)
+            for kind, (inputs, stamp) in reports.items():
                 results[kind]["reference_suite"] = references[kind]
-                check_desktop(kind, python)
+                results[kind].update(inputs)
+                desktop_stamps[output / (kind + "-desktop.json")] = stamp
         assert (
             results["wheel"]["source"]["source_sha256"]
             == results["sdist"]["source"]["source_sha256"]
