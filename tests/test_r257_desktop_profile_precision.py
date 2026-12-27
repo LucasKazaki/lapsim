@@ -1245,6 +1245,126 @@ def test_centerline_setup_read_only_car_uses_only_run_settings(desktop, monkeypa
         entry.configure.assert_called_with(state="disabled")
 
 
+# #240 public "Before readback" v1 files. The final digest pins every byte,
+# including the built-in car, raw input strings and solver configuration.
+_DEMO_SETUP_V1 = (
+    (
+        "b1e4d4224b01b2402ca2eee1aca3c90e723acdf714a180b55a91137c60a4c5c3",
+        "a094b5c46cda594bf131c36d48b434cf35b7bf4c1198cd36bce5980d96569784",
+        "25312db1f65954a2410785d77d025ae839b5f0d99663ecabc97454508e5f06d6",
+    ),
+    (
+        "ab8cffb248dd2cfd83a4cc6bb911e84ddae58227c531a23481104b5a153da9f7",
+        "4fccd2e3626db26e27c5c3e1ed0f4f7f6e43f0e87dcab3881b83973b1b5819bb",
+        "8f186b4f3005dfc2fd26bc5c531f2dcd620595e6fa6f0b156d9f0c0654eb7a8e",
+    ),
+)
+
+
+@pytest.mark.parametrize(("course", "grid", "setup_id"), _DEMO_SETUP_V1, ids=("windows", "ubuntu"))
+def test_demo_setup_v1_reopens_released_bytes_without_rewriting(desktop, course, grid, setup_id):
+    from hashlib import sha256
+
+    d = desktop
+    setup = ui.centerline_setup
+    d.inputs["solver_step_m"].set("1")
+    local = setup.capture(d)
+    historical = dict(local, course_sha256=course, grid_sha256=grid)
+    path = setup.save(_setup_folder(d), "Before readback", historical)
+    before = _file_snapshot(path)
+    assert path.stem == sha256(before[0]).hexdigest() == setup_id
+    assert len(before[0]) == 1706
+    current = local["course_sha256"], local["grid_sha256"]
+    if current not in {row[:2] for row in _DEMO_SETUP_V1}:
+        # A different math library may generate an unrecognized local grid.
+        with pytest.raises(ValueError):
+            setup.read(d, path)
+        assert _file_snapshot(path) == before
+        return
+    d.inputs["torque_request_percent"].set("65")
+    name, rebuilt = setup.read(d, path)
+    assert name == "Before readback" and rebuilt == local
+    d._restore_reviewed_setup(path.parent, (path, name, rebuilt))
+    assert setup.capture(d) == local and d.inputs["torque_request_percent"].get() == "80"
+    assert _file_snapshot(path) == before and list(path.parent.iterdir()) == [path]
+    _spy(ui.threading.Thread).assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    {"course_sha256": []}, {"grid_sha256": {}}, {"cells": 392.0},
+    {"road_grip_multiplier": True}, {"effective_vehicle_sha256": "0" * 64},
+    {"solver": {}}, {"course_label": "Other"},
+    {"course_sha256": _DEMO_SETUP_V1[0][0], "grid_sha256": _DEMO_SETUP_V1[1][1]},
+    {"course_sha256": _DEMO_SETUP_V1[1][0], "grid_sha256": _DEMO_SETUP_V1[0][1]},
+], ids=("list", "object", "float-count", "bool-grip", "vehicle", "solver", "label", "mixed-a", "mixed-b"))
+def test_demo_setup_v1_rejects_rehashed_changes(desktop, change):
+    setup = ui.centerline_setup
+    local = setup.capture(desktop)
+    course, grid, _ = next(row for row in _DEMO_SETUP_V1 if row[1] != local["grid_sha256"])
+    altered = dict(local, course_sha256=course, grid_sha256=grid)
+    altered.update(change)
+    path = setup.save(_setup_folder(desktop), "Changed", altered)
+    before = _setup_view(desktop), _file_snapshot(path)
+    with pytest.raises(ValueError):
+        setup.read(desktop, path)
+    assert before == (_setup_view(desktop), _file_snapshot(path))
+
+
+def test_v1_synthetic_registry_matches_installed_observations():
+    from hashlib import sha256
+
+    # Independent digest of the two raw #241 logs. Flatten each SETUP_GRID_*
+    # row to (course ID, cells, course metadata SHA, full geometry SHA).
+    setup = ui.centerline_setup
+    rows = sorted(
+        (course, cells, source, grid)
+        for course, columns in setup._SYNTHETIC_V1_GRIDS.items()
+        for source, column in columns.items()
+        for cells, grid in column.items()
+    )
+    observed = json.dumps(rows, separators=(",", ":")).encode()
+    assert sha256(observed).hexdigest() == "05e44162387ba661d10957f8322b976da8bb3f67e003ead02a50b3d93386cdca"
+    for course, columns in setup._SYNTHETIC_V1_GRIDS.items():
+        left, right = columns.values()
+        assert left.keys() == right.keys()
+        for cells in left:
+            a, b = (
+                {"course_id": course, "cells": cells, "course_sha256": source, "grid_sha256": column[cells]}
+                for source, column in columns.items()
+            )
+            for stored, local in ((a, b), (b, a)):
+                assert setup._matches_synthetic_v1(stored, local)
+                mixed = dict(stored, grid_sha256=local["grid_sha256"])
+                assert not setup._matches_synthetic_v1(mixed, local)
+                assert not setup._matches_synthetic_v1(local, mixed)
+                assert not setup._matches_synthetic_v1(stored, dict(local, cells=0))
+
+
+@pytest.mark.parametrize("target", ["wrong-step", "practice", "demo"])
+def test_demo_setup_v1_refuses_valid_pair_for_different_grid_or_course(desktop, target):
+    from lapsim.ui import course_catalog
+
+    d = desktop
+    setup = ui.centerline_setup
+    d.course_options = course_catalog.COURSE_OPTIONS
+    demo = course_catalog.SYNTHETIC_DEMO_COURSE_ID
+    practice = course_catalog.SYNTHETIC_FSAE_COURSE_ID
+    inputs = setup.capture(d)["inputs"]
+    if target == "wrong-step":
+        inputs["solver_step_m"] = "0.25"
+    selected = practice if target == "practice" else demo
+    other = practice if target == "demo" else demo
+    local = setup._resolve(d, PRIUS, selected, inputs)
+    assert local["cells"] == {"wrong-step": 785, "practice": 1640, "demo": 392}[target]
+    for source, column in setup._SYNTHETIC_V1_GRIDS[other].items():
+        altered = dict(local, course_sha256=source, grid_sha256=column[min(column)])
+        path = setup.save(_setup_folder(d), "Mismatched", altered)
+        before = _setup_view(d), _file_snapshot(path)
+        with pytest.raises(ValueError, match="no longer match"):
+            setup.read(d, path)
+        assert before == (_setup_view(d), _file_snapshot(path))
+
+
 def test_centerline_setup_exclusive_and_detects_valid_json_tampering(desktop):
     from lapsim.ui import centerline_setup
 
