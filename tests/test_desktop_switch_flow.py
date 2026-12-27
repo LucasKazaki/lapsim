@@ -3827,6 +3827,135 @@ def _peer_stop(root, app):
     return cell
 
 
+def _sender_target(home):
+    """Only the hosted installed PR diagnostic may retain this disposable pair."""
+    import re
+
+    env = os.environ
+    if not (
+        __debug__ and __name__ == "__main__" and sys.flags.isolated
+        and env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and env.get("GITHUB_REPOSITORY", "").casefold() == "lucaskazaki/lapsim"
+        and env.get("GITHUB_WORKFLOW") == "Five-tool quality audit" and env.get("GITHUB_JOB") == "installed"
+        and env.get("GITHUB_EVENT_NAME") == "pull_request" and env.get("GITHUB_RUN_ID", "").isdigit()
+        and re.fullmatch(r"refs/pull/[0-9]+/merge", env.get("GITHUB_REF", ""))
+        and re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", ""))
+    ):
+        return None
+    outside = home.parent
+    windows = sys.platform == "win32"
+    assert windows or sys.platform == "linux"
+    assert env["RUNNER_OS"] == ("Windows" if windows else "Linux")
+    assert home.resolve(strict=True) == home
+    assert re.fullmatch(r"lapsim-review-[a-z0-9_]{8}", home.name)
+    assert re.fullmatch(r"lapsim package λ [a-z0-9_]{8}", outside.name)
+    assert str(outside.parent) == (r"C:\Users\runneradmin\AppData\Local\Temp" if windows else "/tmp")
+    kit = outside / ("recipient/LapSim" if windows else "source space λ/python_lapsim-0.1.0")
+    assert Path(__file__).resolve(strict=True) == kit / "tests/test_desktop_switch_flow.py"
+    assert Path(sys.prefix).resolve(strict=True) == kit / ".venv"
+    target = Path(env["RUNNER_TEMP"]) / "lapsim-package-runtime"
+    assert target.is_absolute() and target.resolve(strict=True) == target and target.is_dir()
+    assert (target / "desktop-garage-reload.log").is_file()
+    return target
+
+
+def _sender_receipt(home, receipt):
+    """Use the displayed Save receipt encoder and exclusive publisher, without a native picker."""
+    from lapsim.desktop import (
+        _publish_lap_report,
+        _retained_bytes,
+        _retained_destination,
+    )
+    from lapsim.ui.app import _receipt_fields, _verify_local_receipt
+
+    dest = _retained_destination(home / "peer-receipt.json")
+    fields = _receipt_fields(receipt)
+    _publish_lap_report(dest, fields)
+    raw, stamp = _retained_bytes(dest, 4096)
+    assert json.loads(raw) == fields
+    status = _verify_local_receipt(dest)
+    assert status == f"Replay passed · 392 samples · 17 metrics · source and runtime match · {receipt.run_id[:12]}"
+    assert _retained_bytes(dest, 4096) == (raw, stamp)
+    return {
+        "receipt_bytes": len(raw), "receipt_sha256": sha256(raw).hexdigest(),
+        "stamp": _draft_hash(stamp), "local_status": status, "local_verified": True,
+    }
+
+
+def _check_sender_record(raw, system, commit):
+    """Pin all public synthetic fields before either byte stream can leave scratch."""
+    import re
+
+    from lapsim.experiments.run_record import _runtime_identity
+
+    doc = json.loads(raw)
+    encoded = json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    assert encoded.replace("\n", os.linesep).encode("utf-8") == raw
+    run_id = doc.pop("run_id")
+    assert run_id == _draft_hash(doc)
+    runtime = doc.pop("runtime")
+    assert runtime == _runtime_identity()
+    host = runtime["platform"]
+    assert host["system"] == system and host["machine"] in ("AMD64", "x86_64")
+    assert runtime["python"]["implementation"] == "CPython"
+    for value in (runtime["python"]["version"], *runtime["dependencies"].values()):
+        assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", value)
+    release = host["release"]
+    assert len(release) <= 64 and re.fullmatch(r"[-#0-9.A-Za-z~ :+_]{1,128}", host["version"])
+    if system == "Windows":
+        assert re.fullmatch(r"[0-9.]+(?:-[0-9]+-azure|Server)?", release)
+        setup_id = "25312db1f65954a2410785d77d025ae839b5f0d99663ecabc97454508e5f06d6"
+        telemetry = "fa55562aec5b6b634e4c8165591c811965ac5cfee3be67c387a8dc3728ca6f89"
+    else:
+        assert system == "Linux"
+        assert re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,4}(?:[-.+~][A-Za-z0-9_]{1,16}){0,6}\+?", release)
+        setup_id = "8f186b4f3005dfc2fd26bc5c531f2dcd620595e6fa6f0b156d9f0c0654eb7a8e"
+        telemetry = "9ac15ae66c2215a229ee049335e31ae02f6c36d7af164d400d3dfbb92f9e3a26"
+    assert _draft_hash(doc.pop("telemetry")) == telemetry
+    setup = json.loads(_PEER_SETUPS[setup_id])["setup"]
+    track = doc["settings"]["track"]
+    geometry = _draft_hash(track.pop("geometry"))
+    assert geometry == track.pop("geometry_sha256") == setup["grid_sha256"]
+    source = json.dumps(track.pop("source_course"), sort_keys=True, indent=2, allow_nan=False) + "\n"
+    assert sha256(source.encode()).hexdigest() == setup["course_sha256"]
+    config = doc["configuration"]
+    assert config["base_profile_manifest"].pop("code_commit") == commit
+    assert config["selected_profile_id"] == "prius_2026_le" and config["user_overrides"] is None
+    # Clean #250 reference, including the stock car, solver, result and warnings.
+    assert _draft_hash(doc) == "6e67380c5e7a920c060547fe1c697c8eebd1ca51aa6ca3b81c9f00f6068c290e"
+    return {
+        "run_id": run_id, "file_sha256": sha256(raw).hexdigest(), "byte_count": len(raw),
+        "platform": system, "commit": commit, "telemetry_sha256": telemetry,
+        "geometry_sha256": geometry, "effective_vehicle_config_sha256": config["effective_vehicle_config_sha256"],
+    }
+
+
+def _emit_sender_pair(directory, peer, capture):
+    from lapsim.desktop import _retained_bytes
+
+    target = _sender_target(directory)
+    assert target is not None
+    raw, _ = _retained_bytes(directory / "inspected-2.json", 3 * 1024 * 1024)
+    assert raw == _retained_bytes(directory / "inspected-3.json", 3 * 1024 * 1024)[0]
+    info = _check_sender_record(raw, os.environ["RUNNER_OS"], os.environ["GITHUB_SHA"])
+    assert all(info[k] == peer["lap"][k] for k in ("run_id", "file_sha256", "byte_count", "telemetry_sha256"))
+    sidecar, stamp = _retained_bytes(directory / "peer-receipt.json", 4096)
+    assert _draft_hash(stamp) == capture.pop("stamp")
+    assert len(sidecar) == capture["receipt_bytes"] and sha256(sidecar).hexdigest() == capture["receipt_sha256"]
+    runs = directory / ("local" if os.name == "nt" else "xdg") / "LapSim/runs"
+    expected = {
+        "path": str(runs / (info["run_id"] + ".json")),
+        **{k: info[k] for k in ("run_id", "file_sha256", "byte_count")},
+    }
+    assert sidecar == (json.dumps(expected, indent=2, allow_nan=False) + "\n").encode()
+    for name, data in (("desktop-peer-lap.json", raw), ("desktop-peer-receipt.json", sidecar)):
+        path = target / name
+        with path.open("xb") as stream:
+            assert stream.write(data) == len(data)
+        assert _retained_bytes(path, len(data))[0] == data
+    print("LAP_V2=" + json.dumps({**info, **capture}, separators=(",", ":")))
+
+
 def _peer_setup(root, app):
     """A fresh desktop compares its own control with the other host's unedited setup."""
     from lapsim.desktop import _retained_lap_report
@@ -3949,6 +4078,7 @@ def _peer_setup(root, app):
     assert _edit_snapshot(runs) == prior
     lap, record, receipt = _run_restored_lap(root, app, runs)
     controls()
+    capture = _sender_receipt(home, receipt) if _sender_target(home) else None
     assert record["result"] == reference["result"]
     assert record["settings"] == reference["settings"] and record["configuration"] == reference["configuration"]
     trace = record["telemetry"]
@@ -3986,6 +4116,7 @@ def _peer_setup(root, app):
     assert _edit_snapshot(runs) == saved and _edit_snapshot(folder) == staged
     assert _current_stamp(store) == garage and peer.read_bytes() == _PEER_SETUPS[other]
     return {
+        "sender": capture,
         "saved_id": local.stem, "received": {"setup_id": other, "utf8": peer.read_bytes().decode("utf-8")},
         "mixed_id": mixed.stem, "preview_sha256": preview, "inputs": expected, "control": control, "lap": lap,
         "effective_vehicle_sha256": sha256(vehicle_bytes).hexdigest(),
@@ -7529,6 +7660,12 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
     assert _edit_snapshot(folder) == setups
     _setup_observations(output, payload, raw)
+    capture = peer.pop("sender")
+    if _sender_target(directory):
+        assert capture is not None
+        _emit_sender_pair(directory, peer, capture)
+    else:
+        assert capture is None
     print("SETUP_PEER=" + json.dumps(peer, separators=(",", ":")))
     print("GARAGE_RECOVERY=" + json.dumps({
         **recovery, "setup_unchanged": True, "setup_previewed": True, "setup_name": document["name"],
