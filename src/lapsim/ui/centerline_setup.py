@@ -17,12 +17,14 @@ from typing import TYPE_CHECKING, Any
 
 from lapsim import desktop
 from lapsim.courses.course_bundle import course_geometry_sha256
+from lapsim.courses.solver_grid import MAXIMUM_SOLVER_CELLS
+from lapsim.courses.spatial_track import SpatialTrack
 from lapsim.experiments import default_run_directory
 from lapsim.profiles.adapter import snapshot_vehicle_config
 
 from .course_catalog import (
     IMPORTED_COURSE_PREFIX, ImportedCourseError, check_course_copy,
-    course_source_metadata, load_course, solver_track_for_course,
+    course_source_metadata, load_course, solver_cell_count_for_course, solver_track_for_course,
 )
 from .garage import CAR_INPUT_KEYS
 from .presets import VehicleSetup
@@ -66,20 +68,18 @@ def _course(app: LapSimDesktop, course_id: str):
     return spec, track, source
 
 
-def _number(text: str, label: str) -> float:
-    try:
-        value = float(text)
-        if value == 0 and not Decimal(text).is_zero():
-            raise ValueError("Number underflow")
-    except (ValueError, InvalidOperation) as error:
-        raise ValueError(f"Finish the {label} entry.") from error
-    if not isfinite(value):
-        raise ValueError(f"Enter a finite {label}.")
-    return value
+class RunEntryError(ValueError):
+    """Correctable in the active form, with focus returned to the entry."""
+
+    key: str
 
 
-class DriverRequestError(ValueError):
-    """A driver entry the operator can correct directly in the form."""
+class DriverRequestError(RunEntryError):
+    key = "torque_request_percent"
+
+
+class CellSizeError(RunEntryError):
+    key = "solver_step_m"
 
 
 def _check_text(key: str, text: object) -> None:
@@ -87,9 +87,11 @@ def _check_text(key: str, text: object) -> None:
         return
     if key == "torque_request_percent":
         raise DriverRequestError("Use 1 to 512 printable characters for driver request.")
+    if key == "solver_step_m":
+        raise CellSizeError("Use 1 to 512 printable characters for Cell size (max).")
     if key == "road_grip_percent":
         raise ValueError("Use 1 to 512 printable characters for road grip.")
-    raise ValueError("Expected complete, single-line Centerline inputs.")
+    raise ValueError("Use 1 to 512 printable characters for each car input.")
 
 
 def driver_request_fraction(text: str) -> float:
@@ -120,13 +122,57 @@ def road_grip_multiplier(text: str) -> float:
     return multiplier
 
 
-def _settings(inputs: dict[str, str], length: float) -> tuple[float, float, float]:
-    step = _number(inputs["solver_step_m"], "cell size")
-    request = driver_request_fraction(inputs["torque_request_percent"])
-    grip = road_grip_multiplier(inputs["road_grip_percent"])
-    if not 0 < step <= length:
-        raise ValueError("Cell size must be positive and within the course length.")
-    return step, request, grip
+def cell_size_m(text: str) -> float:
+    """Read the shared entry before applying Centerline or pose-specific grid limits."""
+    _check_text("solver_step_m", text)
+    try:
+        step = float(text)
+    except ValueError as error:
+        raise CellSizeError("Enter a number for Cell size (max).") from error
+    if not isfinite(step) or step <= 0:
+        raise CellSizeError("Cell size (max) must be finite and above 0 m.")
+    return step
+
+
+def grid_request(text: str, course_id: str, track: SpatialTrack) -> tuple[float, int]:
+    """Validate the requested and effective Centerline grid before allocation."""
+    step = cell_size_m(text)
+    if step > track.length_m:
+        raise CellSizeError("Cell size (max) must be within the course length.")
+    limit = f"This Cell size (max) would exceed the {MAXIMUM_SOLVER_CELLS}-cell compute cap."
+    try:
+        count = solver_cell_count_for_course(course_id, track, step)
+    except ValueError as error:
+        # The count policy can reject an excessive ratio before counting arcs.
+        if "5000-cell compute cap" not in str(error):
+            raise
+        raise CellSizeError(limit) from error
+    if count > MAXIMUM_SOLVER_CELLS:
+        raise CellSizeError(limit)
+    return step, count
+
+
+def vehicle_setup(inputs: dict[str, str], request: float) -> VehicleSetup:
+    """Read just the seven editable values, independent of other run controls."""
+    from .app import CAR_FIELDS
+
+    values = {}
+    for label, key, unit in CAR_FIELDS:
+        name = label if unit == "—" else f"{label} ({unit})"
+        message = f"{name} must be a finite, positive number."
+        text = inputs[key]
+        try:
+            _check_text(key, text)
+        except ValueError as error:
+            raise ValueError(f"{message} {error}") from error
+        try:
+            value = float(text)
+        except ValueError as error:
+            raise ValueError(message) from error
+        if not isfinite(value) or value <= 0:
+            raise ValueError(message)
+        values[key] = value
+    return VehicleSetup(**values, torque_request_fraction=request)
 
 
 def _check_inputs(inputs: Any, editable: bool) -> None:
@@ -151,16 +197,13 @@ def _resolve(app: LapSimDesktop, profile_id: str, course_id: str, inputs: dict[s
     editable = saved is not None or profile_id == "prius_2026_le"
     _check_inputs(inputs, editable)
     spec, track, source = _course(app, course_id)
-    step, request, grip = _settings(inputs, track.length_m)
-    grid = solver_track_for_course(course_id, track, step)
-    car = None
-    if editable:
-        car = VehicleSetup(
-            **{key: _number(inputs[key], key) for key in CAR_INPUT_KEYS},
-            torque_request_fraction=request,
-        )
+    step, _ = grid_request(inputs["solver_step_m"], course_id, track)
+    request = driver_request_fraction(inputs["torque_request_percent"])
+    grip = road_grip_multiplier(inputs["road_grip_percent"])
+    car = vehicle_setup(inputs, request) if editable else None
     vehicle, manifest = app._vehicle_for_profile(profile_id, car)
     apply_uniform_road_grip(vehicle, grip)
+    grid = solver_track_for_course(course_id, track, step)
     return {
         "mode": MODE, "profile_id": profile_id, "profile_label": app.profile_id_to_display[profile_id],
         "saved_car_sha256": _digest(asdict(saved)) if saved else None,
@@ -174,8 +217,8 @@ def _resolve(app: LapSimDesktop, profile_id: str, course_id: str, inputs: dict[s
 
 
 def validate_current_run(app: LapSimDesktop) -> None:
-    _settings({k: app.inputs[k].get() for k in RUN_KEYS}, app.track.length_m)
     app._read_run_settings()
+    app._read_road_grip_multiplier()
 
 
 def capture(app: LapSimDesktop) -> Setup:
@@ -337,7 +380,7 @@ def read(app: LapSimDesktop, path: Path) -> tuple[str, Setup]:
         rebuilt = _resolve(app, raw["profile_id"], raw["course_id"], raw["inputs"])
         if _encode(rebuilt) != _encode(raw):
             raise ValueError("Stored settings no longer match the car, course, grid or model.")
-    except DriverRequestError as error:
+    except RunEntryError as error:
         # A damaged file is not an error in the active form.
         raise ValueError(f"Saved setup: {error}") from error
     except (ArithmeticError, KeyError, TypeError) as error:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -619,7 +621,7 @@ def _fused_grid_identity(report: dict, *, source_root: Path | None = None) -> di
 
 def run(
     argv: list[str], cwd: Path, log: Path, *,
-    timeout=300, offline=False, private_root: Path | None = None,
+    timeout=300, offline=False, private_root: Path | None = None, desktop_caches: bool = False,
 ) -> None:
     env = dict(
         os.environ,
@@ -639,6 +641,14 @@ def run(
             TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp),
             HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
         )
+    if desktop_caches:
+        if private_root is None:
+            raise ValueError("Desktop caches need an isolated root")
+        for variable, name in (("MPLCONFIGDIR", "mpl"), ("XDG_DATA_HOME", "data"),
+                               ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache")):
+            folder = private_root / name
+            folder.mkdir()
+            env[variable] = str(folder)
     if offline:
         env.update(
             HTTP_PROXY="http://127.0.0.1:9",
@@ -989,8 +999,9 @@ def _reference_suite(
     return reference
 
 
-def _windows_references(wheel: Path, sdist: Path, output: Path) -> dict:
-    """Overlap only the two independent console children, never desktop checks."""
+@contextmanager
+def _windows_references(wheel: Path, sdist: Path, output: Path, results: dict) -> Iterator[None]:
+    """Overlap only the plain CMD installation with the two isolated console suites."""
     def check(kind: str, python: Path) -> dict:
         # Keep MinGW output under the normal system temp root, not the Unicode kit path.
         with TemporaryDirectory(prefix=f"ref-{kind}-") as directory:
@@ -999,27 +1010,85 @@ def _windows_references(wheel: Path, sdist: Path, output: Path) -> dict:
             cwd.mkdir()
             return _reference_suite(kind, python, cwd, output, private_root=root)
 
+    errors: list[Exception] = []
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = {
             "wheel": pool.submit(check, "wheel", wheel),
             "sdist": pool.submit(check, "sdist", sdist),
         }
-        # Each subprocess retains its own deadline. Join both before propagating
-        # any failure, destroying the installed environments or starting Tk.
+        try:
+            yield
+        except Exception as error:
+            error.add_note("First Windows CMD setup")
+            errors.append(error)
+        # Each child retains its own deadline. Executor exit joins even on
+        # interruption, before any stale-marker check, Tk launch or cleanup.
         wait(jobs.values())
-    errors = []
-    results = {}
+    reports = {}
     for kind, job in jobs.items():
         try:
-            results[kind] = job.result()
+            reports[kind] = job.result()
         except Exception as error:
             error.add_note(f"{kind} installed reference suite")
             errors.append(error)
     if len(errors) == 1:
         raise errors[0]
     if errors:
-        raise ExceptionGroup("Installed reference suites failed", errors)
-    return results
+        raise ExceptionGroup("First setup or installed reference suites failed", errors)
+    results.update(reports)
+
+
+def _installed_desktop(
+    kind: str, python: Path, cwd: Path, output: Path, expected_source: str,
+    *, private_root: Path | None = None,
+) -> tuple[dict, tuple]:
+    report = output / (kind + "-desktop.json")
+    run(
+        [str(python), "-I", "-m", "lapsim.desktop", "--self-test", str(report)],
+        cwd,
+        output / (kind + "-desktop.log"),
+        timeout=300,
+        private_root=private_root,
+        desktop_caches=private_root is not None,
+    )
+    # Capture this writer's report immediately, without waiting for its peer.
+    return _desktop_grid_inputs(report, expected_source)
+
+
+def _windows_desktops(
+    interpreters: dict[str, Path], sources: dict[str, str], output: Path,
+) -> dict[str, tuple[dict, tuple]]:
+    """Pair only the input-independent self-tests. Their Tk children may map."""
+    reports = {}
+    errors: list[Exception] = []
+    with TemporaryDirectory(prefix="lap-gui-") as directory:
+        def check(kind: str) -> tuple[dict, tuple]:
+            root = Path(directory) / kind
+            cwd = root / "work space λ"
+            cwd.mkdir(parents=True)
+            return _installed_desktop(
+                kind, interpreters[kind], cwd, output, sources[kind], private_root=root
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = {kind: pool.submit(check, kind) for kind in ("wheel", "sdist")}
+            wait(jobs.values())
+        for kind, job in jobs.items():
+            try:
+                reports[kind] = job.result()
+            except Exception as error:
+                error.add_note(f"{kind} installed desktop self-test")
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Installed desktop self-tests failed", errors)
+
+    # A report could have been replaced while the other child was still running.
+    for kind, (_, stamp) in reports.items():
+        if _report_stamp(output / (kind + "-desktop.json")) != stamp:
+            raise RuntimeError(f"{kind} desktop report changed during the pair")
+    return reports
 
 
 def verify(output: Path, *, desktop: bool) -> dict:
@@ -1056,40 +1125,18 @@ def verify(output: Path, *, desktop: bool) -> dict:
             bootstrap_source = _decode_evidence(capture.read_bytes())["source_sha256"]
         windows_lifecycle = None
         recipient_zip = None
-        if desktop and os.name == "nt":
-            from windows_launch import exercise
-
+        parallel_references = desktop and os.name == "nt"
+        if parallel_references:
             # Only the on-disk CMD/desktop lane uses the ZIP. The separate pip
             # install below still consumes the original sdist archive.
             source, recipient_zip = _recipient_zip(source, outside)
             if recipient_zip["source_sha256"] != bootstrap_source:
                 raise RuntimeError("Windows kit and sdist source identities differ")
             _windows_quickstart(source, output, installed=False)
-            # The user-facing installer must be the first creator of .venv.
-            windows_lifecycle = exercise(source)
 
-        def check_desktop(kind: str, python: Path) -> None:
-            desktop_report = output / (kind + "-desktop.json")
-            run(
-                [
-                    str(python),
-                    "-I",
-                    "-m",
-                    "lapsim.desktop",
-                    "--self-test",
-                    str(desktop_report),
-                ],
-                outside,
-                output / (kind + "-desktop.log"),
-                timeout=300,
-            )
-            inputs, stamp = _desktop_grid_inputs(
-                desktop_report, results[kind]["source"]["source_sha256"]
-            )
-            results[kind].update(inputs)
-            desktop_stamps[desktop_report] = stamp
-
-        parallel_references = desktop and os.name == "nt"
+        # Keep both pip installs serial, outside the extraction. Do not warm
+        # the shipped CMD's cache by provisioning these two environments first.
+        cache_args = ["--cache-dir", str(outside / "package-pip-cache")] if parallel_references else []
         interpreters: dict[str, Path] = {}
         for kind, package in packages.items():
             environment = outside / kind
@@ -1110,6 +1157,7 @@ def verify(output: Path, *, desktop: bool) -> dict:
                     str(environment),
                     "--disable-pip-version-check",
                     "--no-input",
+                    *cache_args,
                     "--constraint",
                     str(ROOT / "requirements-build.lock"),
                     str(package),
@@ -1136,12 +1184,25 @@ def verify(output: Path, *, desktop: bool) -> dict:
             else:
                 results[kind]["reference_suite"] = _reference_suite(kind, python, outside, output)
                 if desktop:
-                    check_desktop(kind, python)
+                    inputs, stamp = _installed_desktop(
+                        kind, python, outside, output, results[kind]["source"]["source_sha256"]
+                    )
+                    results[kind].update(inputs)
+                    desktop_stamps[output / (kind + "-desktop.json")] = stamp
         if parallel_references:
-            references = _windows_references(interpreters["wheel"], interpreters["sdist"], output)
-            for kind, python in interpreters.items():
+            from windows_launch import exercise
+
+            # The shipped plain CMD still creates the extraction's first .venv.
+            # All visible lifecycle checks follow the join, never inside it.
+            references: dict = {}
+            scope = _windows_references(interpreters["wheel"], interpreters["sdist"], output, references)
+            windows_lifecycle = exercise(source, first_setup_scope=scope)
+            sources = {kind: results[kind]["source"]["source_sha256"] for kind in interpreters}
+            reports = _windows_desktops(interpreters, sources, output)
+            for kind, (inputs, stamp) in reports.items():
                 results[kind]["reference_suite"] = references[kind]
-                check_desktop(kind, python)
+                results[kind].update(inputs)
+                desktop_stamps[output / (kind + "-desktop.json")] = stamp
         assert (
             results["wheel"]["source"]["source_sha256"]
             == results["sdist"]["source"]["source_sha256"]

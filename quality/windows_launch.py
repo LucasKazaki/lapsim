@@ -6,6 +6,7 @@ the shell joins that Job. Never select, close or clean up by window title alone.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 import ctypes as ct
 from ctypes import wintypes as wt
 from hashlib import sha256
@@ -279,7 +280,10 @@ def _attempt(root: Path, env: dict, stage: str, *, frozen: Path | None = None):
         _close(job)
 
 
-def exercise(root: Path, *, frozen: Path | None = None) -> dict:
+def exercise(
+    root: Path, *, frozen: Path | None = None,
+    first_setup_scope: AbstractContextManager[None] | None = None,
+) -> dict:
     env = os.environ.copy()
     local = root / "launch-user-data"
     local.mkdir()
@@ -293,7 +297,10 @@ def exercise(root: Path, *, frozen: Path | None = None) -> dict:
         venv = root / ".venv"
         if venv.exists():
             raise RuntimeError("Clean CMD setup requires an absent environment")
-        evidence["first_setup_exit"] = _attempt(root, env, "first-setup")
+        # Only this plain installation is non-GUI. Exit the scope before
+        # probing the marker or allowing any launch of the desktop.
+        with first_setup_scope if first_setup_scope is not None else nullcontext():
+            evidence["first_setup_exit"] = _attempt(root, env, "first-setup")
         python = venv / "Scripts/python.exe"
         version = json.loads(
             subprocess.check_output(

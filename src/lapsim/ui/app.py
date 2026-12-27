@@ -43,7 +43,7 @@ from .course_catalog import (
     COURSE_OPTIONS, DEFAULT_COURSE_ID, ImportedCourseError,
     SYNTHETIC_DEMO_COURSE_ID,
     course_source_metadata, imported_course_spec, load_course,
-    keep_course_copy, load_course_import, load_imported_course_catalog, solver_cell_count_for_course,
+    keep_course_copy, load_course_import, load_imported_course_catalog,
     solver_track_for_course,
 )
 from .driver_view import DriverCellDecision, DriverFrame, DriverPlayback
@@ -1191,14 +1191,9 @@ class LapSimDesktop:
 
     def _update_cell_count_hint(self) -> None:
         try:
-            cell_size_m = float(self.inputs["solver_step_m"].get())
-            if not np.isfinite(cell_size_m) or not 0.0 < cell_size_m <= self.track.length_m:
-                raise ValueError("invalid cell size")
-            count = solver_cell_count_for_course(
-                self.course_spec.course_id, self.track, cell_size_m,
+            _, count = centerline_setup.grid_request(
+                self.inputs["solver_step_m"].get(), self.course_spec.course_id, self.track,
             )
-            if count > 5000:
-                raise ValueError("requested solver grid exceeds the compute cap")
         except (ValueError, OverflowError):
             self.cell_count_text.set("Enter a valid size within the 5,000-cell limit")
         else:
@@ -1707,8 +1702,8 @@ class LapSimDesktop:
                     return
                 self._check_setup_form(before)
                 self._restore_reviewed_setup(folder, choice)
-        except centerline_setup.DriverRequestError as error:
-            self._show_driver_request_error(f"Setup: {error}")
+        except centerline_setup.RunEntryError as error:
+            self._show_run_entry_error(error, prefix="Setup: ")
         except ImportedCourseError as error:
             self.status_text.set(f"Setup: {error.status()}")
         except FileExistsError:
@@ -2425,12 +2420,7 @@ class LapSimDesktop:
     ) -> tuple[float, SpatialTrack]:
         """Freeze a safe synthetic or sampled-path grid from the shared entry."""
 
-        try:
-            requested_m = float(self.inputs["solver_step_m"].get())
-        except ValueError as error:
-            raise ValueError("Cell size (max) must be a finite number in meters") from error
-        if not isfinite(requested_m) or requested_m <= 0.0:
-            raise ValueError("Cell size (max) must be finite and above 0 m")
+        requested_m = centerline_setup.cell_size_m(self.inputs["solver_step_m"].get())
         if selected_ai_track is not None:
             target_m = min(requested_m, POSE_PREVIEW_MAX_CELL_M)
             cell_count = 0
@@ -3074,12 +3064,14 @@ class LapSimDesktop:
         self._draw_plots(preserve_course_view=True)
         self._draw_driver_view()
 
-    def _show_driver_request_error(self, message: str) -> None:
-        self.status_text.set(message)
-        entry = self.entry_by_key.get("torque_request_percent")
+    def _show_run_entry_error(self, error: centerline_setup.RunEntryError, *, prefix: str = "") -> None:
+        self.status_text.set(f"{prefix}{error}")
+        entry = self.entry_by_key.get(error.key)
         if entry is None:
             return
         entry.focus_set()
+        if error.key == "solver_step_m":
+            return  # Cell size is fixed below the scrolling settings.
         canvas = self.settings_canvas
         bounds = canvas.bbox("all")
         top = entry.winfo_rooty() - canvas.winfo_rooty()
@@ -3096,16 +3088,9 @@ class LapSimDesktop:
         torque_fraction = centerline_setup.driver_request_fraction(
             self.inputs["torque_request_percent"].get()
         )
-        try:
-            solver_step_m = float(self.inputs["solver_step_m"].get())
-        except ValueError as error:
-            raise ValueError("Enter numeric driver request and Cell size (max) values.") from error
-        if not np.isfinite(solver_step_m) or not 0.0 < solver_step_m <= self.track.length_m:
-            raise ValueError("Cell size (max) must be finite and within the course length.")
-        if solver_cell_count_for_course(
-            self.course_spec.course_id, self.track, solver_step_m,
-        ) > 5000:
-            raise ValueError("This Cell size (max) would exceed the 5000-cell compute cap.")
+        solver_step_m, _ = centerline_setup.grid_request(
+            self.inputs["solver_step_m"].get(), self.course_spec.course_id, self.track,
+        )
         return torque_fraction, solver_step_m
 
     def _read_run_inputs(self) -> tuple[VehicleSetup | None, float, float]:
@@ -3116,18 +3101,20 @@ class LapSimDesktop:
         return self._read_vehicle_setup(torque_fraction), solver_step_m, torque_fraction
 
     def _read_vehicle_setup(self, torque_fraction: float = 1.0) -> VehicleSetup:
-        values = {}
-        for label, key, unit in CAR_FIELDS:
-            field_name = label if unit == "—" else f"{label} ({unit})"
-            message = f"{field_name} must be a finite, positive number."
-            try:
-                value = float(self.inputs[key].get())
-            except (ValueError, TypeError, OverflowError) as error:
-                raise ValueError(message) from error
-            if not isfinite(value) or value <= 0.0:
-                raise ValueError(message)
-            values[key] = value
-        return VehicleSetup(**values, torque_request_fraction=torque_fraction)
+        setup = centerline_setup.vehicle_setup(
+            {key: self.inputs[key].get() for key in CAR_INPUT_KEYS}, torque_fraction,
+        )
+        self._check_vehicle_model(setup)
+        return setup
+
+    @staticmethod
+    def _check_vehicle_model(setup: VehicleSetup) -> None:
+        # Positive values can still underflow or overflow in model units.
+        # Only check the active draft or explicitly selected comparison car.
+        try:
+            make_prius_benchmark(setup)
+        except (ArithmeticError, ValueError) as error:
+            raise ValueError("Car inputs are outside the model range. Check speed, power and dimensions.") from error
 
     def _ai_mode_selected(self) -> bool:
         return self.driving_mode_var.get() == "AI racing line (experimental)"
@@ -3960,8 +3947,8 @@ class LapSimDesktop:
             road_grip_multiplier = self._read_road_grip_multiplier()
             ai_assumptions = self._read_ai_assumptions() if self._ai_mode_selected() else None
             ai_road = self._read_ai_road() if ai_assumptions is not None else None
-        except centerline_setup.DriverRequestError as error:
-            self._show_driver_request_error(str(error))
+        except centerline_setup.RunEntryError as error:
+            self._show_run_entry_error(error)
             return
         except ValueError as error:
             messagebox.showerror("Check vehicle inputs", str(error), parent=self.root)
@@ -4030,8 +4017,8 @@ class LapSimDesktop:
             second_id = self.profile_display_to_id[self.compare_b_var.get()]
             if first_id == second_id:
                 raise ValueError("Choose two different car profiles to compare.")
-        except centerline_setup.DriverRequestError as error:
-            self._show_driver_request_error(str(error))
+        except centerline_setup.RunEntryError as error:
+            self._show_run_entry_error(error)
             return
         except (ValueError, KeyError) as error:
             messagebox.showerror("Check comparison", str(error), parent=self.root)
@@ -4043,7 +4030,14 @@ class LapSimDesktop:
                 VehicleSetup(torque_request_fraction=torque_fraction)
                 if profile_id == "prius_2026_le" else None
             )
-            plans.append((profile_id, self.profile_id_to_display[profile_id], setup))
+            label = self.profile_id_to_display[profile_id]
+            if saved is not None and setup is not None:
+                try:
+                    self._check_vehicle_model(setup)
+                except ValueError as error:
+                    messagebox.showerror("Check comparison", f"{label}: {error}", parent=self.root)
+                    return
+            plans.append((profile_id, label, setup))
         self._active_run_input_signature = self._run_input_signature()
         self._set_busy(True)
         self._begin_live_calculation(
