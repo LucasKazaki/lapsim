@@ -94,6 +94,15 @@ def _settings(inputs: dict[str, str], length: float) -> tuple[float, float, floa
     return step, percent / 100, grip / 100
 
 
+def _check_inputs(inputs: Any, editable: bool) -> None:
+    keys = (*CAR_INPUT_KEYS, *RUN_KEYS) if editable else RUN_KEYS
+    if not isinstance(inputs, dict) or inputs.keys() != set(keys) or any(
+        not isinstance(v, str) or not 1 <= len(v) <= 512 or not v.isprintable()
+        for v in inputs.values()
+    ):
+        raise ValueError("Expected complete, single-line Centerline inputs.")
+
+
 def _resolve(app: LapSimDesktop, profile_id: str, course_id: str, inputs: dict[str, str]) -> Setup:
     """Rebuild every derived setting with the same course and car adapters as Run."""
     if not isinstance(profile_id, str) or profile_id not in app.profile_id_to_display:
@@ -106,12 +115,7 @@ def _resolve(app: LapSimDesktop, profile_id: str, course_id: str, inputs: dict[s
         if saved is None or current != saved or app._profile_store_blocked:
             raise ValueError("The source car changed or was removed. Review saved cars.")
     editable = saved is not None or profile_id == "prius_2026_le"
-    keys = (*CAR_INPUT_KEYS, *RUN_KEYS) if editable else RUN_KEYS
-    if not isinstance(inputs, dict) or inputs.keys() != set(keys) or any(
-        not isinstance(v, str) or not 1 <= len(v) <= 512 or not v.isprintable()
-        for v in inputs.values()
-    ):
-        raise ValueError("Expected complete, single-line Centerline inputs.")
+    _check_inputs(inputs, editable)
     spec, track, source = _course(app, course_id)
     step, request, grip = _settings(inputs, track.length_m)
     grid = solver_track_for_course(course_id, track, step)
@@ -219,6 +223,74 @@ def _load(path: Path) -> tuple[str, Setup]:
     return name, setup
 
 
+@dataclass(frozen=True)
+class DeletionReview:
+    """Names for the dialog and the content IDs reviewed before publication."""
+
+    matches: tuple[tuple[str, str], ...]
+    unreadable: tuple[str, ...]
+    documents: tuple[str, ...]
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.matches or self.unreadable)
+
+    def heading(self, name: str) -> str:
+        lines = [f"Keep “{json.dumps(name, ensure_ascii=False)[1:-1]}”"]
+        count, unknown = len(self.matches), len(self.unreadable)
+        if count:
+            lines.append("1 saved setup uses this car." if count == 1 else f"{count} saved setups use this car.")
+        if unknown:
+            lines.append("Cannot check 1 setup file." if unknown == 1 else f"Cannot check {unknown} setup files.")
+        return "\n".join(lines)
+
+
+def review_deletion(folder: Path, profile_id: str) -> DeletionReview:
+    """Read source IDs even when a saved car or a course has since changed."""
+    try:
+        _directory(folder)
+    except FileNotFoundError:
+        return DeletionReview((), (), ())
+    matches, unreadable, documents = [], [], []
+    for path in sorted(folder.iterdir()):
+        if not path.name.casefold().endswith(".json"):
+            continue
+        try:
+            name, raw = _load(path)
+            source = raw.get("profile_id")
+            if raw.get("mode") != MODE or not isinstance(source, str) or not source.strip():
+                raise ValueError("Missing setup source.")
+            user_car = source.startswith("user:")
+            _check_inputs(raw.get("inputs"), user_car or source == "prius_2026_le")
+            digest = raw.get("saved_car_sha256")
+            if user_car:
+                if (not source[5:].strip() or not isinstance(digest, str)
+                        or not re.fullmatch("[a-f0-9]{64}", digest)):
+                    raise ValueError("Invalid saved car reference.")
+            elif digest is not None:
+                raise ValueError("Unexpected saved car reference.")
+        except (OSError, ValueError):
+            unreadable.append(path.name)
+            continue
+        # _load checked the full SHA-256 filename against the original bytes.
+        documents.append(path.name)
+        if source == profile_id:
+            matches.append((name, path.stem[:12]))
+    return DeletionReview(tuple(matches), tuple(unreadable), tuple(documents))
+
+
+def publish(app: LapSimDesktop, folder: Path, name: str, setup: Setup) -> Path:
+    """Serialize setup publication with removal of the referenced Garage car."""
+    source = setup["profile_id"]
+    if not source.startswith("user:"):
+        return save(folder, name, setup)
+    car = app.saved_profiles.get(source)
+    if car is None or _digest(asdict(car)) != setup["saved_car_sha256"]:
+        raise ValueError("The source car changed. Review saved cars.")
+    with app.profile_store.hold_source(car):
+        return save(folder, name, setup)
+
+
 def read(app: LapSimDesktop, path: Path) -> tuple[str, Setup]:
     name, raw = _load(path)
     try:
@@ -287,7 +359,7 @@ class ExitReview:
         if capture(app) != setup or path.parent != app.profile_store.path.parent / "centerline_setups":
             raise ValueError("The car or course changed. Review the setup again.")
         try:
-            save(path.parent, name, setup)
+            publish(app, path.parent, name, setup)
         except FileExistsError:
             # A previous attempt may have saved before another window vetoed
             # teardown. Reuse only the exact original, never replace it.
@@ -336,6 +408,19 @@ def _show(view: tk.Text, message: str) -> None:
     view.delete("1.0", "end")
     view.insert("1.0", message)
     view.configure(state="disabled")
+
+
+def dependency_list(panel: tk.Widget, review: DeletionReview) -> tk.Text:
+    view = _preview(panel)
+    view.configure(height=6)
+    rows = [f"{prefix} · {name}" for name, prefix in review.matches]
+    for filename in review.unreadable:
+        safe = filename if filename.isprintable() else ascii(filename)
+        rows.append(f"Unavailable · {safe}")
+    if review.unreadable:
+        rows.append("\nCheck these files in centerline_setups against your backup before trying again.")
+    _show(view, "\n".join(rows))
+    return view
 
 
 def _modal(app: LapSimDesktop, title: str, action: str, build, *, discard: bool = False):

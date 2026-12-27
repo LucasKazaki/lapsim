@@ -1138,3 +1138,249 @@ def test_centerline_setup_cancel_blocks_nested_actions(current_car, monkeypatch,
     _spy(ui.simpledialog.askstring).assert_not_called()
     _spy(ui.threading.Thread).assert_not_called()
     d.root.destroy.assert_not_called()
+
+
+def _delete_review_state(d):
+    return _setup_view(d), _file_snapshot(d.profile_store.path), {
+        p.name: _file_snapshot(p) for p in _setup_folder(d).glob("*.json")
+    }
+
+
+@pytest.mark.parametrize("case", ["clean", "dirty", "source-drift"])
+def test_delete_setup_protects_all_references_before_any_edit_dialog(deletion, case):
+    from lapsim.ui import centerline_setup
+
+    d, original, sibling = deletion
+    folder = _setup_folder(d)
+    d._select_profile(sibling.profile_id)
+    centerline_setup.save(folder, "Wet", centerline_setup.capture(d))
+    d._select_profile(original.profile_id)
+    first = centerline_setup.save(folder, "Wet", centerline_setup.capture(d))
+    d.inputs["solver_step_m"].set("0.25")
+    d.inputs["road_grip_percent"].set("85")
+    second = centerline_setup.save(folder, "Wet", centerline_setup.capture(d))
+    assert centerline_setup.read(d, second)[1]["cells"] == 785
+    if case == "dirty":
+        _edit_car(d)
+        d.inputs["mass_kg"].set("1e-")
+    elif case == "source-drift":
+        # A changed Garage car can fail Restore but still owns this stable ID.
+        path = d.profile_store.path
+        car_data = json.loads(path.read_bytes())
+        car_data["profiles"][0]["inputs"]["mass_kg"] = 1550.25
+        path.write_text(json.dumps(car_data), encoding="utf-8")
+        d._refresh_profile_menus()
+        d._select_profile(original.profile_id)
+        with pytest.raises(ValueError):
+            centerline_setup.read(d, second)
+
+    def review(name, report):
+        assert name == original.name and report.blocked and report.unreadable == ()
+        assert sorted(report.matches) == sorted(("Wet", p.stem[:12]) for p in (first, second))
+        assert d._switching_profile
+        d._delete_profile()  # Nested Tk events cannot authorize another deletion.
+        d._request_close()
+
+    d._show_delete_dependencies = Mock(side_effect=review)
+    before = _delete_review_state(d)
+    d._delete_profile()
+    d._show_delete_dependencies.assert_called_once()
+    d._confirm_profile_switch.assert_not_called()
+    d._confirm_delete.assert_not_called()
+    d.root.destroy.assert_not_called()
+    assert not d._switching_profile and _delete_review_state(d) == before
+
+
+@pytest.mark.parametrize("damage", [
+    "truncated", "renamed", "missing-id", "empty-inputs", "built-in-with-garage-digest",
+])
+def test_delete_setup_unreadable_dependency_blocks_without_trusting_its_name(deletion, damage):
+    from lapsim.ui import centerline_setup
+
+    d, original, _ = deletion
+    snapshot = centerline_setup.capture(d)
+    # Save with a fresh document digest. The dependency scan still needs an
+    # unambiguous source reference and the right fields, without a lap replay.
+    if damage == "missing-id":
+        del snapshot["profile_id"]
+    elif damage == "empty-inputs":
+        snapshot["inputs"] = {}
+    elif damage == "built-in-with-garage-digest":
+        snapshot["profile_id"] = PRIUS
+        assert snapshot["saved_car_sha256"]
+    path = centerline_setup.save(_setup_folder(d), "Wet", snapshot)
+    if damage == "truncated":
+        path.write_bytes(b"{")
+    elif damage == "renamed":
+        path = path.rename(path.with_name("unknown.json"))
+    _edit_car(d)
+    d._show_delete_dependencies = Mock()
+    before = _delete_review_state(d)
+    d._delete_profile()
+    d._show_delete_dependencies.assert_called_once()
+    name, report = d._show_delete_dependencies.call_args.args
+    assert name == original.name and report.blocked
+    assert report.unreadable == (path.name,) and report.matches == ()
+    d._confirm_profile_switch.assert_not_called()
+    d._confirm_delete.assert_not_called()
+    assert not d._switching_profile and _delete_review_state(d) == before
+
+
+@pytest.mark.parametrize("late", ["linked", "damaged", "unrelated", "removed"])
+def test_delete_setup_rechecks_after_final_confirmation(deletion, late):
+    from lapsim.ui import centerline_setup
+
+    d, original, sibling = deletion
+    d._select_profile(sibling.profile_id)
+    other = centerline_setup.capture(d)
+    if late == "removed":
+        centerline_setup.save(_setup_folder(d), "Earlier", other)
+    d._select_profile(original.profile_id)
+    snapshot = centerline_setup.capture(d)
+    _edit_car(d)
+
+    def confirm(name, copy_name, commit):
+        assert (name, copy_name) == (original.name, "Revised")
+        folder = _setup_folder(d)
+        if late == "removed":
+            path, = folder.glob("*.json")
+            path.rename(path.with_suffix(".backup"))
+        else:
+            path = centerline_setup.save(folder, "New setup", other if late == "unrelated" else snapshot)
+            if late == "damaged":
+                path.write_bytes(b"{")
+        before = _delete_review_state(d)
+        with pytest.raises(ValueError):
+            commit()
+        assert _delete_review_state(d) == before
+
+    d._confirm_delete.side_effect = confirm
+    d._delete_profile()
+    d._confirm_delete.assert_called_once()
+    assert not d._switching_profile
+
+
+@pytest.mark.parametrize("other", ["absent", "empty", "sibling", "new-id"])
+def test_delete_setup_does_not_block_unreferenced_car(deletion, other):
+    from lapsim.ui import centerline_setup
+
+    d, original, sibling = deletion
+    folder = _setup_folder(d)
+    target = original
+    if other == "empty":
+        folder.mkdir()
+    elif other == "sibling":
+        d._select_profile(sibling.profile_id)
+        centerline_setup.save(folder, "Sibling", centerline_setup.capture(d))
+        d._select_profile(original.profile_id)
+    elif other == "new-id":
+        # Simulate external replacement with exactly the same name and seven values.
+        centerline_setup.save(folder, "Older car", centerline_setup.capture(d))
+        d.profile_store.delete(original.profile_id)
+        target = d.profile_store.save(original.name, DEFAULT)
+        assert target.profile_id != original.profile_id and target.inputs == original.inputs
+        d._refresh_profile_menus()
+        d._select_profile(target.profile_id)
+    before = {p: _file_snapshot(p) for p in folder.glob("*.json")}
+    d._show_delete_dependencies = Mock()
+    d._delete_profile()
+    d._show_delete_dependencies.assert_not_called()
+    d._confirm_delete.assert_called_once()
+    assert d._confirm_delete.call_args.args[:2] == (target.name, None)
+    assert d.profile_store.list_profiles() == (sibling,) and not d._switching_profile
+    assert {p: _file_snapshot(p) for p in folder.glob("*.json")} == before
+    if other == "absent":
+        assert not folder.exists()
+    elif other == "sibling":
+        path, = before
+        assert centerline_setup.read(d, path)[1]["profile_id"] == sibling.profile_id
+
+
+@pytest.mark.parametrize("route", ["save", "exit"])
+def test_delete_setup_writer_contention_preserves_form_until_retry(deletion, monkeypatch, route):
+    from lapsim.ui import centerline_setup
+
+    d, _, _ = deletion
+    d.inputs["road_grip_percent"].set("85")
+    snapshot = centerline_setup.capture(d)
+    before = _delete_review_state(d)
+    monkeypatch.setattr(centerline_setup, "ask_save", lambda *_: "Wet")
+    monkeypatch.setattr(centerline_setup, "ask_exit", lambda *_: ("save", "Wet"))
+    plan = centerline_setup.ExitReview.start(d)
+    if route == "exit":
+        assert plan.plan(d) and plan.choice is not None
+    with ProfileStore(d.profile_store.path)._writer_guard():
+        if route == "save":
+            d._save_setup()
+            assert "Garage is busy" in d.status_text.get()
+        else:
+            with pytest.raises(OSError, match="Garage is busy"):
+                plan.commit(d)
+    assert not d._switching_profile and _delete_review_state(d) == before
+    if route == "save":
+        d._save_setup()
+    else:
+        plan.commit(d)
+    path, = _setup_folder(d).iterdir()
+    assert centerline_setup.read(d, path) == ("Wet", snapshot)
+    assert _file_snapshot(d.profile_store.path) == before[1]
+
+
+def test_delete_setup_source_removed_between_capture_and_publication(deletion, monkeypatch):
+    from lapsim.ui import centerline_setup
+
+    d, original, sibling = deletion
+    store = d.profile_store
+    before = _setup_view(d)
+    capture = centerline_setup.capture
+    captures = []
+
+    def interleave(app):
+        snapshot = capture(app)
+        captures.append(snapshot)
+        if len(captures) == 2:  # Commit-time recapture completed, file not yet published.
+            ProfileStore(store.path).delete(original.profile_id)
+        return snapshot
+
+    monkeypatch.setattr(centerline_setup, "capture", interleave)
+    monkeypatch.setattr(centerline_setup, "ask_save", lambda *_: "Wet")
+    d._save_setup()
+    assert len(captures) == 2 and captures[0] == captures[1]
+    assert store.list_profiles() == (sibling,)
+    assert "source car changed" in d.status_text.get()
+    assert _setup_view(d) == before and not d._switching_profile
+    assert not _setup_folder(d).exists()
+
+
+def test_delete_setup_new_reference_after_garage_staging_prevents_replacement(deletion, monkeypatch):
+    from contextlib import contextmanager
+
+    from lapsim.ui import centerline_setup
+
+    d, original, sibling = deletion
+    setup = centerline_setup.capture(d)
+    store = d.profile_store
+    guard = store._writer_guard
+    before = _setup_view(d), _file_snapshot(store.path)
+
+    @contextmanager
+    def setup_first():
+        stage, = store.path.parent.glob(".car_profiles_*.tmp")
+        assert json.loads(stage.read_bytes())["profiles"] == [asdict(sibling)]
+        centerline_setup.save(_setup_folder(d), "Wet", setup)
+        with guard():
+            yield
+
+    def confirm(name, copy_name, commit):
+        with pytest.raises(ValueError, match="setups changed"):
+            commit()
+
+    monkeypatch.setattr(store, "_writer_guard", setup_first)
+    d._confirm_delete.side_effect = confirm
+    d._delete_profile()
+    d._confirm_delete.assert_called_once()
+    assert before == (_setup_view(d), _file_snapshot(store.path))
+    assert store.list_profiles() == (original, sibling)
+    assert not list(store.path.parent.glob(".car_profiles_*.tmp"))
+    path, = _setup_folder(d).iterdir()
+    assert centerline_setup.read(d, path) == ("Wet", setup)

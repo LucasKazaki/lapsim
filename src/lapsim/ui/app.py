@@ -2220,7 +2220,7 @@ class LapSimDesktop:
                 self._check_setup_form(before)
                 if centerline_setup.capture(self) != snapshot:
                     raise ValueError("The car or course changed. Review the setup again.")
-                path = centerline_setup.save(folder, name, snapshot)
+                path = centerline_setup.publish(self, folder, name, snapshot)
                 self._setup_baseline = centerline_setup.run_text(self)
                 self.status_text.set(f"Setup saved · {name.strip()} · {path.stem[:12]}")
             else:
@@ -2614,16 +2614,30 @@ class LapSimDesktop:
             ):
                 raise ValueError("Garage selection or edits changed. Cancel and review the car.")
 
+        store = self.profile_store
+        folder = store.path.parent / "centerline_setups"
+
+        def recheck() -> None:
+            # Called under the same writer guard as setup publication, after staging.
+            check_selection()
+            if (self.profile_store is not store or store.path.parent / "centerline_setups" != folder
+                    or centerline_setup.review_deletion(folder, profile_id) != reviewed):
+                raise ValueError("Centerline setups changed. Cancel and review the car again.")
+
         def commit() -> None:
             check_selection()
             copy_as = (copy_name, self._read_vehicle_setup()) if copy_name is not None else None
-            verified, copy = self.profile_store.delete_selected(profile_id, expected, copy_as)
+            verified, copy = store.delete_selected(profile_id, expected, copy_as, before_publish=recheck)
             self._set_profile_menus(verified)
             self._select_profile(copy.profile_id if copy is not None else "prius_2026_le")
             self.status_text.set(DELETE_COPY_NOTICE if copy is not None else DELETE_NOTICE)
 
         self._switching_profile = True
         try:
+            reviewed = centerline_setup.review_deletion(folder, profile_id)
+            if reviewed.blocked:
+                self._show_delete_dependencies(name, reviewed)
+                return
             if raw != self._car_baseline:
                 choice = self._confirm_profile_switch(None, current, raw, deleting=True)
                 if choice is None:
@@ -2638,6 +2652,39 @@ class LapSimDesktop:
             self.status_text.set(f"Garage could not confirm deletion. {error}")
         finally:
             self._switching_profile = False
+
+    def _show_delete_dependencies(self, name: str, review: centerline_setup.DeletionReview) -> None:
+        """Explain why the car must remain, without offering a destructive action."""
+        dialog = self.delete_dialog = tk.Toplevel(self.root)
+        try:
+            dialog.withdraw()
+            dialog.title("Keep saved profile")
+            dialog.transient(self.root)
+            panel = tk.Frame(dialog, padx=14, pady=12)
+            panel.pack(fill="both", expand=True)
+            cancel = tk.Button(panel, text="Cancel", width=12, command=dialog.destroy)
+            self.delete_buttons = {"cancel": cancel}
+            cancel.pack(side="bottom", anchor="e", pady=(6, 0))
+            self.delete_message = tk.Label(
+                panel, text=review.heading(name), font=FONT_BOLD, wraplength=410, justify="left",
+            )
+            self.delete_message.pack(anchor="w")
+            tk.Label(
+                panel, text="Deleting the source car prevents setup restore. A new car with the same "
+                "name has a different ID. Nothing has changed.", wraplength=410, justify="left",
+            ).pack(anchor="w", pady=5)
+            self.delete_dependencies = centerline_setup.dependency_list(panel, review)
+            dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+            dialog.bind("<Escape>", lambda _event: dialog.destroy())
+            dialog.deiconify()
+            dialog.wait_visibility()
+            dialog.grab_set()
+            cancel.focus_set()
+            dialog.wait_window()
+        finally:
+            self.delete_dialog = None
+            if dialog.winfo_exists():
+                dialog.destroy()
 
     def _confirm_delete(
         self, name: str, copy_name: str | None, commit: Callable[[], None],

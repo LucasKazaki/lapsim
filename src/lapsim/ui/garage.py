@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -190,7 +190,7 @@ class ProfileStore:
 
     def delete_selected(
         self, profile_id: str, expected: dict[str, SavedCarProfile],
-        copy_as: tuple[str, VehicleSetup] | None,
+        copy_as: tuple[str, VehicleSetup] | None, *, before_publish: Callable[[], None] | None = None,
     ) -> tuple[tuple[SavedCarProfile, ...], SavedCarProfile | None]:
         """Replace the selected profile and optional new copy in one publication."""
         if profile_id not in expected:
@@ -206,7 +206,7 @@ class ProfileStore:
         if copy is not None:
             remaining.append(copy)
         intended = deepcopy(tuple(remaining))
-        self._write(remaining, expected=expected)
+        self._write(remaining, expected=expected, before_publish=before_publish)
         try:
             reloaded = self.list_profiles()
             if reloaded != intended:
@@ -248,8 +248,17 @@ class ProfileStore:
                 raise OSError("Garage lock changed on disk. Check the profile folder.")
             yield
 
+    @contextmanager
+    def hold_source(self, source: SavedCarProfile) -> Iterator[None]:
+        """Keep the reviewed source stable while Desktop saves a dependent setup."""
+        with self._writer_guard():
+            if source not in self.list_profiles():
+                raise ValueError("The source car changed or was removed. Review saved cars.")
+            yield
+
     def _write(
         self, profiles: list[SavedCarProfile], *, expected: dict[str, SavedCarProfile],
+        before_publish: Callable[[], None] | None = None,
     ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         document = {
@@ -271,6 +280,8 @@ class ProfileStore:
                 # Detect a completed intervening edit while excluding new
                 # LapSim publications until replacement has finished.
                 self._current_profiles(expected)
+                if before_publish is not None:
+                    before_publish()
                 if (
                     not os.path.samestat(owner, stage.lstat()) or stage.read_bytes() != raw
                     or not os.path.samestat(owner, stage.lstat())

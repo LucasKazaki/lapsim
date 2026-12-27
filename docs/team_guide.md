@@ -160,10 +160,13 @@ then any Four-wheel drafts. **Save setup** keeps the displayed car values
 alongside the run settings, even if you declined a separate Garage copy.
 **Cancel** at any prompt keeps the session open without applying the choices.
 
-**Delete saved** confirms the selected car by name. For an edited car, first
-choose **Save copy** under a new name or **Discard**. Cancel either prompt
-to keep both the saved car and the current inputs. Deleting a profile leaves
-saved laps and other cars on disk.
+**Delete saved** first checks the selected car against saved Centerline
+setups. **Keep saved profile** lists the setups that need the original car.
+A new car with the same name gets a different ID. Choose **Cancel** to keep
+your edits. If a setup file is unavailable, check it against your backup.
+For a car with no dependent setups, review any edits with **Save copy** or
+**Discard**, then confirm the car by name. Other cars and saved laps stay
+on disk.
 
 The Prius is a simplified power-equivalent front-drive benchmark, not a hybrid
 transaxle model. The repository baseline and optional TREV scenarios have their
