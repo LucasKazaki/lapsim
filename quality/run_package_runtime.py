@@ -1335,13 +1335,41 @@ def verify(output: Path, *, desktop: bool) -> dict:
                 output / "desktop-garage-current.log",
                 timeout=80,
             )
+            # Temporary PR diagnostic. Only the isolated hosted script may
+            # select a peer record; keep it outside the artifact until exit.
+            retain_peer = (
+                os.environ.get("GITHUB_ACTIONS") == "true"
+                and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+                and os.environ.get("GITHUB_REPOSITORY", "").casefold() == "lucaskazaki/lapsim"
+                and os.environ.get("GITHUB_JOB") == "installed"
+                and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            )
+            review_log = output / "desktop-garage-reload.log"
             run(
                 [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
-                 "--garage-review"],
+                 "--garage-review", *(["--retain-peer"] if retain_peer else [])],
                 outside,
-                output / "desktop-garage-reload.log",
+                review_log,
                 timeout=80,
             )
+            if retain_peer:
+                marker, = [line.removeprefix(b"LAP_V2=") for line in review_log.read_bytes().splitlines()
+                           if line.startswith(b"LAP_V2=")]
+                identity = _decode_evidence(marker)
+                staged = outside / "peer-lap.capture"
+                before = _report_stamp(staged)
+                raw = staged.read_bytes()
+                if (before != _report_stamp(staged) or len(raw) != identity["byte_count"]
+                        or sha256(raw).hexdigest() != identity["file_sha256"]
+                        or identity["commit"] != results["wheel"]["source"]["code_commit"]):
+                    raise ValueError("Peer lap capture differs from the installed GUI receipt")
+                target = output / "desktop-peer-lap.json"
+                temporary_lap = target.with_suffix(".part")
+                with temporary_lap.open("xb") as stream:
+                    stream.write(raw)
+                if temporary_lap.read_bytes() != raw or target.exists() or target.is_symlink():
+                    raise ValueError("Peer lap artifact changed")
+                temporary_lap.rename(target)
             run(
                 [str(editable), "-I", "-B", str(source / "tests/test_desktop_switch_flow.py"),
                  "--centerline-setup"],

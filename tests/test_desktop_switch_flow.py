@@ -7201,6 +7201,71 @@ def _setup_observations(output, payload, raw):
     print("SETUP_V1=" + json.dumps({"setup_id": digest, "utf8": raw.decode("utf-8")}, separators=(",", ":")))
 
 
+def _peer_capture(raw, peer):
+    """Validate only the disposable #242 synthetic record. Never rewrite its bytes."""
+    import re
+
+    from lapsim.experiments.run_record import _runtime_identity
+
+    # Deliberately invariant to a new build/runtime, but no other differences
+    # from the audited synthetic payload beyond the two measured grids/traces.
+    system = {"linux": "Linux", "win32": "Windows"}[sys.platform]
+    telemetry = {
+        "Linux": "9ac15ae66c2215a229ee049335e31ae02f6c36d7af164d400d3dfbb92f9e3a26",
+        "Windows": "fa55562aec5b6b634e4c8165591c811965ac5cfee3be67c387a8dc3728ca6f89",
+    }[system]
+    local = peer["saved_id"]
+    received = peer["received"]["setup_id"]
+    assert {local, received} == set(_PEER_SETUPS)
+    setup = json.loads(_PEER_SETUPS[local])["setup"]
+    assert setup["profile_id"] == "prius_2026_le" and setup["course_id"] == "synthetic_rounded_rectangle_v1"
+    lap = peer["lap"]
+    assert lap == peer["control"] and peer["prior_run_id"] != lap["run_id"]
+    assert lap["cells"] == 392 and lap["channels"] == 198
+    assert peer["replay"]["run_id"] == lap["run_id"] and len(peer["replay"]["max_errors"]) == 17
+    assert len(raw) == lap["byte_count"] <= 2_100_000 and sha256(raw).hexdigest() == lap["file_sha256"]
+    body = json.loads(raw)
+    # Reject hidden fields from duplicate keys, trailing data, or alternate encodings.
+    pretty = json.dumps(body, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    assert pretty.replace("\n", os.linesep).encode() == raw
+    run_id = body.pop("run_id")
+    assert body["schema_version"] == 2 and run_id == _draft_hash(body) == lap["run_id"]
+    assert _draft_hash(body.pop("telemetry")) == telemetry == lap["telemetry_sha256"]
+    track = body["settings"]["track"]
+    grid = track.pop("geometry_sha256")
+    assert _draft_hash(track.pop("geometry")) == grid == setup["grid_sha256"] == peer["local_grid_sha256"]
+    source = json.dumps(track.pop("source_course"), sort_keys=True, indent=2, allow_nan=False) + "\n"
+    assert sha256(source.encode()).hexdigest() == setup["course_sha256"] == peer["local_course_sha256"]
+
+    manifest = body["configuration"]["base_profile_manifest"]
+    commit = manifest.pop("code_commit")
+    assert manifest.pop("dirty_worktree") is False and commit == os.environ["GITHUB_SHA"]
+    assert re.fullmatch("[0-9a-f]{40}", commit)
+    assert body["validity"].pop("warnings") == [
+        "Equivalent power source and estimated tire/aero/pack inputs; hybrid drivetrain is not modeled.",
+        "Some telemetry channels have unspecified units.",
+    ]
+    runtime = body.pop("runtime")
+    assert runtime == _runtime_identity()
+    host = runtime["platform"]
+    assert host["system"] == system == os.environ["RUNNER_OS"]
+    assert host["machine"] in ("AMD64", "x86_64") and runtime["python"]["implementation"] == "CPython"
+    for version in [runtime["python"]["version"], *runtime["dependencies"].values()]:
+        assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version)
+    assert re.fullmatch(r"[0-9.]+(?:-[0-9]+-azure|Server)?", host["release"])
+    assert re.fullmatch(r"[-#0-9.A-Za-z~ :+_]{1,128}", host["version"])
+    # Covers every remaining property and value, including empty overrides,
+    # profile, solver, 1 m/80%/100% settings, vehicle, labels and result.
+    assert _draft_hash(body) == "633adeee1db6d610b2c46cbbb387f397eeef826b4309f7c38ddcc0e2142a4ad2"
+    return {
+        "origin": "garage-review-reopen", "system": system, "commit": commit,
+        "saved_id": local, "received_id": received, "run_id": run_id,
+        "byte_count": len(raw), "file_sha256": lap["file_sha256"], "telemetry_sha256": telemetry,
+        "geometry_sha256": grid,
+        "effective_vehicle_config_sha256": body["configuration"]["effective_vehicle_config_sha256"],
+    }
+
+
 def _review_receipt(directory, run, script, payload, verify_lap):
     """Reload from a clean launch, then replay the lap without its former Garage source."""
     assert directory.name.startswith("lapsim-review-") and not list(directory.iterdir())
@@ -7262,6 +7327,24 @@ def _review_receipt(directory, run, script, payload, verify_lap):
     assert _current_stamp(path) == store and _edit_snapshot(runs) == before
     assert _edit_snapshot(folder) == setups
     _setup_observations(output, payload, raw)
+    if sys.argv[1:] == ["--garage-review", "--retain-peer"]:
+        outside = directory.parent
+        if not __debug__ or not sys.flags.isolated:
+            raise RuntimeError("Peer diagnostic requires isolated, checked execution")
+        assert outside == Path.cwd().resolve() and outside.name.startswith("lapsim package λ ")
+        assert Path(__file__).resolve() == Path(sys.prefix).resolve().parent / "tests/test_desktop_switch_flow.py"
+        assert Path(sys.prefix).resolve().is_relative_to(outside)
+        assert os.environ["GITHUB_JOB"] == "installed" and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
+        assert os.environ["GITHUB_REPOSITORY"].casefold() == "lucaskazaki/lapsim"
+        assert os.environ["GITHUB_EVENT_NAME"] == "pull_request" and os.environ["GITHUB_ACTIONS"] == "true"
+        observed = _current_stamp(directory / "inspected-2.json")
+        assert observed is not None
+        lap_bytes, mtime = observed
+        assert mtime == stamps[2] and lap_bytes == (directory / "inspected-3.json").read_bytes()
+        identity = _peer_capture(lap_bytes, peer)
+        with (outside / "peer-lap.capture").open("xb") as stream:
+            stream.write(lap_bytes)
+        print("LAP_V2=" + json.dumps(identity, separators=(",", ":")))
     print("SETUP_PEER=" + json.dumps(peer, separators=(",", ":")))
     print("GARAGE_RECOVERY=" + json.dumps({
         **recovery, "setup_unchanged": True, "setup_previewed": True, "setup_name": document["name"],
@@ -7774,7 +7857,7 @@ if __name__ == "__main__":
         _garage(tk.Tk(), sys.argv[1])
         if sys.argv[1] == "--garage-review-live":
             _setup_grid_observations()
-    elif sys.argv[1:] == ["--garage-review"]:
+    elif sys.argv[1:] in (["--garage-review"], ["--garage-review", "--retain-peer"]):
         with TemporaryDirectory(prefix="lapsim-review-", dir=Path.cwd()) as temp:
             _run(Path(temp), garage_review=True)
     elif sys.argv[1:] in (["--setup-save"], ["--setup-restore"]):
