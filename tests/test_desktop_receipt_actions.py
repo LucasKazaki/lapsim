@@ -140,6 +140,154 @@ def test_close_during_replay_and_failure_preserve_results(receipt, monkeypatch):
     window._schedule_after.assert_called_once()
 
 
+@pytest.mark.parametrize("prefix", ["/another user's/λ/", "C:\\Users\\Team Lap\\λ\\"])
+def test_moved_receipt_replays_only_explicit_file(comparison_files, tmp_path, monkeypatch, prefix):
+    from lapsim.experiments.run_record import RunRecord
+
+    record = RunRecord._from_bytes(comparison_files[0])
+    saved = record.save_with_receipt(tmp_path / f"{record.run_id}.json")
+    fields = app._receipt_fields(saved)
+    # Exercise either sender's path grammar, independent of the reader platform.
+    fields["path"] = prefix + saved.path.name
+    path = tmp_path / "original receipt.json"
+    desktop._publish_lap_report(path, fields)
+    moved = saved.path.rename(tmp_path / "renamed lap λ.json")
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in (path, moved)]
+    with pytest.raises(ValueError, match="run directory"):
+        app._verify_local_receipt(path)
+
+    read = desktop._retained_bytes
+    reads = []
+
+    def protected_read(source, cap):
+        assert source in (path, moved)
+        reads.append(source)
+        return read(source, cap)
+
+    monkeypatch.setattr(desktop, "_retained_bytes", protected_read)
+    monkeypatch.setattr(app, "default_run_directory", lambda: pytest.fail("unexpected local lookup"))
+    message = app._verify_receipt(path, moved_lap=moved)
+    assert message.startswith("Replay passed · 392 samples · 17 metrics · ")
+    assert message.endswith(saved.run_id[:12])
+    assert reads == [path, moved, moved, path]
+    assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in (path, moved)] == before
+    assert set(tmp_path.iterdir()) == {path, moved}
+
+
+@pytest.mark.parametrize("original", [
+    None, 5, "", "/elsewhere/wrong.json", "relative/", "/a/../", "/a/./", "//host/",
+    "/a\n/", "/a/\x00/", "/a\\b/", "file:///a/", "\\\\server\\share\\", "\\\\?\\C:\\",
+    "C:relative\\", "C:\\..\\", "C:\\folder:stream\\", "C:\\aux.txt\\", "C:\\a.\\",
+])
+def test_moved_receipt_rejects_invalid_original_name(receipt, monkeypatch, original):
+    path, fields = receipt
+    if isinstance(original, str) and original.endswith(("/", "\\")):
+        original += fields["run_id"] + ".json"
+    path.write_text(json.dumps(fields | {"path": original}), encoding="utf-8")
+    replay = Mock()
+    monkeypatch.setattr(desktop, "_retained_lap_report", replay)
+    with pytest.raises(ValueError, match="original lap filename"):
+        app._verify_receipt(path, moved_lap=Path(fields["path"]))
+    replay.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["count", "digest", "id", "same_size"])
+def test_moved_receipt_requires_all_pins_before_model(comparison_files, tmp_path, monkeypatch, fault):
+    from lapsim.experiments import lap_replay
+
+    data = comparison_files[0]
+    moved = tmp_path / "moved.json"
+    moved.write_bytes(data if fault != "same_size" else b"!" + data[1:])
+    rid = "0" * 64 if fault == "id" else json.loads(data)["run_id"]
+    path = tmp_path / "receipt.json"
+    desktop._publish_lap_report(path, {
+        "path": f"/old/{rid}.json", "run_id": rid,
+        "byte_count": len(data) + int(fault == "count"),
+        "file_sha256": "0" * 64 if fault == "digest" else sha256(data).hexdigest(),
+    })
+    model = Mock()
+    monkeypatch.setattr(lap_replay, "_replay_loaded_lap", model)
+    assert app._verify_receipt(path, moved_lap=moved).startswith("Replay failed")
+    model.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ["receipt", "lap"])
+def test_moved_receipt_rejects_identical_replacement_during_replay(
+    comparison_files, tmp_path, monkeypatch, target,
+):
+    from lapsim.experiments import lap_replay
+    from lapsim.experiments.run_record import RunRecord
+
+    record = RunRecord._from_bytes(comparison_files[0])
+    saved = record.save_with_receipt(tmp_path / f"{record.run_id}.json")
+    path = tmp_path / "original receipt.json"
+    desktop._publish_lap_report(path, app._receipt_fields(saved))
+    moved = saved.path.rename(tmp_path / "selected.json")
+    replace = path if target == "receipt" else moved
+    other = tmp_path / "other"
+    other.write_bytes(replace.read_bytes())
+    replay = lap_replay._replay_loaded_lap
+
+    def swap(loaded):
+        result = replay(loaded)
+        assert result.model_agreement and result.replay_completed
+        other.replace(replace)
+        return result
+
+    monkeypatch.setattr(lap_replay, "_replay_loaded_lap", swap)
+    assert app._verify_receipt(path, moved_lap=moved).startswith("Replay failed")
+    assert not other.exists()
+
+
+@pytest.mark.parametrize("decision", ["cancel", "closed", "invalid"])
+def test_moved_dialog_and_worker_preserve_display_and_block_reentry(tmp_path, monkeypatch, decision):
+    window = _window()
+    prior = window._displayed_run_records
+    selected = tmp_path / "bad.json", tmp_path / "lap.json"
+    selected[0].write_bytes(b"bad receipt")
+    draft = Mock()
+    draft.get.return_value = "1e-"
+    window.inputs = {"mass_kg": draft}
+    status, busy, schedule = window.status_text.set, window._set_busy, window._schedule_after
+    assert isinstance(status, Mock) and isinstance(busy, Mock) and isinstance(schedule, Mock)
+    calls = []
+
+    def choose(owner):
+        calls.append(owner)
+        assert owner._receipt_dialog and owner._launch_or_close_blocked()
+        owner._request_close()
+        owner._verify_saved_lap()
+        owner._verify_moved_lap()
+        assert not owner._closed and owner._lap_job is None
+        if decision == "closed":
+            owner._closed = True
+        return None if decision == "cancel" else selected
+
+    monkeypatch.setattr(app.desktop_views, "choose_moved_lap", choose)
+    window._verify_moved_lap()
+    assert calls == [window] and not window._receipt_dialog
+    if decision == "invalid":
+        job = window._lap_job
+        assert job is not None and job.worker is not None and job.kind == "verify_receipt"
+        window._request_close()
+        assert window.run_in_progress and not window._closed
+        job.worker.join(timeout=5)
+        assert not job.worker.is_alive()
+        window._poll_result()
+        assert status.call_args.args[0].startswith("Replay failed")
+        assert window._lap_job is None and not window.run_in_progress
+        schedule.assert_called_once()
+    else:
+        assert window._lap_job is None
+        status.assert_not_called()
+        busy.assert_not_called()
+    assert window._displayed_run_records is prior
+    assert window.inputs["mass_kg"] is draft and draft.get() == "1e-"
+    draft.set.assert_not_called()
+    assert list(tmp_path.iterdir()) == [selected[0]]
+    assert selected[0].read_bytes() == b"bad receipt"
+
+
 @pytest.fixture(scope="module")
 def comparison_files(tmp_path_factory):
     """Real desktop Compare production path, with no Tk or private courses."""
