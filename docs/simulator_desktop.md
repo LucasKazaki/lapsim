@@ -266,6 +266,14 @@ Cell size must be positive, within the course length and produce at most
 Each snapshot has a separate SHA-256 filename under `centerline_setups`
 beside `car_profiles.json`. Changing a value or name creates a new file.
 The list shows the first 12 hash characters to distinguish similar names.
+
+If a file is marked **Unavailable**, select it to see the filename and reason.
+**Restore** stays disabled for that file. You can still select another setup
+or choose **Cancel**. Compare the file with a trusted backup. Recovery needs
+the original contents and matching filename, including all 64 lowercase
+hash characters and the lowercase `.json` extension. Keep unknown files
+unchanged.
+
 Snapshots depend on the selected source car, course and solver settings.
 Keep the originals available. If a source changes, use **Review saved cars…**
 or reopen the course and save a new setup. A damaged file, an incompatible

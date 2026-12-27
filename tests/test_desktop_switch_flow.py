@@ -2632,6 +2632,83 @@ def _keep_dependency(root, app, selected, matches, *, damaged=None, switch_to=No
     assert _edit_snapshot(folder) == setups and _current_stamp(app.profile_store.path) == store
 
 
+def _review_unavailable(root, app, selected, parked, originals, blocked, retained):
+    """Review real renamed and damaged copies without committing a restore."""
+    folder = _dependency_folder()
+    first, second = blocked
+    renamed = folder / "Other plan.json"
+    valid = f"{second.stem[:12]} · {blocked[second]}"
+    rows = {"renamed": f"Unavailable · {renamed.name}", "valid": valid, "damaged": f"Unavailable · {first.name}"}
+    store = _current_stamp(app.profile_store.path)
+    selections, counts = [], []
+
+    def exercise(sequence):
+        before = _edit_snapshot(folder)
+        status = app.status_text.get()
+
+        def inspect(menu, body, restore):
+            labels = menu.get(0, "end")
+            assert sorted(labels) == sorted(rows[k] for k in set(sequence))
+            counts.append(len(labels))
+            assert not menu.curselection() and restore.cget("state") == "disabled"
+            for kind in sequence:
+                index = labels.index(rows[kind])
+                menu.selection_clear(0, "end")
+                menu.selection_set(index)
+                menu.event_generate("<<ListboxSelect>>")
+                expected = "normal" if kind == "valid" else "disabled"
+                assert restore.cget("state") == expected
+                root.update_idletasks()
+                assert menu.curselection() == (index,) and menu.bbox(index)
+                assert body.cget("state") == "disabled" and restore.cget("state") == expected
+                text = body.get("1.0", "end-1c")
+                if kind == "valid":
+                    assert text.startswith(f"{blocked[second]} · {second.stem[:12]}\n")
+                    assert "392 cells" in text and selected.name in text
+                    assert "Unavailable" not in text and "Cannot restore" not in text
+                    visible = (blocked[second], "392 cells")
+                else:
+                    assert text.startswith(f"Cannot restore this setup.\n{rows[kind]}\n")
+                    assert blocked[second] not in text and "392 cells" not in text
+                    visible = (rows[kind], "backup", "centerline_setups")
+                for part in visible:
+                    start = body.search(part, "1.0", stopindex="end")
+                    assert start and body.bbox(start) and body.bbox(f"{start}+{len(part) - 1}c"), (kind, part)
+                selections.append({"kind": kind, "label": labels[index], "enabled": expected == "normal",
+                                   "preview_sha256": sha256(text.encode()).hexdigest()})
+
+        _setup_dialog(root, app, "cancel", inspect_list=inspect)
+        assert _edit_snapshot(folder) == before and _current_stamp(app.profile_store.path) == store
+        assert app.status_text.get() == status and app._car_text() != app._car_baseline
+        retained()
+
+    # Sole renamed file: same valid bytes, no canonical filename to mask a
+    # false "no setups" result. Garage must also protect this unknown source.
+    assert not _edit_snapshot(folder)
+    (parked / first.name).rename(renamed)
+    assert _edit_snapshot(folder) == {renamed: originals[first]}
+    exercise(("renamed",))
+    _keep_dependency(root, app, selected, {}, damaged=renamed)
+    retained()
+    # Require both error rows to clear an enabled, genuinely valid selection.
+    (parked / second.name).rename(second)
+    with first.open("xb") as stream:
+        assert stream.write(b"[]") == 2
+    exercise(("valid", "renamed", "valid", "damaged"))
+    assert counts == [1, 3]
+    assert selections[0] == selections[2] and selections[1] == selections[3]
+    renamed.rename(parked / first.name)
+    second.rename(parked / second.name)
+    assert _current_stamp(parked / first.name) == originals[first]
+    assert _current_stamp(parked / second.name) == originals[second]
+    print("UNAVAILABLE_REVIEW=" + json.dumps({
+        "source_id": selected.profile_id, "renamed_file": renamed.name, "renamed_setup_id": first.stem,
+        "valid_setup_id": second.stem, "damaged_file": first.name, "sole_rows": counts[0], "mixed_rows": counts[1],
+        "selections": selections, "cancelled": len(counts), "backup_guidance": True, "dirty_preserved": True,
+        "plots_preserved": True, "files_unchanged": True, "deletion_refused": True,
+    }))
+
+
 def _delete_pair(root, app, source, pair, before, evidence, retained):
     from dataclasses import asdict
 
@@ -2669,8 +2746,7 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
     first, second = blocked
     for item in blocked:
         item.rename(parked / item.name)
-    with first.open("xb") as stream:
-        stream.write(b"[]")
+    _review_unavailable(root, app, selected, parked, originals, blocked, retained)
     _keep_dependency(root, app, selected, {}, damaged=first)
     retained()
     first.rename(parked / "damaged")
@@ -3480,7 +3556,7 @@ def _setup_home():
     return home
 
 
-def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None):
+def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=None, inspect_list=None):
     """Use the visible controls and the dialog's nested Tk event loop."""
     import tkinter as tk
 
@@ -3528,6 +3604,13 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=No
             for widget in (field, body, buttons[verb], buttons["Cancel"]):
                 _fitted(widget, (case, widget.winfo_class()), natural=isinstance(widget, tk.Button))
             assert buttons["Cancel"].cget("state") == "normal"
+            if inspect_list is not None:
+                assert case == "cancel" and isinstance(field, tk.Listbox)
+                inspect_list(field, body, buttons[verb])
+                assert (app._run_input_signature(), app._car_baseline, app.saved_profiles) == previous
+                replies.append(sha256(body.get("1.0", "end-1c").encode()).hexdigest())
+                buttons["Cancel"].invoke()
+                return
             if isinstance(field, tk.Entry):
                 _edit(field, dependency[0] if dependency is not None else _SETUP_NAME)
             else:
@@ -5775,6 +5858,11 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
     first = run(script, "--garage-delete-pair")
     pair = payload(first, "DELETE_PAIR=")
     dependencies = payload(first, "DEPENDENCIES_SAVED=")
+    unavailable = payload(first, "UNAVAILABLE_REVIEW=")
+    assert unavailable["source_id"] == pair["source"]["profile_id"]
+    assert [unavailable["renamed_setup_id"], unavailable["valid_setup_id"]] == [
+        row["setup_id"] for row in dependencies["blocked"]
+    ]
     folder = directory / "local/LapSim/centerline_setups"
     setups = _edit_snapshot(folder)
     kept, = setups
@@ -5813,6 +5901,11 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
         del car["path"]
     assert _edit_snapshot(runs) == before and (store.read_bytes(), store.stat().st_mtime_ns) == after
     assert _edit_snapshot(folder) == setups
+    print("SETUP_UNAVAILABLE=" + json.dumps({
+        **unavailable, "restored_setup_id": kept.stem,
+        "replays": [{"run_id": car["run_id"], "samples": car["replayed"], "metrics": car["metrics"]}
+                    for car in cars],
+    }, separators=(",", ":")))
     print("SETUP_DEPENDENCIES=" + json.dumps({
         **dependencies, "restored": True, "setup_unchanged": True, "store_preserved": True,
         "records_unchanged": True,
