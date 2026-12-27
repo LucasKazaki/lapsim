@@ -929,3 +929,111 @@ def test_replay_reports_invalid_iteration_limit_before_solver_work(
         replay_lap_record(path)
     assert path.read_bytes() == original_bytes
     assert path.stat().st_mtime_ns == original_mtime_ns
+
+
+def _braking_work(action):
+    """Observe the original method; replacing it must disable reuse."""
+    import sys
+
+    entry = PathConstraintSolver._maximum_entry_speed_mps.__code__
+    solve = PathConstraintSolver._solve.__code__
+    calls, results = [], []
+
+    def observe(frame, event, result):
+        if event == "call" and frame.f_code is entry:
+            calls.append(frame.f_locals["next_speed_mps"])
+        elif event == "return" and frame.f_code is solve and result is not None:
+            vehicle = frame.f_locals["vehicle"]
+            results.append((result, asdict(vehicle.suspension)))
+
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        outcome = action()
+    finally:
+        sys.setprofile(previous)
+    solved, = results
+    return outcome, calls, solved
+
+
+def test_only_fresh_replays_reuse_exact_braking_bounds(tmp_path):
+    # On this loop, the first pass lowers cell 0, so its predecessor must
+    # recompute. The second and third passes also have unchanged successors.
+    track = SpatialTrack.from_cells(
+        cell_length_m=(10.0,) * 4, curvature_per_m=(0.0, 0.1, 0.0, 0.0),
+    )
+    vehicle, manifest = build_vehicle("repository_baseline")
+    config = path_solver_settings(vehicle)
+    result, calls, reference = _braking_work(
+        lambda: run_one_lap(vehicle, track, torque_request_fraction=0.8)
+    )
+    constraints, _ = reference
+    assert result.completed and constraints.passes == 3
+    assert len(calls) == 3 * track.cell_count + 1
+    settings = LapRunSettings.from_track(
+        track, track_id="braking_loop", solver_step_m=10.0, solver_settings=config,
+        torque_request_fraction=0.8, endurance_config=endurance_run_config(vehicle),
+    )
+    path = capture_lap_run(result, manifest, settings, actual_vehicle=vehicle).save(
+        tmp_path / "braking.json"
+    )
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    for _ in range(2):
+        report, entries, solved = _braking_work(lambda: replay_lap_record(path))
+        assert solved == reference  # includes all six pending suspension quantities
+        assert entries == calls[:7] + calls[-1:]  # retain a fresh seam calculation
+        assert report.model_agreement and report.replayed_sample_count == track.cell_count
+        assert len(report.metrics) == 17 and all(m.maximum_absolute_error == 0 for m in report.metrics)
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+    # A loose pass tolerance cannot certify the stale initial seam speed.
+    def limit(payload):
+        payload["settings"]["solver"]["path_constraint_settings"].update(
+            convergence_tolerance_mps=100.0, maximum_passes=1,
+        )
+
+    limited = _mutated_record(path, tmp_path / "limited.json", limit)
+    failed = replay_lap_record(limited)
+    assert not failed.replay_completed and not failed.model_agreement
+    assert "did not converge" in failed.mismatch_reasons[0]
+
+
+def test_replay_braking_keys_require_all_five_exact_floats():
+    from lapsim.solvers.path_constraints import _braking_key
+
+    class OtherFloat(float):
+        pass
+
+    key = _braking_key(0.0, 20.0, 0.0, 5.0, 1.0)
+    assert key is not None
+    assert key != _braking_key(-0.0, 20.0, 0.0, 5.0, 1.0)
+    assert key != _braking_key(0.0, 20.0, -0.0, 5.0, 1.0)
+    assert key != _braking_key(0.0, 20.0, 0.0, 5.0, 0.8)
+    for invalid in (True, 1, OtherFloat(1.0), float("nan"), float("inf")):
+        assert _braking_key(invalid, 20.0, 0.0, 5.0, 1.0) is None
+        assert _braking_key(1.0, 20.0, 0.0, 5.0, invalid) is None
+
+
+def test_replay_braking_requires_passive_builtins():
+    from lapsim.experiments.lap_replay import _passive_braking_model
+    from vehicle_model import ActiveAero, Aero, Tire, Vehicle
+
+    class CustomAero(Aero):
+        pass
+
+    vehicle = Vehicle()
+    assert _passive_braking_model(vehicle)
+    assert isinstance(vehicle.tire, Tire)
+    vehicle.tire.longitudinal_slip_relaxation_length_m = 0.01
+    assert not _passive_braking_model(vehicle)
+    assert not _passive_braking_model(Vehicle(aero=ActiveAero()))
+    assert not _passive_braking_model(Vehicle(aero=CustomAero()))
+
+
+def test_record_cannot_enable_braking_reuse_via_saved_settings(saved_laps, tmp_path):
+    def inject(payload):
+        payload["settings"]["solver"]["path_constraint_settings"]["_reuse_replay_bounds"] = True
+
+    path = _mutated_record(saved_laps["repository_baseline"], tmp_path / "flag.json", inject)
+    with pytest.raises(ValueError, match="saved path constraint settings are invalid"):
+        replay_lap_record(path)

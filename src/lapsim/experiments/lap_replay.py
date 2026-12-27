@@ -400,6 +400,22 @@ def replay_lap_record(
     return _replay_loaded_lap(RunRecord.load(path), tolerances=tolerances)
 
 
+def _passive_braking_model(vehicle: Vehicle) -> bool:
+    """Limit repeat reuse to restored built-ins with direct force balance."""
+    return (
+        type(vehicle) is Vehicle and type(vehicle.aero) is Aero
+        and type(vehicle.brakes) is Brakes and type(vehicle.chassis) is Chassis
+        and type(vehicle.suspension) is Suspension and type(vehicle.tire) is Tire
+        and vehicle.tire.longitudinal_slip_relaxation_length_m == 0.0
+        and vehicle.tire.pacejka_lateral is None and vehicle.tire.pacejka_longitudinal is None
+        and type(vehicle.drivetrain) is Drivetrain
+        and type(vehicle.drivetrain.motor) is Motor
+        and type(vehicle.drivetrain.inverter) is Inverter
+        and type(vehicle.drivetrain.chain_drive) is ChainDrive
+        and type(vehicle.battery) in (Battery, OCVPackBattery, RCTheveninBattery)
+    )
+
+
 def _replay_loaded_lap(
     record: RunRecord, *, tolerances: LapReplayTolerances | None = None,
 ) -> LapReplayReport:
@@ -523,6 +539,8 @@ def _replay_loaded_lap(
     try:
         vehicle.reset_state()
         if cell_grip is None:
+            if type(solver) is PathConstraintSolver and _passive_braking_model(vehicle):
+                solver._reuse_replay_bounds = True
             constraints = solver.solve(track, vehicle)
         else:
             constraints = solver.solve(
