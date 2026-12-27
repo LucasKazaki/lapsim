@@ -292,6 +292,10 @@ def test_close_in_post_to_exit_gap_keeps_one_poll(monkeypatch):
 
 
 def test_window_manager_binding_and_idle_close(desktop):
+    # The shared precision fixture edits the request to 80% after startup.
+    assert desktop.inputs["torque_request_percent"].get() == "80"
+    desktop.inputs["torque_request_percent"].set(desktop._setup_baseline[2])
+    assert ui.centerline_setup.run_text(desktop) == desktop._setup_baseline
     desktop.root.protocol.assert_called_once_with("WM_DELETE_WINDOW", desktop._request_close)
     desktop.root.protocol.call_args.args[1]()
     desktop.root.destroy.assert_called_once_with()

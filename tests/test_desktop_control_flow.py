@@ -133,8 +133,27 @@ def _drive(root: tk.Tk, action: str) -> None:
         status = app.status_text.get()
         assert status.startswith("Replay passed · 392 samples · 17 metrics"), status
 
+    # The saved receipt belongs to a lap. Its setup is still unsaved.
+    decisions = []
+    folder = app.profile_store.path.parent / "centerline_setups"
+    if action == "save":
+        def discard_setup():
+            dialogs = [w for w in root.winfo_children()
+                       if isinstance(w, tk.Toplevel) and w.title() == "Unsaved Centerline setup"]
+            if not dialogs or not dialogs[0].winfo_viewable() or dialogs[0].grab_current() is not dialogs[0]:
+                root.after(15, discard_setup)
+                return
+            dialog, = dialogs
+            discard, = (w for w in _descendants(dialog)
+                        if isinstance(w, tk.Button) and w.cget("text") == "Discard")
+            assert discard.winfo_viewable()
+            decisions.append(discard.invoke())
+
+        root.after(15, discard_setup)
     # Exercise the actual registered close action in both desktop processes.
     root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+    assert len(decisions) == int(action == "save")
+    assert not list(folder.glob("*.json"))
     assert not errors, errors
     assert app._closed and not app._owned_after_ids
 

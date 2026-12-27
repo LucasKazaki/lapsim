@@ -259,6 +259,30 @@ source or a change during review stops restore before it changes your form.
 A hash checks content consistency. It cannot authenticate the author.
 A/B choices, display preferences and experimental AI controls are separate.
 
+### Close with unfinished settings
+
+Changing the course, cell size, driver request or grip since startup or
+the last setup save or restore prompts a review when you close LapSim.
+The check includes unfinished text and differences such as 1 and 1.0.
+Running a lap, pressing Stop or saving a Garage car leaves this review
+pending. Changing just the car selection does not trigger it.
+
+1. Review any Garage edits first. **Save copy** stores a separate car.
+2. Review **Unsaved Centerline setup**. Enter a name and choose **Save setup**
+   to store the previewed car and all its editable values with this course
+   and run. It uses the originally selected profile as its source even if
+   you chose to save a separate Garage copy. **Discard** here skips this
+   setup only. If Save is unavailable, cancel and correct the inputs, check
+   the source car and course, or switch back to Centerline.
+3. Review any Four-wheel drafts. **Cancel**, Escape or closing a prompt
+   stops the entire close request before any of these choices are written.
+   LapSim checks the inputs again after the last prompt.
+
+Each file is saved separately. If storage fails, LapSim stays open. An
+earlier successful save can remain on disk. An identical setup with the
+same name can be verified and reused on the next close. Previously saved
+laps and setups stay on disk.
+
 ### Inspect a Centerline lap one cell at a time
 
 1. Choose **Synthetic loop · AI demo** under Course, keep **Centerline (default)**
