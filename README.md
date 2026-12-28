@@ -564,6 +564,11 @@ could not finish, check the model and settings before retrying. If the results
 differ, at least one checked output exceeded its tolerance. Investigate that
 difference before using the lap.
 
+If you delete a saved car selected for comparison, each affected slot shows
+**Choose car again**. Select a replacement in that slot before running the
+comparison. The other car stays selected. Saving an edited copy in the Garage
+does not select it for comparison.
+
 For two laps from **Run comparison**, choose **Open comparison…**.
 A newly opened window fills in the current pair. Use **Copy IDs** to keep
 the two IDs in order. After restarting, browse for both local saved JSON

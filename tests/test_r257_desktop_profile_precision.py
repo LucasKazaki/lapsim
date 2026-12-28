@@ -150,6 +150,8 @@ def save(d, name, setup):
 
 def test_untouched_prius_80(desktop):
     d = desktop
+    assert d.compare_a_var.get() == d.profile_id_to_display[PRIUS]
+    assert d.compare_b_var.get() == d.profile_id_to_display[BASE]
     assert len(CAR_INPUT_KEYS) == 7
     assert d.initial == fields(d) == car(DEFAULT)
     assert DEFAULT.peak_power_kw == 144.665775168
@@ -380,7 +382,8 @@ def test_delete_single_checked_replacement_and_selection(deletion, monkeypatch, 
     remaining = ProfileStore(store.path).list_profiles()
     assert d.saved_profiles == {p.profile_id: p for p in remaining}
     assert original.profile_id not in d.profile_id_to_display
-    assert d.compare_a_var.get() in d.profile_display_to_id
+    assert d.compare_a_var.get() == "Choose car again"
+    assert d.compare_a_var.get() not in d.profile_display_to_id
     assert d.compare_b_var.get() == d.profile_id_to_display[sibling.profile_id]
     assert not d._switching_profile and d._car_baseline == d._car_text()
     if decision == "save":
@@ -394,6 +397,73 @@ def test_delete_single_checked_replacement_and_selection(deletion, monkeypatch, 
         assert d.profile_var.get() == d.profile_id_to_display[PRIUS]
 
 
+@pytest.mark.parametrize("removed", ["A", "B", "AB", "neither"])
+def test_delete_comparison_needs_explicit_reselection(deletion, removed):
+    d, original, sibling = deletion
+    old = d.profile_var.get()
+    other = d.profile_id_to_display[sibling.profile_id]
+    d.compare_a_var.set(old if "A" in removed else other)
+    d.compare_b_var.set(old if "B" in removed else (
+        d.profile_id_to_display[BASE] if removed == "neither" else other
+    ))
+    d.inputs["solver_step_m"].set(" 0.5 ")
+    d.inputs["road_grip_percent"].set(" 85 ")
+    d._delete_profile()
+    assert d.inputs["solver_step_m"].get() == " 0.5 "
+    assert d.inputs["road_grip_percent"].get() == " 85 "
+    thread, error = _spy(ui.threading.Thread), _spy(ui.messagebox.showerror)
+
+    def blocked(slots):
+        error.reset_mock()
+        d._start_comparison()
+        thread.assert_not_called()
+        assert d._lap_job is None and not d.run_in_progress
+        error.assert_called_once_with(
+            "Check comparison", f"Choose {slots} again after the Garage change.", parent=d.root,
+        )
+        error.reset_mock()
+
+    def choose(menu, profile_id):
+        label = d.profile_id_to_display[profile_id]
+        action, = (call.kwargs["command"] for call in menu["menu"].add_command.call_args_list
+                   if call.kwargs["label"] == label)
+        action()
+
+    if removed == "neither":
+        wanted = (sibling.profile_id, BASE)
+    else:
+        slots = "cars A and B" if removed == "AB" else f"car {removed}"
+        blocked(slots)
+        labels = tuple("Choose car again" if side in removed else other for side in "AB")
+        assert (d.compare_a_var.get(), d.compare_b_var.get()) == labels
+
+        # Even an identical new profile with the same name needs an explicit choice.
+        for menu in (d.compare_a_menu, d.compare_b_menu):
+            menu["menu"].add_command.reset_mock()
+        new = save(d, original.name, DEFAULT)
+        assert new != original.profile_id and d.profile_id_to_display[new] == old
+        assert (d.compare_a_var.get(), d.compare_b_var.get()) == labels
+        blocked(slots)
+        if "A" in removed:
+            choose(d.compare_a_menu, new)
+            if removed == "AB":
+                blocked("car B")
+                choose(d.compare_b_menu, sibling.profile_id)
+            wanted = (new, sibling.profile_id)
+        else:
+            choose(d.compare_b_menu, new)
+            wanted = (sibling.profile_id, new)
+
+    d._start_comparison()
+    error.assert_not_called()
+    thread.assert_called_once()
+    thread.return_value.start.assert_called_once_with()
+    assert thread.call_args.kwargs["target"] == d._calculate_comparison
+    plans, step, request, grip = thread.call_args.kwargs["args"]
+    assert tuple(plan[0] for plan in plans) == wanted
+    assert (step, request, grip) == (0.5, 0.8, 0.85)
+
+
 @pytest.mark.parametrize("stage", ["edits", "final-save", "final-discard", "final-clean"])
 def test_delete_veto_preserves_selected_draft_and_original_bytes(deletion, stage):
     d, _, _ = deletion
@@ -404,12 +474,12 @@ def test_delete_veto_preserves_selected_draft_and_original_bytes(deletion, stage
     if stage == "final-discard":
         d._confirm_profile_switch.return_value = ("discard", "")
     d._confirm_delete.side_effect = None
-    before = _selection(d)
+    before = _current_view(d)
     path = d.profile_store.path
     stamp = path.read_bytes(), path.stat().st_mtime_ns
     d._delete_profile()
     assert d._confirm_delete.call_count == int(stage != "edits")
-    assert before == _selection(d) and not d._switching_profile
+    assert before == _current_view(d) and not d._switching_profile
     assert (path.read_bytes(), path.stat().st_mtime_ns) == stamp
 
 
@@ -425,11 +495,11 @@ def test_delete_unavailable_cannot_prompt_or_write(deletion, blocked):
         d._root_close = "waiting"
     else:
         d._profile_store_blocked = True
-    before = _selection(d), d.profile_store.path.read_bytes()
+    before = _current_view(d), d.profile_store.path.read_bytes()
     d._delete_profile()
     d._confirm_profile_switch.assert_not_called()
     d._confirm_delete.assert_not_called()
-    assert before == (_selection(d), d.profile_store.path.read_bytes())
+    assert before == (_current_view(d), d.profile_store.path.read_bytes())
 
 
 def test_delete_changed_selection_during_edit_review_aborts(deletion):
@@ -465,10 +535,10 @@ def test_delete_rechecks_disk_and_selection_at_final_commit(deletion, change):
             document = json.loads(path.read_bytes())
             document["profiles"][int(change == "sibling")]["inputs"]["mass_kg"] = 1666.5
             path.write_text(json.dumps(document), encoding="utf-8")
-        before = _selection(d), path.read_bytes() if path.exists() else None
+        before = _current_view(d), path.read_bytes() if path.exists() else None
         with pytest.raises((OSError, ValueError)):
             commit()
-        assert before == (_selection(d), path.read_bytes() if path.exists() else None)
+        assert before == (_current_view(d), path.read_bytes() if path.exists() else None)
 
     d._confirm_delete.side_effect = stale
     d._delete_profile()
@@ -485,9 +555,9 @@ def test_delete_invalid_copy_never_removes_source(deletion, bad):
     else:
         name = " SiBLing " if bad == "duplicate" else " original "
         d._confirm_profile_switch.return_value = ("save", name)
-    before = _selection(d), d.profile_store.path.read_bytes()
+    before = _current_view(d), d.profile_store.path.read_bytes()
     d._delete_profile()
-    assert before == (_selection(d), d.profile_store.path.read_bytes())
+    assert before == (_current_view(d), d.profile_store.path.read_bytes())
     assert not d._switching_profile
 
 
@@ -495,7 +565,7 @@ def test_delete_failed_replacement_leaves_no_copy_or_stage(deletion, monkeypatch
     d, original, sibling = deletion
     _edit_car(d)
     path = d.profile_store.path
-    before = _selection(d), path.read_bytes()
+    before = _current_view(d), path.read_bytes()
     attempts = []
 
     def refuse(stage, target):
@@ -512,7 +582,7 @@ def test_delete_failed_replacement_leaves_no_copy_or_stage(deletion, monkeypatch
         fault.setattr(type(path), "replace", refuse)
         d._delete_profile()
     assert len(attempts) == 1 and not attempts[0].exists()
-    assert before == (_selection(d), path.read_bytes()) and not d._switching_profile
+    assert before == (_current_view(d), path.read_bytes()) and not d._switching_profile
     assert d.profile_store.list_profiles() == (original, sibling)
 
 

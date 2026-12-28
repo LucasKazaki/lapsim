@@ -2399,6 +2399,10 @@ class LapSimDesktop:
             check_selection()
             copy_as = (copy_name, self._read_vehicle_setup()) if copy_name is not None else None
             verified, copy = store.delete_selected(profile_id, expected, copy_as, before_publish=recheck)
+            # Resolve the old labels before rebuilding the menus with startup defaults.
+            for slot in (self.compare_a_var, self.compare_b_var):
+                if self.profile_display_to_id.get(slot.get()) == profile_id:
+                    slot.set(CHOOSE_CAR)
             self._set_profile_menus(verified)
             self._select_profile(copy.profile_id if copy is not None else "prius_2026_le")
             self.status_text.set(DELETE_COPY_NOTICE if copy is not None else DELETE_NOTICE)
@@ -4308,10 +4312,14 @@ class LapSimDesktop:
         try:
             torque_fraction, step_m = self._read_run_settings()
             road_grip_multiplier = self._read_road_grip_multiplier()
-            if CHOOSE_CAR in (self.compare_a_var.get(), self.compare_b_var.get()):
-                raise ValueError("Choose both comparison cars again after the Garage change.")
-            first_id = self.profile_display_to_id[self.compare_a_var.get()]
-            second_id = self.profile_display_to_id[self.compare_b_var.get()]
+            first, second = self.compare_a_var.get(), self.compare_b_var.get()
+            if CHOOSE_CAR in (first, second):
+                missing = "car A" if first == CHOOSE_CAR else "car B"
+                if first == second:
+                    missing = "cars A and B"
+                raise ValueError(f"Choose {missing} again after the Garage change.")
+            first_id = self.profile_display_to_id[first]
+            second_id = self.profile_display_to_id[second]
             if first_id == second_id:
                 raise ValueError("Choose two different car profiles to compare.")
         except centerline_setup.RunEntryError as error:
