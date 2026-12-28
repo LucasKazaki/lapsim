@@ -2492,7 +2492,7 @@ def _comparison_slots(app, first, second):
     return [first, second]
 
 
-def _blocked_comparison(app, first, second, missing):
+def _blocked_comparison(app, first, second, missing, *, stale=False):
     """Record only the native error call. The installed Compare handler must refuse before dispatch."""
     from unittest.mock import patch
 
@@ -2523,7 +2523,12 @@ def _blocked_comparison(app, first, second, missing):
         button.invoke()
         assert idle() == before
         app.root.update()
-    assert idle() == before and seen == [f"Choose {missing} again after the Garage change."]
+    if stale:
+        assert missing in ("car A", "car B")
+        expected = f"Saved {missing} changed or is missing. Choose Review saved cars, then select {missing} again."
+        assert idle() == before and seen == [expected]
+    else:
+        assert idle() == before and seen == [f"Choose {missing} again after the Garage change."]
     assert (_current_stamp(store), _edit_snapshot(runs)) == files
     return {"slots": slots, "refusal": seen[0]}
 
@@ -2639,7 +2644,7 @@ def _switch_pair(root, app, stock, loaded, saved, *, deleting=False):
 
 
 def _delete_choice(root, app, selected, action, final=None, *, name=None, refusal=None, damage=None,
-                   setup_change=None):
+                   setup_change=None, external=None, before_reset=None):
     """Drive the real two decisions and check the file before each consent."""
     import tkinter as tk
 
@@ -2680,6 +2685,8 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
                 notice = app.delete_notice.get()
                 if setup_change is not None:
                     assert "Centerline setups changed" in notice, notice
+                elif external is not None:
+                    assert notice == "Saved profiles changed on disk. Choose Review saved cars before continuing."
                 else:
                     assert ("changed" if damage == "changed" else "Cannot read") in notice, notice
                 label, = (w for w in _descendants(dialog) if isinstance(w, tk.Label) and w.cget("text") == notice)
@@ -2699,9 +2706,16 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
             assert buttons["delete"].cget("text") == "Delete" and buttons["cancel"].cget("text") == "Cancel"
             assert buttons["cancel"].cget("state") == "normal"
             assert buttons["delete"].cget("state") == ("disabled" if choices else "normal")
-            if setup_change is not None and not choices:
+            if (setup_change is not None or external is not None) and not choices:
                 assert damage is None and final == "cancel"
-                setup_change()
+                if external is not None:
+                    assert setup_change is None
+                    external()
+                    expected = snapshot()
+                    assert expected[0] != original[0]
+                else:
+                    assert setup_change is not None
+                    setup_change()
                 buttons["delete"].invoke()
                 unchanged()
                 choices.append("refused")
@@ -2739,7 +2753,7 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
 
     deadline = time.monotonic() + 5
     _switch_profile(root, app, None, action, name=name, refusal=refusal, unchanged=unchanged, delete_request=request)
-    if setup_change is not None:
+    if setup_change is not None or external is not None:
         assert not errors and choices == ["refused", "cancel"], (errors, choices)
     else:
         assert not errors and choices == ([] if final is None else (["refused", "cancel"] if damage else [final])), (
@@ -2748,6 +2762,9 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
     if final != "delete":
         unchanged()
         if damage:
+            if before_reset is not None:
+                before_reset()
+                unchanged()
             # Reset only our injected bytes after establishing no application write.
             path.write_bytes(original[0])
             assert snapshot()[0] == original[0]
@@ -2760,6 +2777,77 @@ def _delete_choice(root, app, selected, action, final=None, *, name=None, refusa
     assert app.status_label.cget("text") == app.status_text.get() == status, app.status_text.get()
     confirmation, = messages
     return confirmation
+
+
+def _stale_deletions(root, app):
+    """Change only disposable files while the installed Delete confirmation holds the grab."""
+    from dataclasses import replace
+
+    from lapsim.ui.course_catalog import COURSE_OPTIONS, SYNTHETIC_DEMO_COURSE_ID
+    from lapsim.ui.garage import ProfileStore
+
+    path = app.profile_store.path
+    assert path == _delete_home() / "local/LapSim/car_profiles.json"
+    other = ProfileStore(path)
+    _, sibling, _, _, vanish, old = other.list_profiles()
+    assert sibling.name == "Untouched Prius" and vanish.name == "Vanishing A" and old.name == "Temporary pair"
+    _show_setting(app, {}, "course", app.course_menu)
+    _select(app.course_menu, next(c.label for c in COURSE_OPTIONS if c.course_id == SYNTHETIC_DEMO_COURSE_ID))
+    request = app.entry_by_key["torque_request_percent"]
+    _show_setting(app, {}, "request", request)
+    _edit(request, "80")
+    cases = {}
+    for slot, target in (("A", vanish), ("B", old)):
+        _show_setting(app, {}, "profile", app.profile_menu)
+        _switch_profile(root, app, target.profile_id, None if slot == "A" else "discard")
+        first, second = (target, sibling) if slot == "A" else (sibling, target)
+        _select(app.compare_a_menu, app.profile_id_to_display[first.profile_id])
+        _select(app.compare_b_menu, app.profile_id_to_display[second.profile_id])
+        radius = app.entry_by_key["tire_radius_m"]
+        _show_setting(app, {}, "radius", radius)
+        _edit(radius, "3e-")
+        draft, missing = app._car_text(), f"car {slot}"
+        ids = first.profile_id, second.profile_id
+        _comparison_slots(app, *ids)
+
+        def change(target=target, slot=slot):
+            other.delete(target.profile_id)
+            if slot == "B":
+                setup = target.setup()
+                other.save(target.name, replace(setup, mass_kg=setup.mass_kg + 10))
+
+        _delete_choice(root, app, target, "discard", "cancel", external=change)
+        stamp = _current_stamp(path)
+        assert stamp is not None
+        current = {p.profile_id: p for p in other.list_profiles()}
+        assert target.profile_id not in current and current[sibling.profile_id] == sibling
+        assert app.saved_profiles[target.profile_id] == target and app._car_text() == draft
+        stale = _blocked_comparison(app, *ids, missing, stale=True)
+        _review_reload(root, app, "cancel", "Removed", [target.name])
+        assert _blocked_comparison(app, *ids, missing, stale=True) == stale
+        assert app._car_text() == draft and _current_stamp(path) == stamp
+        _review_reload(root, app, "removed" if slot == "A" else "replaced", "Removed", [target.name])
+        assert app.saved_profiles == current and app._car_baseline == ()
+        assert app.profile_var.get() == app.profile_id_to_display["prius_2026_le"]
+        if slot == "A":
+            assert all(p.name != target.name for p in current.values())
+            after = _blocked_comparison(app, None, sibling.profile_id, missing)
+            _select(app.compare_a_menu, app.profile_id_to_display["prius_2026_le"])
+            chosen = _comparison_slots(app, "prius_2026_le", sibling.profile_id)
+        else:
+            new, = (p for p in current.values() if p.name == target.name)
+            assert new.profile_id != target.profile_id and new.inputs != target.inputs
+            after = _blocked_comparison(app, sibling.profile_id, None, missing)
+            _select(app.compare_b_menu, app.profile_id_to_display[new.profile_id])
+            chosen = _comparison_slots(app, sibling.profile_id, new.profile_id)
+        assert app._car_text() == draft and radius.get() == "3e-" and _current_stamp(path) == stamp
+        cases[slot] = {
+            "stale": stale, "cancel_retry": True, "after_review": after, "reselected": chosen,
+            "store_sha256": sha256(stamp[0]).hexdigest(), "draft_preserved": True,
+        }
+    _show_setting(app, {}, "profile", app.profile_menu)
+    _switch_profile(root, app, sibling.profile_id, "discard")
+    print("STALE_SLOTS=" + json.dumps(cases, separators=(",", ":")))
 
 
 def _dependency_folder():
@@ -2961,12 +3049,23 @@ def _delete_pair(root, app, source, pair, before, evidence, retained, slots):
     assert selected == source and survivor.name == "Untouched Prius"
     original = sha256(store.path.read_bytes()).hexdigest()
     name = "Replacement Prius"
+
+    def check_changed():
+        # The selected B still exists under its old ID, but its mass changed on disk.
+        retained()
+        stale = _blocked_comparison(app, "prius_2026_le", selected.profile_id, "car B", stale=True)
+        retained()
+        _review_reload(root, app, "cancel", "Changed", [selected.name])
+        retained()
+        assert _comparison_slots(app, "prius_2026_le", selected.profile_id) == stale["slots"]
+        print("STALE_PLOT=" + json.dumps(stale, separators=(",", ":")))
+
     for action, final, options in (
         ("cancel", None, {}),
         ("cancel", None, {"name": survivor.name, "refusal": "already"}),
         ("save", "cancel", {"name": name}),
         ("discard", "cancel", {}),
-        ("save", "cancel", {"name": name, "damage": "changed"}),
+        ("save", "cancel", {"name": name, "damage": "changed", "before_reset": check_changed}),
         ("discard", "cancel", {"damage": "malformed"}),
     ):
         _delete_choice(root, app, selected, action, final, **options)
@@ -3799,8 +3898,10 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
                         assert heading and all(f"{heading}: {n!r}" in text for n in names), text
                         if recovering:
                             assert text.startswith(f"Recover saved copy: {names[0]!r}"), text
-                        if case in ("changed", "removed"):
-                            slot = "B" if case == "changed" else "A"
+                        if case in ("changed", "removed", "replaced"):
+                            slot = "A" if case == "removed" else "B"
+                            if case == "replaced":
+                                assert f"Added: {names[0]!r}" in text
                             assert f"Choose comparison car {slot} again" in text and "unsaved Prius draft" in text
                             if case == "changed":
                                 key = app.profile_display_to_id[app.profile_var.get()]
@@ -3835,7 +3936,7 @@ def _review_reload(root, app, case, heading=None, names=(), intervene=None):
     assert _current_stamp(path) == stamp
     status = app.status_text.get()
     assert app.status_label.cget("text") == status and button.cget("state") == "normal"
-    if case not in ("changed", "removed", "recover"):
+    if case not in ("changed", "removed", "replaced", "recover"):
         assert app._run_input_signature() == inputs and app._car_baseline == baseline
     if case in ("damaged", "cancel", "stale", "recover_cancel"):
         assert app.saved_profiles == profiles
@@ -5703,7 +5804,8 @@ def _garage(root, mode):
             seed_store = ProfileStore(store)
             base = VehicleSetup()
             for label, offset in (("Prius +75 kg", 75), ("Untouched Prius", 25),
-                                  ("Discard case", 30), ("Clean case", 40), ("Temporary pair", 50)):
+                                  ("Discard case", 30), ("Clean case", 40),
+                                  ("Vanishing A", 60), ("Temporary pair", 50)):
                 seed_store.save(label, replace(base, mass_kg=base.mass_kg + offset))
         else:
             assert store.is_file() and store.stat().st_nlink == 1
@@ -5756,6 +5858,7 @@ def _garage(root, mode):
         # Delete one extra disposable setup before the original four-profile workflow.
         # Its two explicit replacements feed the existing numerical comparison.
         startup = _comparison_slots(app, "prius_2026_le", "repository_baseline")
+        _stale_deletions(root, app)
         initial = app.profile_store.list_profiles()
         temporary = initial[-1]
         assert temporary.name == "Temporary pair"
@@ -8102,6 +8205,14 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
     print("DELETE_SELECTIONS=" + json.dumps({
         **slots, "run_ids": [car["run_id"] for car in cars], "blocked_dispatches": 3,
         "plots_preserved_on_cancel": pair["plots_preserved"], "records_unchanged": True,
+    }, separators=(",", ":")))
+    stale = payload(first, "STALE_SLOTS=")
+    plot = payload(first, "STALE_PLOT=")
+    assert stale["B"]["reselected"] == [pair["survivor"]["profile_id"], slots["temporary_id"]]
+    assert plot["slots"] == slots["reselected"]
+    print("STALE_COMPARE=" + json.dumps({
+        **stale, "changed": plot, "run_ids": [car["run_id"] for car in cars],
+        "plots_preserved": True, "records_unchanged": True,
     }, separators=(",", ":")))
     print("GARAGE_DELETE=" + json.dumps({
         **pair, **reopened, "records_unchanged": True, "store_preserved": True,

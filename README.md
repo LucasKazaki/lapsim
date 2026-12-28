@@ -569,6 +569,12 @@ If you delete a saved car selected for comparison, each affected slot shows
 comparison. The other car stays selected. Saving an edited copy in the Garage
 does not select it for comparison.
 
+If a selected car changes or disappears outside this window, **Run comparison**
+stops before calculating. Choose **Review saved cars**, review the changes,
+then select a car again in each affected slot. A new car with the same name
+has a different ID. You can still compare two built-in cars if the Garage
+file is unreadable.
+
 For two laps from **Run comparison**, choose **Open comparison…**.
 A newly opened window fills in the current pair. Use **Copy IDs** to keep
 the two IDs in order. After restarting, browse for both local saved JSON

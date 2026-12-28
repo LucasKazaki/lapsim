@@ -786,6 +786,123 @@ def _file_snapshot(path):
     return path.read_bytes(), path.stat().st_mtime_ns
 
 
+def _refuse_stale_comparison(d, message):
+    before = _garage_snapshot(d), d._run_input_signature(), d.status_text.get()
+    error = _spy(ui.messagebox.showerror)
+    error.reset_mock()
+    d._start_comparison()
+    _spy(ui.threading.Thread).assert_not_called()
+    d._set_busy.assert_not_called()
+    d._begin_live_calculation.assert_not_called()
+    assert d._lap_job is None and not d.run_in_progress
+    assert before == (_garage_snapshot(d), d._run_input_signature(), d.status_text.get())
+    error.assert_called_once_with("Check comparison", message, parent=d.root)
+    error.reset_mock()
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("change", ["removed", "recreated", "mass", "name"])
+def test_stale_comparison_after_refused_delete(reload_car, side, change):
+    d = reload_car
+    other = ProfileStore(d.profile_store.path)
+    source, sibling = other.list_profiles()
+    if side == "B":
+        d.compare_a_var.set(d.profile_id_to_display[sibling.profile_id])
+        d.compare_b_var.set(d.profile_var.get())
+    slot, kept = ((d.compare_a_var, d.compare_b_var) if side == "A"
+                  else (d.compare_b_var, d.compare_a_var))
+    d.inputs["mass_kg"].set("1e-")
+    d.inputs["solver_step_m"].set(" 0.5 ")
+    d.inputs["road_grip_percent"].set(" 85 ")
+    before = _garage_snapshot(d)
+    d._confirm_profile_switch = Mock(return_value=("discard", ""))
+
+    def stale(name, copy_name, commit):
+        if change in ("removed", "recreated"):
+            other.delete(source.profile_id)
+            if change == "recreated":
+                new = other.save(name, DEFAULT)
+                assert new.profile_id != source.profile_id and new.inputs == source.inputs
+        else:
+            data = json.loads(other.path.read_bytes())
+            if change == "mass":
+                data["profiles"][0]["inputs"]["mass_kg"] = 1666.5
+            else:
+                data["profiles"][0]["name"] = "Renamed"
+            other.path.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match="changed on disk"):
+            commit()
+
+    d._confirm_delete = Mock(side_effect=stale)
+    d._delete_profile()
+    d._confirm_delete.assert_called_once()
+    disk = _file_snapshot(other.path)
+    reason = (f"Saved car {side} changed or is missing. Choose Review saved cars, "
+              f"then select car {side} again.")
+    _refuse_stale_comparison(d, reason)
+    d._confirm_profile_reload.return_value = False
+    d._reload_profiles()
+    d._confirm_profile_reload.assert_called_once()
+    _refuse_stale_comparison(d, reason)
+    assert _garage_snapshot(d) == before
+
+    d._confirm_profile_reload.return_value = True
+    d._reload_profiles()
+    assert slot.get() == "Choose car again" and kept.get() == d.profile_id_to_display[sibling.profile_id]
+    assert d._car_text() == before[0][0][1]
+    _refuse_stale_comparison(d, f"Choose car {side} again after the Garage change.")
+    choice = next((p for p in other.list_profiles() if p != sibling), None)
+    selected = choice.profile_id if choice else PRIUS
+    slot.set(d.profile_id_to_display[selected])
+    d._start_comparison()
+    _spy(ui.messagebox.showerror).assert_not_called()
+    thread = _spy(ui.threading.Thread)
+    thread.return_value.start.assert_called_once_with()
+    plans, step, request, grip = thread.call_args.kwargs["args"]
+    assert (step, request, grip) == (0.5, 0.8, 0.85)
+    primary, other_plan = plans if side == "A" else reversed(plans)
+    assert primary == (selected, slot.get(), choice.setup(request) if choice else DEFAULT)
+    assert other_plan == (sibling.profile_id, kept.get(), sibling.setup(request))
+    assert _file_snapshot(other.path) == disk
+
+
+@pytest.mark.parametrize("fault", ["missing", "damaged", "unreadable"])
+def test_stale_comparison_store_failure(reload_car, monkeypatch, fault):
+    d = reload_car
+    path = d.profile_store.path
+    read = Mock(wraps=d.profile_store.list_profiles)
+    monkeypatch.setattr(d.profile_store, "list_profiles", read)
+    reason = "Cannot read saved cars. Repair the Garage file, then choose Review saved cars."
+    if fault == "missing":
+        path.unlink()
+        reason = ("Saved cars A and B changed or are missing. Choose Review saved cars, "
+                  "then select both cars again.")
+    elif fault == "damaged":
+        path.write_bytes(b"{")
+    else:
+        read.side_effect = OSError("temporarily unavailable")
+    _refuse_stale_comparison(d, reason)
+    read.assert_called_once_with()
+    d.compare_a_var.set(d.profile_id_to_display[PRIUS])
+    d.compare_b_var.set(d.profile_id_to_display[BASE])
+    d._start_comparison()
+    _spy(ui.threading.Thread).return_value.start.assert_called_once_with()
+    read.assert_called_once_with()
+
+
+def test_stale_comparison_ignores_unrelated_addition(reload_car, monkeypatch):
+    d = reload_car
+    extra = ProfileStore(d.profile_store.path).save("Extra", DEFAULT)
+    read = Mock(wraps=d.profile_store.list_profiles)
+    monkeypatch.setattr(d.profile_store, "list_profiles", read)
+    d._start_comparison()
+    thread = _spy(ui.threading.Thread)
+    thread.return_value.start.assert_called_once_with()
+    assert tuple(p[0] for p in thread.call_args.kwargs["args"][0]) == tuple(d.saved_profiles)
+    assert extra.profile_id not in d.saved_profiles
+    read.assert_called_once_with()
+
+
 def _interrupted_copy(d, monkeypatch, phase, action=None):
     """Inject one I/O fault around the real, single-editor Garage replacement."""
     from contextlib import contextmanager
