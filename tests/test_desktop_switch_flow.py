@@ -2476,6 +2476,58 @@ def _garage_values():
     }
 
 
+def _comparison_slots(app, first, second):
+    """Check visible Compare choices after Tk has processed the menu rebuild."""
+    app.root.update_idletasks()
+    assert app._active_tab == "Analysis" and not app._pending_input_invalidation
+    for menu, variable, profile_id in (
+        (app.compare_a_menu, app.compare_a_var, first),
+        (app.compare_b_menu, app.compare_b_var, second),
+    ):
+        _fitted(menu, "Compare selector", natural=False)
+        assert str(menu.cget("textvariable")) == str(variable)
+        expected = "Choose car again" if profile_id is None else app.profile_id_to_display[profile_id]
+        assert variable.get() == expected and menu.cget("state") == "normal"
+    assert "Choose car again" not in app.profile_display_to_id
+    return [first, second]
+
+
+def _blocked_comparison(app, first, second, missing):
+    """Record only the native error call. The installed Compare handler must refuse before dispatch."""
+    from unittest.mock import patch
+
+    from lapsim.experiments import default_run_directory
+    from lapsim.ui import app as ui
+
+    slots = _comparison_slots(app, first, second)
+    assert app._read_run_settings() == (0.8, 1.0) and app._read_road_grip_multiplier() == 1.0
+    button = app.compare_button
+    _fitted(button, "Run comparison")
+    assert button.cget("text") == "Run comparison" and button.cget("state") == "normal"
+
+    def idle():
+        assert app._lap_job is None and not app.run_in_progress and app.result_queue.empty()
+        assert app._active_run_input_signature is None
+        return app._run_input_signature(), app.run_started_at, app._result_generation
+
+    seen = []
+
+    def record(title, message, *, parent):
+        assert title == "Check comparison" and parent is app.root
+        seen.append(message)
+        return "ok"
+
+    store, runs = app.profile_store.path, default_run_directory()
+    before, files = idle(), (_current_stamp(store), _edit_snapshot(runs))
+    with patch.object(ui.messagebox, "showerror", record):
+        button.invoke()
+        assert idle() == before
+        app.root.update()
+    assert idle() == before and seen == [f"Choose {missing} again after the Garage change."]
+    assert (_current_stamp(store), _edit_snapshot(runs)) == files
+    return {"slots": slots, "refusal": seen[0]}
+
+
 def _switch_pair(root, app, stock, loaded, saved, *, deleting=False):
     """Run two saved setups with a different draft still open in the Garage."""
     from dataclasses import asdict
@@ -2516,9 +2568,17 @@ def _switch_pair(root, app, stock, loaded, saved, *, deleting=False):
         entry = app.entry_by_key[key]
         _show_setting(app, {}, key, entry)
         _edit(entry, value)
+    slots = {}
+    if deleting:
+        # Neither changing the Garage car nor editing all fields may silently refill these slots.
+        slots["both"] = _blocked_comparison(app, None, None, "cars A and B")
     _select(app.compare_a_menu, profiles[factory])
+    if deleting:
+        _comparison_slots(app, factory, None)
     _select(app.compare_b_menu, profiles[saved.profile_id])
     root.update()
+    if deleting:
+        slots["reselected"] = _comparison_slots(app, factory, saved.profile_id)
     assert app.cell_count_text.get() == "Centerline grid: 392 cells"
     pair = _compare_profiles(root, app, (stock, loaded), saved.profile_id, SYNTHETIC_DEMO_COURSE_ID)
     app.tab_buttons["Analysis"].invoke()
@@ -2549,7 +2609,7 @@ def _switch_pair(root, app, stock, loaded, saved, *, deleting=False):
 
     retained()
     if deleting:
-        _delete_pair(root, app, saved, pair, before, evidence, display_retained)
+        _delete_pair(root, app, saved, pair, before, evidence, display_retained, slots)
         return
     _switch_profile(root, app, saved.profile_id, None)
     retained()
@@ -2890,7 +2950,7 @@ def _review_unavailable(root, app, selected, parked, originals, blocked, retaine
     }))
 
 
-def _delete_pair(root, app, source, pair, before, evidence, retained):
+def _delete_pair(root, app, source, pair, before, evidence, retained, slots):
     from dataclasses import asdict
 
     from lapsim.ui.garage import CAR_INPUT_KEYS
@@ -2938,6 +2998,8 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
     first.rename(parked / first.name)
     assert not _edit_snapshot(folder)
     assert sha256(store.path.read_bytes()).hexdigest() == original
+    slots["after_vetoes"] = _comparison_slots(app, "prius_2026_le", selected.profile_id)
+    assert slots["after_vetoes"] == slots["reselected"]
     confirmations = {"save": _delete_choice(root, app, selected, "save", "delete", name=name)}
     assert not app._displayed_run_records and app._comparison_results is app.driver_playback is None
     assert app._evidence_window is None and not evidence.winfo_exists()
@@ -2948,6 +3010,9 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
     assert app.profile_var.get() == app.profile_id_to_display[copied.profile_id]
     assert all(float(app.entry_by_key[k].get()) == copied.inputs[k] for k in CAR_INPUT_KEYS)
     assert len(profiles) == 4 and all(p in profiles for p in (survivor, discard, clean))
+    slots["save"] = _blocked_comparison(app, "prius_2026_le", None, "car B")
+    _select(app.compare_b_menu, app.profile_id_to_display[survivor.profile_id])
+    _comparison_slots(app, "prius_2026_le", survivor.profile_id)
     runs = next(iter(before)).parent
     assert _edit_snapshot(runs) == before
     _show_setting(app, {}, "profile", app.profile_menu)
@@ -2973,12 +3038,22 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
         _show_setting(app, {}, "profile", app.profile_menu)
         _switch_profile(root, app, target.profile_id, None)
         if dirty:
+            _select(app.compare_a_menu, app.profile_id_to_display[target.profile_id])
+            _comparison_slots(app, target.profile_id, survivor.profile_id)
             mass = app.entry_by_key["mass_kg"]
             _show_setting(app, {}, "mass", mass)
             _edit(mass, "1580.25")
             confirmations["discard"] = _delete_choice(root, app, target, "discard", "delete")
+            slots["discard"] = _blocked_comparison(app, None, survivor.profile_id, "car A")
+            _select(app.compare_a_menu, app.profile_id_to_display[copied.profile_id])
+            _comparison_slots(app, copied.profile_id, survivor.profile_id)
         else:
+            _select(app.compare_b_menu, app.profile_id_to_display[target.profile_id])
+            _edit(step, "1e-")
+            _comparison_slots(app, copied.profile_id, target.profile_id)
             _delete_choice(root, app, target, None, "cancel")
+            _comparison_slots(app, copied.profile_id, target.profile_id)
+            assert step.get() == "1e-"
             _delete_choice(root, app, target, None, "cancel", setup_change=lambda: kept.rename(parked / kept.name))
             assert not _edit_snapshot(folder)
             (parked / kept.name).rename(kept)
@@ -2989,11 +3064,18 @@ def _delete_pair(root, app, source, pair, before, evidence, retained):
             (parked / kept.name).rename(kept)
             assert _edit_snapshot(folder) == saved
             confirmations["clean"] = _delete_choice(root, app, target, None, "delete")
+            slots["clean"] = _comparison_slots(app, copied.profile_id, None)
+            assert step.get() == "1e-"
+            slots["unfinished_step"] = step.get()
+            _edit(step, "1")
+            _select(app.compare_b_menu, app.profile_id_to_display[survivor.profile_id])
+            slots["final"] = _comparison_slots(app, copied.profile_id, survivor.profile_id)
         assert app.profile_var.get() == app.profile_id_to_display["prius_2026_le"]
         assert all(float(app.entry_by_key[k].get()) == getattr(VehicleSetup(), k) for k in CAR_INPUT_KEYS)
         assert _edit_snapshot(runs) == before
         assert _edit_snapshot(folder) == saved
     assert store.list_profiles() == (survivor, copied)
+    print("SLOTS_SAVED=" + json.dumps(slots, separators=(",", ":")))
     print("DEPENDENCIES_SAVED=" + json.dumps({
         "source_id": source.profile_id, "count": len(blocked),
         "blocked": [{"setup_id": p.stem, "name": n} for p, n in blocked.items()],
@@ -5621,7 +5703,7 @@ def _garage(root, mode):
             seed_store = ProfileStore(store)
             base = VehicleSetup()
             for label, offset in (("Prius +75 kg", 75), ("Untouched Prius", 25),
-                                  ("Discard case", 30), ("Clean case", 40)):
+                                  ("Discard case", 30), ("Clean case", 40), ("Temporary pair", 50)):
                 seed_store.save(label, replace(base, mass_kg=base.mass_kg + offset))
         else:
             assert store.is_file() and store.stat().st_nlink == 1
@@ -5671,6 +5753,21 @@ def _garage(root, mode):
     elif mode.startswith("--garage-current-"):
         _current_saves(root, app, mode)
     elif mode == "--garage-delete-pair":
+        # Delete one extra disposable setup before the original four-profile workflow.
+        # Its two explicit replacements feed the existing numerical comparison.
+        startup = _comparison_slots(app, "prius_2026_le", "repository_baseline")
+        initial = app.profile_store.list_profiles()
+        temporary = initial[-1]
+        assert temporary.name == "Temporary pair"
+        _show_setting(app, {}, "profile", app.profile_menu)
+        _switch_profile(root, app, temporary.profile_id, None)
+        for menu in (app.compare_a_menu, app.compare_b_menu):
+            _select(menu, app.profile_id_to_display[temporary.profile_id])
+        _comparison_slots(app, temporary.profile_id, temporary.profile_id)
+        _delete_choice(root, app, temporary, None, "delete")
+        _comparison_slots(app, None, None)
+        assert app.profile_store.list_profiles() == initial[:-1]
+        print("SLOTS_START=" + json.dumps({"startup": startup, "temporary_id": temporary.profile_id}))
         saved, survivor, discard, clean = app.profile_store.list_profiles()
         assert saved.setup() == loaded and saved.name == name
         assert [p.name for p in (survivor, discard, clean)] == ["Untouched Prius", "Discard case", "Clean case"]
@@ -7999,6 +8096,12 @@ def _delete_receipt(directory, run, script, payload, verify_lap):
         "records_unchanged": True,
         "replays": [{"run_id": car["run_id"], "samples": car["replayed"], "metrics": car["metrics"]}
                     for car in cars],
+    }, separators=(",", ":")))
+    slots = {**payload(first, "SLOTS_START="), **payload(first, "SLOTS_SAVED=")}
+    assert slots["temporary_id"] not in ids | {pair["discarded_id"], pair["clean_id"]}
+    print("DELETE_SELECTIONS=" + json.dumps({
+        **slots, "run_ids": [car["run_id"] for car in cars], "blocked_dispatches": 3,
+        "plots_preserved_on_cancel": pair["plots_preserved"], "records_unchanged": True,
     }, separators=(",", ":")))
     print("GARAGE_DELETE=" + json.dumps({
         **pair, **reopened, "records_unchanged": True, "store_preserved": True,
