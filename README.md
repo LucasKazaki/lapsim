@@ -520,6 +520,15 @@ and choose **Save receipt…** before changing the inputs. Choose an unused file
 on a local drive that supports hard links. Keep both files private. The receipt
 contains the original lap’s local path, ID, size and SHA-256.
 
+If you close during a single Centerline lap and choose to finish and save,
+LapSim offers to save the original receipt once the lap is complete.
+Choose **Yes** and select a new local filename. This private receipt stays
+saved even if you later cancel a Garage, setup or Four-wheel review.
+**No** continues closing without a receipt. You cannot export that original
+receipt after exit. **Cancel**, cancelling the file picker or an export
+error keeps the completed result open. Use **Saved run details → Save receipt…**
+to try again without rerunning the lap.
+
 - If the lap is still in your run directory, choose **Verify saved lap…**
   and select the receipt.
 - If you moved or renamed the lap, choose **Verify moved lap…**. Browse for the

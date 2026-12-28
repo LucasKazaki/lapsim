@@ -206,6 +206,26 @@ def _receipt_fields(receipt: RunSaveReceipt) -> dict[str, str | int]:
     }
 
 
+def _choose_receipt_path(parent: tk.Misc, receipt: RunSaveReceipt) -> str:
+    return filedialog.asksaveasfilename(
+        parent=parent, title="Save original lap receipt to a new file",
+        initialfile=f"{receipt.run_id[:12]}.receipt.json",
+        defaultextension=".json", filetypes=(("Lap receipt", "*.json"),),
+    )
+
+
+def _publish_receipt(name: str, receipt: RunSaveReceipt, *, local_only: bool) -> None:
+    from lapsim.desktop import _publish_lap_report, _retained_destination
+
+    target = Path(name)
+    if local_only and (not target.is_absolute() or target.drive.startswith("\\\\") or target.anchor == "//"):
+        raise ValueError("Choose a local receipt destination")
+    dest = _retained_destination(target)
+    if dest == receipt.path or (local_only and dest.drive.startswith("\\\\")):
+        raise ValueError("Invalid receipt destination")
+    _publish_lap_report(dest, _receipt_fields(receipt))
+
+
 def _original_lap_name(value: object, run_id: str) -> bool:
     """Check receipt syntax only. Never use this string for filesystem access."""
     import re
@@ -1182,6 +1202,11 @@ class LapSimDesktop:
                     self._reviewed_setup.verify(self)
                 if self._garage_snapshot() != self._reviewed_car:
                     raise ValueError("Garage edits changed. Close again to review them.")
+                if (
+                    self._held_lap is not None and self._held_lap[0].kind == "single"
+                    and self._active_run_input_signature != self._run_input_signature()
+                ):
+                    raise ValueError("The run inputs changed. Close again to review them.")
             except (OSError, ValueError, tk.TclError, ArithmeticError, TypeError, KeyError) as error:
                 self._saved_exit_copy = self._reviewed_setup = None
                 self._root_close = None
@@ -1378,11 +1403,36 @@ class LapSimDesktop:
                 state="normal" if records and not self.run_in_progress else "disabled"
             )
 
+    def _offer_exit_receipt(
+        self, receipt: RunSaveReceipt, signature: tuple[str, ...],
+    ) -> str | None:
+        """Return a stay-open notice, or proceed to the separate draft review."""
+        self._receipt_dialog = True
+        try:
+            answer = messagebox.askyesnocancel(
+                "Save original lap receipt?",
+                "Save the original receipt for verification after restart?\n\n"
+                "The receipt contains the absolute path to your lap. Keep both files private. "
+                "It stays saved even if you cancel a later review.\n\n"
+                "Choose No to close without a receipt, or Cancel to keep LapSim open.",
+                default="cancel", parent=self.root,
+            )
+            if answer is False:
+                return None
+            if answer is True and not self._closed and signature == self._run_input_signature():
+                name = _choose_receipt_path(self.root, receipt)
+                if name and not self._closed and signature == self._run_input_signature():
+                    _publish_receipt(name, receipt, local_only=True)
+                    return None
+            return "Close cancelled. Lap saved. Use Saved run details to save the receipt."
+        except (OSError, ValueError, RuntimeError, tk.TclError):
+            return "Lap saved. Could not confirm receipt export. Retry in Saved run details with a new filename."
+        finally:
+            self._receipt_dialog = False
+
     def _save_lap_receipt(
         self, window: tk.Toplevel, receipt: RunSaveReceipt, guidance: tk.Label,
     ) -> None:
-        from lapsim.desktop import _publish_lap_report, _retained_destination
-
         def current() -> bool:
             return (
                 not self._launch_or_close_blocked() and not self.run_in_progress
@@ -1395,20 +1445,13 @@ class LapSimDesktop:
             return
         self._receipt_dialog = True
         try:
-            name = filedialog.asksaveasfilename(
-                parent=window, title="Save original lap receipt to a new file",
-                initialfile=f"{receipt.run_id[:12]}.receipt.json",
-                defaultextension=".json", filetypes=(("Lap receipt", "*.json"),),
-            )
+            name = _choose_receipt_path(window, receipt)
         finally:
             self._receipt_dialog = False
         if not name or not current():
             return
         try:
-            dest = _retained_destination(Path(name))
-            if dest == receipt.path:
-                raise ValueError("Reserved lap path")
-            _publish_lap_report(dest, _receipt_fields(receipt))
+            _publish_receipt(name, receipt, local_only=False)
         except (OSError, ValueError, RuntimeError):
             guidance.configure(text=(
                 "Could not save the receipt. Use an unused filename on a writable local drive."
@@ -5382,6 +5425,7 @@ class LapSimDesktop:
             self._schedule_after(100, self._poll_result)
             return
 
+        receipt_notice = None
         completed_input_signature = self._active_run_input_signature
         closing = job is not None and job.closing
         stale_inputs = (
@@ -5394,12 +5438,17 @@ class LapSimDesktop:
             except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
                 error = exc
             else:
-                if complete:
+                if complete and kind == "single" and completed_input_signature is not None:
+                    receipt_notice = self._offer_exit_receipt(payload[6], completed_input_signature)
+                    if self._closed:
+                        return
+                    stale_inputs = completed_input_signature != self._run_input_signature()
+                if complete and receipt_notice is None and not stale_inputs and job is not None:
+                    self._held_lap = job, event
                     self._advance_root_close()
                     if self._root_close is not None:
-                        if self._root_close == "waiting" and job is not None:
-                            self._held_lap = job, event
                         return
+                    self._held_lap = None
                     # Cancel during the same tick. A modal dialog may have
                     # changed the active lap inputs before returning.
                     closing = False
@@ -5485,7 +5534,7 @@ class LapSimDesktop:
                     profile_name, result, path_track=solver_track,
                 )
                 self.status_text.set(
-                    f"{profile_name} completed in {elapsed_s:.1f} s wall time · "
+                    receipt_notice or f"{profile_name} completed in {elapsed_s:.1f} s wall time · "
                     f"requested Cell size (max) {step_m:g} m · assumed grip "
                     f"{road_grip_multiplier * 100:g}% · saved run {run_id[:12]}"
                 )

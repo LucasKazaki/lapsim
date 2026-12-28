@@ -1,5 +1,7 @@
-"""R318 scripted Tk ticks and worker phases. No native thread, model or file I/O."""
+"""R318 scripted Tk ticks and worker phases. No native thread or model."""
+import json
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace as NS
@@ -27,6 +29,9 @@ def _launch(monkeypatch, kind="single", *, fault=None):
     monkeypatch.setattr(ui, "run_one_lap", Mock(return_value=c.result))
     monkeypatch.setattr(ui, "summarize_lap", Mock())
     ui.messagebox.askyesno.return_value = True
+    c.ask_receipt = ui.messagebox.askyesnocancel
+    assert isinstance(c.ask_receipt, Mock)
+    c.ask_receipt.return_value = False
 
     def save(**kwargs):
         if fault == "save":
@@ -126,6 +131,7 @@ def test_close_waits_for_post_and_exit_once(monkeypatch, kind):
     d._request_close()
     d.root.destroy.assert_called_once_with()
     ui.messagebox.askyesno.assert_called_once()
+    assert c.ask_receipt.call_count == int(kind == "single")
     ui.messagebox.showerror.assert_not_called()
     assert d.result_queue.put.call_count == 1
     assert c.ai_batch.call_count == int(kind == "ai_single")
@@ -163,6 +169,132 @@ def test_nested_prompt_holds_pending_result(monkeypatch, finish):
         d._request_close()
         ui.messagebox.askyesno.assert_called_once()
     d.root.destroy.assert_called_once_with()
+
+
+@pytest.mark.parametrize("choice", [
+    "save", "skip", "cancel", "picker-cancel", "exists", "lap-path", "relative", "io-error", "dialog-error",
+])
+def test_finish_receipt_choice_after_worker_exit(monkeypatch, tmp_path, choice):
+    c = _launch(monkeypatch)
+    d = c.d
+    lap = tmp_path / f"{A}.json"
+    lap.write_bytes(b"original lap")
+    c.receipt = replace(c.receipt, path=lap, file_sha256=sha256(lap.read_bytes()).hexdigest())
+    target = tmp_path / "Receipt with spaces.json"
+    if choice == "exists":
+        target.write_bytes(b"prior receipt")
+    if choice == "lap-path":
+        lap.unlink()  # Even a now-unused lap name must stay reserved.
+    if choice == "io-error":
+        monkeypatch.setattr("lapsim.desktop.os.link", Mock(side_effect=OSError("no hard links")))
+    answer = {"cancel": None, "skip": False}.get(choice, True)
+
+    def check_nested():
+        assert d._lap_job is None and d._handling_result and d._receipt_dialog
+        assert not c.timers and d.run_in_progress and not c.worker.live
+        d._request_close()
+        d._start_run()
+        d._poll_result()
+        d.root.destroy.assert_not_called()
+
+    def ask(title, text, **kwargs):
+        check_nested()
+        assert "receipt" in title and "absolute path" in text
+        assert kwargs == {"parent": d.root, "default": "cancel"}
+        return answer
+
+    def choose(**kwargs):
+        check_nested()
+        assert kwargs["parent"] is d.root
+        assert kwargs["initialfile"] == f"{A[:12]}.receipt.json"
+        if choice == "dialog-error":
+            raise ui.tk.TclError("picker unavailable")
+        if choice == "relative":
+            monkeypatch.chdir(tmp_path)
+            return target.name
+        if choice == "picker-cancel":
+            return ""
+        return str(lap if choice == "lap-path" else target)
+
+    picker = Mock(side_effect=choose)
+    monkeypatch.setattr(ui.filedialog, "asksaveasfilename", picker)
+    c.ask_receipt.side_effect = ask
+    d._request_close()
+    c.worker.publish()
+    c.tick()
+    c.ask_receipt.assert_not_called()
+    c.worker.live = False
+    c.tick()
+    c.ask_receipt.assert_called_once()
+    assert picker.call_count == int(answer is True)
+    assert not d._receipt_dialog and not d._handling_result
+    if choice == "save":
+        assert json.loads(target.read_bytes()) == {
+            "run_id": A, "path": str(lap), "file_sha256": c.receipt.file_sha256, "byte_count": 12,
+        }
+    elif choice == "exists":
+        assert target.read_bytes() == b"prior receipt"
+    else:
+        assert not target.exists()
+    if choice == "lap-path":
+        assert not lap.exists()
+    else:
+        assert lap.read_bytes() == b"original lap"
+    assert not list(tmp_path.glob(".lapsim-report-*"))
+    if choice not in ("save", "skip"):
+        assert not d._closed and not d.run_in_progress and len(c.timers) == 1
+        assert d._displayed_save_receipt is c.receipt
+        d._show_result.assert_called_once_with(c.result)
+        d.saved_runs_button.configure.assert_called_with(state="normal")
+        notice = d.status_text.set.call_args.args[0]
+        assert "Saved run details" in notice
+        assert ("cancelled" if choice in ("cancel", "picker-cancel") else "Could not") in notice
+        # Simulate cancellation of the now-idle poll by the ordinary close.
+        d.root.after_cancel.side_effect = c.timers.pop
+        d._request_close()
+        d.root.after_cancel.assert_called_once()
+    assert d._closed and not c.timers and len(c.threads) == 1
+    d.root.destroy.assert_called_once_with()
+    c.ask_receipt.assert_called_once()
+    d._save_run_record.assert_called_once()
+    assert isinstance(ui.run_one_lap, Mock)
+    ui.run_one_lap.assert_called_once()
+
+
+@pytest.mark.parametrize("during", ["yes", "no", "picker", "final-check"])
+def test_finish_receipt_rechecks_inputs_after_nested_callbacks(monkeypatch, tmp_path, during):
+    c = _launch(monkeypatch)
+    d = c.d
+    target = tmp_path / "new.json"
+
+    def edit():
+        d._run_input_signature.return_value = ("changed",)
+
+    def ask(*args, **kwargs):
+        if during in ("yes", "no"):
+            edit()
+        return during in ("yes", "picker")
+
+    def choose(**kwargs):
+        edit()
+        return str(target)
+
+    c.ask_receipt.side_effect = ask
+    picker = Mock(side_effect=choose)
+    monkeypatch.setattr(ui.filedialog, "asksaveasfilename", picker)
+    if during == "final-check":
+        d._verify_exit_copy = edit
+    d._request_close()
+    c.worker.publish()
+    c.worker.live = False
+    c.tick()
+    c.ask_receipt.assert_called_once()
+    assert picker.call_count == int(during == "picker")
+    assert not target.exists() and d._displayed_save_receipt is None
+    assert not d._closed and not d.run_in_progress and len(c.timers) == 1
+    d.root.destroy.assert_not_called()
+    d._show_result.assert_not_called()
+    d._save_run_record.assert_called_once()
 
 
 def test_equal_but_foreign_terminal_cannot_close(monkeypatch):
@@ -221,6 +353,7 @@ def test_failed_close_stays_open_without_retry(monkeypatch, fault):
     assert d._lap_job is None and not d.run_in_progress and len(c.threads) == 1
     d.root.destroy.assert_not_called()
     ui.messagebox.showerror.assert_called_once()
+    c.ask_receipt.assert_not_called()
     detail = ui.messagebox.showerror.call_args.args[1]
     if fault in ("silent", "wrong-mode", "foreign-only", "queue-lost"):
         assert "matching lap result" in detail

@@ -44,6 +44,60 @@ _TIMED_CHILD = (
 _CLOCKS: list[tuple[str, int, int, int]] = []
 
 
+_LONG_CLOCKS: list[tuple[str, int, int]] = []
+_LONG_STEPS = (
+    "launch", "prepare_a", "solve_a", "prepare_b", "solve_b", "before_capture",
+    "validate_a", "replay_a", "validate_b", "replay_b", "finish_capture", "before_save",
+    "save", "worker_tail", "exit_observed", "before_draw", "draw", "present_tail", "ui_tail",
+)
+
+
+@contextmanager
+def _time_long_save(lab):
+    """Partition only the installed 800-step pair, with no progress hooks or extra solves."""
+    if not _TIMED_CHILD:
+        yield
+        return
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from lapsim.experiments import dynamics_record
+    from lapsim.ui import dynamics_lab
+
+    def mark(label):
+        _LONG_CLOCKS.append((label, time.monotonic_ns(), time.process_time_ns()))
+
+    def observe(owner, name, *intervals):
+        original = getattr(owner, name)
+        calls = iter(intervals)
+
+        def measured(*args, **kwargs):
+            if name == "_draw_results" and not kwargs.get("immediate"):
+                return original(*args, **kwargs)
+            start, end = next(calls, ("unexpected", "unexpected"))
+            if name == "_present_comparison" and (args[0].worker is None or args[0].worker.is_alive()):
+                start = "unretired"
+            mark(start)
+            result = original(*args, **kwargs)
+            mark(end)
+            return result
+
+        stack.enter_context(patch.object(owner, name, measured))
+
+    # The worker's run() returns before the thread exits. The next observation
+    # is at presentation on Tk's thread, after the usual poll sees it dead.
+    with ExitStack() as stack:
+        observe(dynamics_lab._ComparisonJob, "run", ("launch", "worker_tail"))
+        observe(dynamics_lab, "run_planar_dynamics", ("prepare_a", "solve_a"), ("prepare_b", "solve_b"))
+        observe(dynamics_lab, "capture_dynamics_comparison", ("before_capture", "finish_capture"))
+        observe(dynamics_record, "run_planar_dynamics", ("validate_a", "replay_a"), ("validate_b", "replay_b"))
+        observe(dynamics_record.DynamicsComparisonRecord, "save", ("before_save", "save"))
+        observe(lab, "_present_comparison", ("exit_observed", "present_tail"))
+        # Immediate draw includes the synchronous canvas.draw(), not a physical paint observation.
+        observe(lab, "_draw_results", ("before_draw", "draw"))
+        yield
+
+
 def _phase(label: str) -> None:
     # Process CPU includes worker threads. Intervals that pump Tk include
     # rendering, waits and checks; no inference of physical paint or focus.
@@ -83,6 +137,25 @@ def _publish_phases(role: str, output: str, started: float) -> None:
         launch_ms=ms(samples[0][1] - round(started * 1_000_000_000)),
         tail_ms=ms(end - samples[-1][1]),
     ), separators=(",", ":")), flush=True)
+    if role == "child":
+        prefix = "_LONG_CLOCKS="
+        packet, = (line[len(prefix):] for line in output.splitlines() if line.startswith(prefix))
+        assert len(packet) <= 2048
+        detail = json.loads(packet)
+        assert isinstance(detail, list) and len(detail) == len(_LONG_STEPS) - 1
+        start = labels.index("long_open")
+        _, wall, cpu, _ = samples[start]
+        _, end_wall, end_cpu, _ = samples[start + 1]
+        detail.append(["ui_tail", end_wall, end_cpu])
+        # Capture includes input checks around the two replays. CPU includes all
+        # threads. ui_tail includes control cleanup, Tk and the existing poll sleep.
+        parts = []
+        for sample, expected in zip(detail, _LONG_STEPS, strict=True):
+            assert isinstance(sample, list) and len(sample) == 3 and sample[0] == expected
+            assert all(type(v) is int and 0 <= v < 2**63 for v in sample[1:])
+            parts.append([expected, ms(sample[1] - wall), ms(sample[2] - cpu)])
+            wall, cpu = sample[1:]
+        print("LONG_SAVE_PHASES=" + json.dumps({"role": role, "rows": parts}, separators=(",", ":")), flush=True)
 
 
 def _select(option, label: str) -> None:
@@ -948,19 +1021,20 @@ def _lab_pair(root, app, errors):
                if isinstance(w, tk.Checkbutton) and w.cget("text") == "Enable low-grip rectangle")
     toggle.invoke()
     assert long_lab.patch_enabled.get() and long_lab.run_button.cget("state") == "normal"
-    _phase("long_open")
-    long_lab.run_button.invoke()
-    trip = long_lab._comparison
-    assert trip is not None and trip.worker is not None and trip.settings.step_count == 800
-    assert long_lab.run_button.cget("state") == "disabled"
-    deadline = time.monotonic() + 60
-    while long_lab._comparison is not None and time.monotonic() < deadline:
-        root.update()
-        assert not errors, errors
-        time.sleep(0.01)
-    assert long_lab._comparison is None and not trip.worker.is_alive()
-    assert trip.result[3] is None and long_lab.settings is trip.settings
-    _phase("long_save_ui")
+    with _time_long_save(long_lab):
+        _phase("long_open")
+        long_lab.run_button.invoke()
+        trip = long_lab._comparison
+        assert trip is not None and trip.worker is not None and trip.settings.step_count == 800
+        assert long_lab.run_button.cget("state") == "disabled"
+        deadline = time.monotonic() + 60
+        while long_lab._comparison is not None and time.monotonic() < deadline:
+            root.update()
+            assert not errors, errors
+            time.sleep(0.01)
+        assert long_lab._comparison is None and not trip.worker.is_alive()
+        assert trip.result[3] is None and long_lab.settings is trip.settings
+        _phase("long_save_ui")
     assert not long_lab.view_note.get() and long_lab.canvas.get_tk_widget().winfo_viewable()
     journey = directory / (trip.result[2] + ".json")
     assert journey != saved and journey.stem[:12] in long_lab.status.get()
@@ -4967,7 +5041,7 @@ def _setup_dialog(root, app, case, *, intervene=None, joint=False, dependency=No
     return replies[0]
 
 
-def _run_restored_lap(root, app, runs):
+def _run_restored_lap(root, app, runs, *, on_start=None):
     """Dispatch the current form unchanged and consume its own completed save."""
     from lapsim.experiments import RunRecord
 
@@ -4977,6 +5051,8 @@ def _run_restored_lap(root, app, runs):
     app.run_button.invoke()
     job = app._lap_job
     assert job is not None and job.kind == "single" and app.run_in_progress
+    if on_start is not None:
+        on_start(job)
 
     def observe():
         if app.run_in_progress:
@@ -7607,6 +7683,95 @@ def _joint_reopen(root, app, open_lab, records, drafts, errors):
     }))
 
 
+def _finish_and_export(root, app, runs, destination):
+    """Script only the native replies. Keep the real WM protocol, save, export and Garage controls."""
+    from unittest.mock import patch
+
+    from lapsim.experiments import RunRecord
+    from lapsim.ui import app as ui
+
+    _check_garage_environment(destination.parent)
+    assert destination.parent.name.startswith("lapsim-close-") and _current_stamp(destination) is None
+    decisions, jobs, saves, published = [], [], [], []
+    original_save = RunRecord.save_with_receipt
+
+    def count_save(*args, **kwargs):
+        receipt = original_save(*args, **kwargs)
+        saves.append((threading.current_thread(), receipt))
+        return receipt
+
+    def close(job):
+        jobs.append(job)
+        assert job.worker.is_alive() and job.terminal is None
+        root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+        assert job.closing and not job.prompting and not job.stop_requested
+        assert app.stop_lap_button.cget("state") == "disabled"
+
+    def finish(title, message, *, default, parent):
+        job, = jobs
+        assert title == "Close LapSim?" and "Finish this run and save" in message
+        assert default == "no" and parent is root and app._lap_job is job and job.prompting
+        decisions.append("finish_yes")
+        return True
+
+    def retired_receipt():
+        job, = jobs
+        (worker, receipt), = saves
+        assert worker is job.worker
+        assert not job.worker.is_alive() and app._lap_job is None and app._handling_result and app._receipt_dialog
+        assert job.terminal[0] == "single" and job.terminal[2] is None and job.terminal[1][6] is receipt
+        assert receipt.path == runs / f"{receipt.run_id}.json"
+        return receipt
+
+    def consent(title, message, *, default, parent):
+        retired_receipt()
+        assert title == "Save original lap receipt?" and default == "cancel" and parent is root
+        assert "absolute path" in message and "Keep both files private" in message
+        assert "stays saved even if you cancel a later review" in message
+        decisions.append("receipt_yes")
+        return True
+
+    def cancel_garage(limit):
+        dialog = app.profile_switch_dialog
+        if dialog is not None and dialog.winfo_viewable() and dialog.grab_current() is dialog:
+            button = app.profile_switch_buttons["cancel"]
+            if (button.winfo_viewable() and button.winfo_width() >= button.winfo_reqwidth()
+                    and button.winfo_height() >= button.winfo_reqheight()):
+                _fitted(button, "Keep Garage edits after receipt export")
+                assert button.cget("text") == "Cancel" and button.cget("state") == "normal"
+                stamp = _current_stamp(destination)
+                assert stamp is not None and not app._receipt_dialog
+                published.append(stamp)
+                decisions.append("garage_cancel")
+                button.invoke()
+                return
+        assert time.monotonic() < limit, "Garage prompt did not map after receipt export"
+        root.after(15, cancel_garage, limit)
+
+    def choose(*, parent, title, initialfile, defaultextension, filetypes):
+        receipt = retired_receipt()
+        assert title == "Save original lap receipt to a new file" and parent is root
+        assert initialfile == f"{receipt.run_id[:12]}.receipt.json" and defaultextension == ".json"
+        assert filetypes == (("Lap receipt", "*.json"),) and _current_stamp(destination) is None
+        decisions.append("filename")
+        root.after(15, cancel_garage, time.monotonic() + 5)
+        return str(destination)
+
+    with (
+        patch.object(RunRecord, "save_with_receipt", count_save),
+        patch.object(ui.messagebox, "askyesno", finish),
+        patch.object(ui.messagebox, "askyesnocancel", consent),
+        patch.object(ui.filedialog, "asksaveasfilename", choose),
+    ):
+        lap, record, receipt = _run_restored_lap(root, app, runs, on_start=close)
+    assert decisions == ["finish_yes", "receipt_yes", "filename", "garage_cancel"]
+    assert app.profile_switch_dialog is None and app._root_close is None and not app._closed
+    (_, original), = saves
+    stamp, = published
+    assert original is receipt and _current_stamp(destination) == stamp
+    return lap, record, receipt, stamp, decisions
+
+
 def _joint_lap(root, app):
     """Reopen the exact stopped setup in a third app and run its unedited controls."""
     from dataclasses import asdict
@@ -7641,7 +7806,8 @@ def _joint_lap(root, app):
     assert app._read_run_inputs() == (car, 1.0, 0.8) and app._read_road_grip_multiplier() == 1.0
     assert app.cell_count_text.get() == "Centerline grid: 392 cells"
     assert not _edit_snapshot(runs)
-    lap, record, receipt = _run_restored_lap(root, app, runs)
+    destination = home / "finished.receipt.json"
+    lap, record, receipt, exported, decisions = _finish_and_export(root, app, runs, destination)
     settings, trace = record["settings"], record["telemetry"]
     assert record["run_id"] == receipt.run_id and settings["profile_id"] == setup["profile_id"]
     assert record["configuration"]["selected_profile_id"] == setup["profile_id"]
@@ -7671,6 +7837,12 @@ def _joint_lap(root, app):
     # Restore cleared the Centerline edits. Only Garage overrides need a decision.
     _switch_profile(root, app, None, "discard")
     assert app._closed and not app._owned_after_ids and _edit_snapshot(runs) == before
+    assert _current_stamp(destination) == exported
+    print("_FINISHED_SAVE=" + json.dumps({
+        "decisions": [*decisions, "garage_discard"], "receipt_sha256": sha256(exported[0]).hexdigest(),
+        "receipt_bytes": len(exported[0]), "mtime_ns": exported[1], "lap_saves": 1,
+        "worker_exited_before_export": True, "original_receipt": True, "closed": True,
+    }, separators=(",", ":")))
     print("REPLAY_RECOVERY=" + json.dumps(recovery, separators=(",", ":")))
     print("JOINT_LAP=" + json.dumps({
         **lap, "setup_id": path.stem, "source_id": setup["profile_id"], "garage_discarded": True,
@@ -8290,12 +8462,30 @@ def _run(directory: Path, *, create_comparison: bool = False, protect_edits: boo
         path, = before
         assert path.name == lap["run_id"] + ".json" and path.resolve(strict=True) == path
         assert inputs_on_disk() == originals
-        report, _ = verify_lap({**lap, "path": str(path)}, directory / "post-stop-replay.json")
+        finished = payload(output, "_FINISHED_SAVE=")
+        sidecar = directory / "finished.receipt.json"
+        exported = _current_stamp(sidecar)
+        assert exported is not None and exported[1] == finished.pop("mtime_ns")
+        assert len(exported[0]) == finished["receipt_bytes"]
+        assert sha256(exported[0]).hexdigest() == finished["receipt_sha256"]
+        # Bind every byte to the sole known run before using the exported
+        # pin for fresh-process replay. No path discovery from the receipt.
+        identity = {key: lap[key] for key in ("run_id", "file_sha256", "byte_count")}
+        expected = {"path": str(path), **identity}
+        assert exported[0] == (json.dumps(expected, allow_nan=False, indent=2) + "\n").encode("utf-8")
+        pin = json.loads(exported[0])
+        assert pin == expected
+        report, _ = verify_lap(pin, directory / "post-stop-replay.json")
         assert inputs_on_disk() == originals and _edit_snapshot(runs) == before
         replay = report["replay"]
         maximum = {m["name"]: m["maximum_absolute_error"] for m in replay["metrics"]}
         assert len(maximum) == 17
         _report_recovery(payload(output, "REPLAY_RECOVERY="), lap, replay["metrics"])
+        assert _current_stamp(sidecar) == exported
+        print("FINISH_RECEIPT=" + json.dumps({
+            **finished, **identity, "unchanged": True,
+            "replayed": replay["replayed_sample_count"], "metrics": len(maximum),
+        }, separators=(",", ":")))
         print("SETUP_CLOSE_LAP=" + json.dumps({
             **lap, "replayed": replay["replayed_sample_count"], "metrics": len(maximum),
             "max_errors": maximum, "source_runtime_match": report["source_runtime_match"], "files_unchanged": True,
@@ -8622,4 +8812,6 @@ if __name__ == "__main__":
 
     if _TIMED_CHILD:
         _phase("cleanup")
+        if sys.argv[1] == "--child":
+            print("_LONG_CLOCKS=" + json.dumps(_LONG_CLOCKS, separators=(",", ":")))
         print("_DESKTOP_CLOCKS=" + json.dumps(_CLOCKS, separators=(",", ":")), flush=True)
