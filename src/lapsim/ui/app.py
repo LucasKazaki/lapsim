@@ -4306,6 +4306,32 @@ class LapSimDesktop:
         elif job.saving:
             self.status_text.set("Saving has started. Waiting for the result.")
 
+    def _check_comparison_cars(self, first_id: str, second_id: str) -> None:
+        """Check both saved selections against one snapshot without refreshing the menus."""
+        selected = [
+            (slot, key) for slot, key in (("A", first_id), ("B", second_id))
+            if key in self.saved_profiles
+        ]
+        if not selected:
+            return
+        try:
+            current = {p.profile_id: p for p in self.profile_store.list_profiles()}
+        except (OSError, ValueError) as error:
+            raise ValueError(
+                "Cannot read saved cars. Repair the Garage file, then choose Review saved cars."
+            ) from error
+        changed = [slot for slot, key in selected if current.get(key) != self.saved_profiles[key]]
+        if len(changed) == 2:
+            raise ValueError(
+                "Saved cars A and B changed or are missing. Choose Review saved cars, "
+                "then select both cars again."
+            )
+        if changed:
+            raise ValueError(
+                f"Saved car {changed[0]} changed or is missing. Choose Review saved cars, "
+                f"then select car {changed[0]} again."
+            )
+
     def _start_comparison(self) -> None:
         if self._launch_or_close_blocked() or self.run_in_progress:
             return
@@ -4322,6 +4348,7 @@ class LapSimDesktop:
             second_id = self.profile_display_to_id[second]
             if first_id == second_id:
                 raise ValueError("Choose two different car profiles to compare.")
+            self._check_comparison_cars(first_id, second_id)
         except centerline_setup.RunEntryError as error:
             self._show_run_entry_error(error)
             return
